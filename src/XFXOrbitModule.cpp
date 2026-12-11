@@ -32,8 +32,8 @@ static void enableFlushToZero() {
 
 static const char* kLcdNames[] = {"COMP", "EQ", "CHOR", "PHSR", "DIST", "DEL", "REV"};
 // Chain LCD geometry. Segment14's widest names (COMP, CHOR, PHSR, DIST) are 2.6 em.
-// 11 px keeps that advance inside the capsule with margin at the glyph corners.
-static const float kChainFontPx = 11.f;
+// 9 px, with the harness treating glyphs as 15% wider, leaves 5 px beside that advance.
+static const float kChainFontPx = 9.f;
 static const float kChainBoxX = 16.f;
 static const float kChainBoxY = 216.f;
 static const float kChainBoxW = 283.f;
@@ -51,6 +51,33 @@ static const char* kDelayDiv[] = {
 static const char* kPhaserDiv[] = {
 	"32/4", "16/4", "12/4", "8/4", "7/4", "3/2", "5/4", "4/4", "3/4", "1/2", "3/8", "1/4", "3/16", "1/4T", "1/8", "3/32", "1/8T", "1/16", "1/16T", "1/32", "1/64", "1/128"
 };
+// Free phaser rate: 0.01 Hz at knob 0, 10 Hz at knob 1, log. 0.5 Hz is the old 4/4 division at 120 BPM.
+static const float kPhaserHzMin = 0.01f;
+static const float kPhaserHzOctaves = 3.f; // 0.01 * 10^3 = 10
+
+static float phaserDivisionRatio(int index) {
+	static const float ratio[22] = {
+		32.f / 4.f, 16.f / 4.f, 12.f / 4.f, 8.f / 4.f, 7.f / 4.f, 3.f / 2.f, 5.f / 4.f, 1.f,
+		3.f / 4.f, 0.5f, 3.f / 8.f, 0.25f, 3.f / 16.f, 1.f / 6.f, 0.125f, 3.f / 32.f,
+		1.f / 12.f, 1.f / 16.f, 1.f / 24.f, 1.f / 32.f, 1.f / 64.f, 1.f / 128.f
+	};
+	index = clamp(index, 0, 21);
+	return ratio[index];
+}
+
+static float phaserHzFromIndex(int index) {
+	// One bar at 120 BPM is 0.5 Hz, then divided by the note ratio.
+	float hz = 0.5f / phaserDivisionRatio(index);
+	if (hz < kPhaserHzMin) hz = kPhaserHzMin;
+	if (hz > 10.f) hz = 10.f;
+	return hz;
+}
+
+static float phaserNormFromHz(float hz) {
+	if (hz < kPhaserHzMin) hz = kPhaserHzMin;
+	float v = std::log10(hz / kPhaserHzMin) / kPhaserHzOctaves;
+	return clamp(v, 0.f, 1.f);
+}
 static const char* kDistMode[] = {"Saturate", "Soft Clip", "Hard Clip", "Fold Back", "Sine", "Decimate", "Quantize"};
 static const char* kPhaserShape[] = {"Off", "Sine", "Tri", "Saw", "Square", "Random"};
 static const char* kPhaserOffset[] = {"0", "90", "180", "270"};
@@ -107,14 +134,15 @@ struct XFXOrbitModule : Module {
 			XFXOrbitModule* m = dynamic_cast<XFXOrbitModule*>(module);
 			return m && m->syncClocked();
 		}
-		// Delay times and mod rates switch to a note division while SYNC is patched.
-		// Phaser rate is always a division.
+		// Delay times, delay/reverb mod rates, and phaser rate show a division while SYNC is patched.
 		bool showsDivision() const {
-			if (paramId == PHASER_RATE) return true;
 			return (kind == TIME || kind == RATE) && clockSynced();
 		}
 		int divisionCount() const {
 			return paramId == PHASER_RATE ? 22 : 15;
+		}
+		float divisionSpan() const {
+			return paramId == PHASER_RATE ? 21.f : 14.f;
 		}
 		const char* divisionName(int index) const {
 			if (index < 0 || index >= divisionCount()) return "";
@@ -123,8 +151,7 @@ struct XFXOrbitModule : Module {
 		void setDivisionIndex(int index) {
 			int n = divisionCount();
 			index = clamp(index, 0, n - 1);
-			if (paramId == PHASER_RATE) setValue((float)index);
-			else setValue((float)index / 14.f);
+			setValue((float)index / divisionSpan());
 		}
 		float getDisplayValue() override {
 			float v = getValue();
@@ -135,7 +162,7 @@ struct XFXOrbitModule : Module {
 			}
 			if (kind == RATE) {
 				if (clockSynced())
-					return (float)(int)std::round(clamp(v, 0.f, 1.f) * 14.f);
+					return (float)(int)std::round(clamp(v, 0.f, 1.f) * divisionSpan());
 				return a * std::pow(10.f, b + c * v);
 			}
 			if (kind == LIN) return a + b * v;
@@ -172,13 +199,12 @@ struct XFXOrbitModule : Module {
 				int n = (int)std::round(getValue());
 				return n >= 7 ? "Chorus" : string::f("%d", n);
 			}
-			if (id == PHASER_RATE) return divisionName((int)std::round(clamp(getValue(), 0.f, 21.f)));
 			if (id == PHASER_SHAPE) return kPhaserShape[(int)std::round(clamp(getValue(), 0.f, 5.f))];
 			if (id == PHASER_OFFSET) return kPhaserOffset[(int)std::round(clamp(getValue(), 0.f, 3.f))];
 			if (id == DIST_MODE1 || id == DIST_MODE2) return kDistMode[(int)std::round(clamp(getValue(), 0.f, 6.f))];
 			if (id == DEL_MODE) return kDelayModeName[(int)std::round(clamp(getValue(), 0.f, 2.f))];
 			if ((kind == TIME || kind == RATE) && clockSynced())
-				return divisionName((int)std::round(clamp(getValue(), 0.f, 1.f) * 14.f));
+				return divisionName((int)std::round(clamp(getValue(), 0.f, 1.f) * divisionSpan()));
 			return ParamQuantity::getDisplayValueString();
 		}
 		std::string getUnit() override {
@@ -273,7 +299,11 @@ struct XFXOrbitModule : Module {
 		lin(CHORUS_MIX, 0.25f, "Chorus - Mix", "%", 0.f, 100.f);
 
 		stepped(PHASER_STAGES, 1.f, 7.f, 5.f, "Phaser - Stages", "");
-		stepped(PHASER_RATE, 0.f, 21.f, 7.f, "Phaser - Rate", "");
+		configParam<OrbitQuantity>(PHASER_RATE, 0.f, 1.f, phaserNormFromHz(0.5f), "Phaser - Rate", " Hz");
+		((OrbitQuantity*)paramQuantities[PHASER_RATE])->kind = OrbitQuantity::RATE;
+		((OrbitQuantity*)paramQuantities[PHASER_RATE])->a = kPhaserHzMin;
+		((OrbitQuantity*)paramQuantities[PHASER_RATE])->b = 0.f;
+		((OrbitQuantity*)paramQuantities[PHASER_RATE])->c = kPhaserHzOctaves;
 		pow10(PHASER_FREQ, 0.5f, "Phaser - Frequency", " Hz", 1.6f, 1.f, 3.096910013008056f);
 		lin(PHASER_FEEDBACK, 0.510204082f, "Phaser - Feedback", "%", 0.f, 98.f);
 		stepped(PHASER_SHAPE, 0.f, 5.f, 2.f, "Phaser - Shape", "");
@@ -394,6 +424,8 @@ struct XFXOrbitModule : Module {
 		json_t* c = json_array();
 		for (int i = 0; i < 3; i++) json_array_append_new(c, json_integer(cvAssign[i]));
 		json_object_set_new(root, "cvAssign", c);
+		// Marks the phaser rate knob as 0–1 Hz. Absent on patches that stored a division index.
+		json_object_set_new(root, "phaserRateHz", json_true());
 		return root;
 	}
 
@@ -424,6 +456,13 @@ struct XFXOrbitModule : Module {
 			if (cvAssign[i] < -1 || cvAssign[i] >= CV_ATTEN1) cvAssign[i] = -1;
 		}
 		// Saved alpha patches keep their enabled/order/tab. Only a missing key stays on the fresh-module default.
+		// Phaser rate used to be a division index 0–21. Map that to the free Hz of the same division at 120 BPM.
+		if (!json_object_get(root, "phaserRateHz")) {
+			float stored = params[PHASER_RATE].getValue();
+			float nearest = std::round(stored);
+			if (nearest >= 0.f && nearest <= 21.f && std::fabs(stored - nearest) < 0.001f)
+				params[PHASER_RATE].setValue(phaserNormFromHz(phaserHzFromIndex((int)nearest)));
+		}
 		publishChain();
 		refreshCvPorts();
 	}
@@ -486,7 +525,17 @@ struct XFXOrbitModule : Module {
 		props.fx_chorus_mix = readParam(CHORUS_MIX, 0, 1, false);
 
 		props.fx_phaser_num_stages = (int)readParam(PHASER_STAGES, 1, 7, true);
-		props.fx_phaser_rate = (int)readParam(PHASER_RATE, 0, 21, true);
+		{
+			float ph = clamp(params[PHASER_RATE].getValue(), 0.f, 1.f);
+			if (syncClocked()) {
+				props.fx_phaser_free = 0;
+				props.fx_phaser_rate = (int)std::round(ph * 21.f);
+			}
+			else {
+				props.fx_phaser_free = 1;
+				props.fx_phaser_rate_hz = kPhaserHzMin * std::pow(10.f, kPhaserHzOctaves * ph);
+			}
+		}
 		props.fx_phaser_freq_with_mod = readParam(PHASER_FREQ, 0, 1, false);
 		props.fx_phaser_feedback_with_mod = readParam(PHASER_FEEDBACK, 0, 1, false);
 		props.fx_phaser_shape = (int)readParam(PHASER_SHAPE, 0, 5, true);
@@ -1296,12 +1345,13 @@ int orbitCheckSyncDisplay() {
 	chorus->setDisplayValueString("2");
 	fails += orbitExpectStr(chorus->getUnit(), " Hz", "chorus rate stays in Hz");
 
-	phaser->setDisplayValueString("1/8");
-	fails += orbitExpectStr(phaser->getDisplayValueString(), "1/8", "phaser division");
-	fails += orbitExpectStr(phaser->getUnit(), " div", "phaser unit");
-	fails += orbitExpectEnding(phaser->getString(), "1/8 div", "phaser full string");
-	phaser->setDisplayValueString("1/8T div");
-	fails += orbitExpectEnding(phaser->getString(), "1/8T div", "phaser typed with unit");
+	phaser->setDisplayValueString("0.5");
+	fails += orbitExpectStr(phaser->getUnit(), " Hz", "free phaser unit");
+	fails += orbitWidgetFail(orbitNear(phaser->getDisplayValueString(), 0.5f), "free phaser reads back in Hz");
+	fails += orbitWidgetFail(phaser->getString().find("div") == std::string::npos, "free phaser has no div");
+	fails += orbitExpectEnding(phaser->getString(), "0.5 Hz", "free phaser full string");
+	phaser->setDisplayValueString("2");
+	fails += orbitWidgetFail(orbitNear(phaser->getDisplayValueString(), 2.f), "typing a free phaser rate");
 
 	m->inputs[XFXOrbitModule::SYNC_INPUT].channels = 1;
 
@@ -1324,7 +1374,33 @@ int orbitCheckSyncDisplay() {
 	fails += orbitExpectEnding(rRate->getString(), "1/8 div", "synced reverb rate");
 
 	fails += orbitExpectStr(chorus->getUnit(), " Hz", "chorus rate ignores sync");
-	fails += orbitExpectEnding(phaser->getString(), "1/8T div", "phaser stays a division while synced");
+
+	phaser->setDisplayValueString("1/8");
+	fails += orbitExpectStr(phaser->getDisplayValueString(), "1/8", "synced phaser division");
+	fails += orbitExpectStr(phaser->getUnit(), " div", "synced phaser unit");
+	fails += orbitExpectEnding(phaser->getString(), "1/8 div", "synced phaser full string");
+	phaser->setDisplayValueString("1/8T div");
+	fails += orbitExpectEnding(phaser->getString(), "1/8T div", "synced phaser typed with unit");
+	phaser->setDisplayValueString("4/4");
+	fails += orbitExpectEnding(phaser->getString(), "4/4 div", "synced phaser 4/4");
+
+	m->inputs[XFXOrbitModule::SYNC_INPUT].channels = 0;
+	phaser->setDisplayValueString("0.25");
+	fails += orbitExpectStr(phaser->getUnit(), " Hz", "phaser returns to Hz");
+	fails += orbitWidgetFail(orbitNear(phaser->getDisplayValueString(), 0.25f), "typing Hz after phaser sync");
+
+	// An alpha patch stored the division index. Index 7 (4/4) becomes 0.5 Hz, its rate at 120 BPM.
+	m->params[XFXOrbitModule::PHASER_RATE].setValue(7.f);
+	json_t* legacy = json_object();
+	m->dataFromJson(legacy);
+	json_decref(legacy);
+	fails += orbitWidgetFail(orbitNear(phaser->getDisplayValueString(), 0.5f), "legacy 4/4 index maps to 0.5 Hz");
+	m->params[XFXOrbitModule::PHASER_RATE].setValue(0.2f);
+	json_t* current = json_object();
+	json_object_set_new(current, "phaserRateHz", json_true());
+	m->dataFromJson(current);
+	json_decref(current);
+	fails += orbitWidgetFail(std::fabs(m->params[XFXOrbitModule::PHASER_RATE].getValue() - 0.2f) < 0.001f, "new phaser rate is not remapped");
 
 	m->inputs[XFXOrbitModule::SYNC_INPUT].channels = 0;
 	left->setDisplayValueString("120");
@@ -1341,25 +1417,22 @@ int orbitCheckSyncDisplay() {
 	return fails;
 }
 
-// Widest chain names are 2.6 em. The capsule must clear that advance by 2 px at the glyph corners.
+// Widest names are 2.6 em. Assume macOS draws them 15% wider, and keep 5 px clear of each side of the outline.
 int orbitCheckChainFont() {
 	const float s = kChainFontPx;
 	const float slotW = (kChainBoxW - 6.f * kChainGap) / 7.f;
 	const float slotH = kChainBoxH - 2.f * kChainPad;
-	const float stroke = 1.f;
-	const float innerW = slotW - stroke;
-	const float radius = (slotH - stroke) * 0.5f;
+	const float radius = slotH * 0.5f;
 	const float halfInk = 0.38f * s;
+	const float textW = 2.6f * s * 1.15f;
+	const float margin = (slotW - textW) * 0.5f;
 	int fails = 0;
 	fails += orbitWidgetFail(halfInk < radius, "chain glyphs shorter than the capsule");
-	float inset = radius - std::sqrt(radius * radius - halfInk * halfInk);
-	float usable = innerW - 2.f * inset;
-	float textW = 2.6f * s;
-	fails += orbitWidgetFail(textW + 4.f <= usable, "widest chain name has 2 px of side margin");
+	fails += orbitWidgetFail(margin >= 5.f, "widest chain name has 5 px of side margin");
 	if (fails)
-		std::fprintf(stderr, "chain font %.1f px, text %.2f, usable %.2f\n", s, textW, usable);
+		std::fprintf(stderr, "chain font %.1f px, widened text %.2f, margin %.2f\n", s, textW, margin);
 	else
-		std::printf("chain font %.0f px ok (text %.1f, usable %.1f)\n", s, textW, usable);
+		std::printf("chain font %.0f px ok (widened text %.1f, margin %.1f)\n", s, textW, margin);
 	return fails;
 }
 

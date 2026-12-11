@@ -61,7 +61,12 @@ float4x32 phaser_t::tick(int enable, float4x32 input) {
         if (my_counter % PHASER_UPDATE_DIVIDER == 0) {
             my_counter = 0;
             apf_midi_nums_max[5] = 69.0f + 12.0f*log10f(0.5f*INTERNAL_SAMPLE_RATE/440.0f)/0.30102999566398119521373889472449f;
-            TJBox_Float32 lfo_freq = properties->tempo/60/4;
+            TJBox_Float32 lfo_freq;
+            if (properties->fx_phaser_free) {
+                lfo_freq = properties->fx_phaser_rate_hz;
+            }
+            else {
+            lfo_freq = properties->tempo/60/4;
             switch (properties->fx_phaser_rate) {
                 case FX_PHASER_RATE_32_4 :
                     lfo_freq /= 32.0f/4;
@@ -130,11 +135,12 @@ float4x32 phaser_t::tick(int enable, float4x32 input) {
                     lfo_freq /= 1.0f/128;
                     break;
             }
+            }
             lfo_freq *= fastpow2((127.0f/24)*routing->destination_phaser_rate_value(routing->cur_voice));
             TJBox_Float32 beat = properties->play_pos/4/240/16;
             TJBox_Float32 divider = properties->tempo/60/lfo_freq;
             TJBox_Float32 x = fmodf(beat, divider)/divider;
-            if (routing->destination_phaser_rate_connected() || properties->fx_phaser_num_stages_value > 6) {
+            if (properties->fx_phaser_free || routing->destination_phaser_rate_connected() || properties->fx_phaser_num_stages_value > 6) {
                 lfo->tick(INTERNAL_SAMPLE_RATE, PHASER_UPDATE_DIVIDER*lfo_freq);
             }
             else {

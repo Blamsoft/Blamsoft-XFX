@@ -175,7 +175,7 @@ def build(tab_idx, artwork=True, enabled=None):
     if artwork:
         # Match ChainDisplay: every slot outlined, gold when enabled, gray when bypassed, inset so neighbours and the rules don't touch.
         wx, wy, ww, wh = 16, 216, 283, 22
-        gap, pad, font = 3.0, 2.0, 11.0
+        gap, pad, font = 3.0, 2.0, 9.0
         slot_w = (ww - 6 * gap) / 7
         slot_h = wh - 2 * pad
         for i, t in enumerate(LCD):

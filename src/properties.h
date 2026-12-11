@@ -114,6 +114,8 @@ public:
 
 	int fx_phaser_num_stages;
 	int fx_phaser_rate;
+	int fx_phaser_free;
+	TJBox_Float32 fx_phaser_rate_hz;
 	TJBox_Float32 fx_phaser_freq_with_mod;
 	TJBox_Float32 fx_phaser_feedback_with_mod;
 	int fx_phaser_shape;
@@ -251,6 +253,8 @@ public:
 
 		fx_phaser_num_stages = 5;
 		fx_phaser_rate = 7;
+		fx_phaser_free = 1;
+		fx_phaser_rate_hz = 0.5f;
 		fx_phaser_freq_with_mod = 0.5f;
 		fx_phaser_feedback_with_mod = 0.510204082f;
 		fx_phaser_shape = 2;
