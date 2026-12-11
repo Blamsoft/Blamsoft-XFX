@@ -194,6 +194,18 @@ int main() {
 		std::printf("%d failure(s)\n", g_fails);
 		return 1;
 	}
+
+	// Browser preview builds the widget with module == nullptr. addOutput asserts
+	// if a port's type was left as the default INPUT.
+	extern int orbitCheckWidgets(const char* pluginDir);
+	const char* pluginDir = std::getenv("ORBIT_PLUGIN_DIR");
+	if (!pluginDir) pluginDir = ".";
+	int widgetFails = orbitCheckWidgets(pluginDir);
+	if (widgetFails) {
+		std::printf("%d widget failure(s)\n", widgetFails);
+		return 1;
+	}
+	std::printf("widget preview ok\n");
 	std::printf("all checks passed\n");
 	return 0;
 }

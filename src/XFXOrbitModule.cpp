@@ -7,6 +7,7 @@
 #include "effects.h"
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <algorithm>
 #if defined(__SSE__)
 #include <xmmintrin.h>
@@ -604,6 +605,12 @@ static const KnobSpot kKnobs[] = {
 	{XFXOrbitModule::REV_MIX, 6, 252, 160, false},
 };
 
+static std::shared_ptr<window::Svg> loadResSvg(const std::string& filename) {
+	// Svg::load is what Window::loadSvg calls. It does not need a Window, so the
+	// module browser can build a preview before any extra UI state exists.
+	return window::Svg::load(asset::plugin(pluginInstance, filename));
+}
+
 struct XFXOrbitKnob : SvgKnob {
 	bool small;
 	explicit XFXOrbitKnob(bool small_) : small(small_) {
@@ -611,18 +618,18 @@ struct XFXOrbitKnob : SvgKnob {
 		maxAngle = 0.75 * M_PI;
 		if (small) {
 			box.size = Vec(33.45, 33.45);
-			setSvg(APP->window->loadSvg(asset::plugin(pluginInstance, "res/XFXOrbitSmallKnob.svg")));
+			setSvg(loadResSvg("res/XFXOrbitSmallKnob.svg"));
 		}
 		else {
 			box.size = Vec(39.74, 39.74);
-			setSvg(APP->window->loadSvg(asset::plugin(pluginInstance, "res/XFXOrbitMediumKnob.svg")));
+			setSvg(loadResSvg("res/XFXOrbitMediumKnob.svg"));
 		}
 	}
 };
 
 struct XFXOrbitPort : SvgPort {
 	XFXOrbitPort() {
-		setSvg(APP->window->loadSvg(asset::plugin(pluginInstance, "res/XFXOrbitPort.svg")));
+		setSvg(loadResSvg("res/XFXOrbitPort.svg"));
 	}
 };
 
@@ -642,16 +649,28 @@ struct ChainDisplay : Widget {
 	int fromSlot = -1;
 	bool moved = false;
 	void draw(const DrawArgs& args) override {
-		if (!module) return;
-		std::shared_ptr<Font> font = APP->window->loadFont(asset::plugin(pluginInstance, "res/Segment14.ttf"));
+		// The module browser draws this with module == nullptr. Use the power-on chain.
+		int order[7] = {0, 1, 2, 3, 4, 5, 6};
+		int enabled[7] = {1, 1, 1, 1, 1, 1, 1};
+		int tab = 0;
+		if (module) {
+			for (int i = 0; i < 7; i++) {
+				order[i] = module->order[i];
+				enabled[i] = module->enabled[i];
+			}
+			tab = module->tab;
+		}
+		std::shared_ptr<Font> font;
+		if (APP && APP->window)
+			font = APP->window->loadFont(asset::plugin(pluginInstance, "res/Segment14.ttf"));
 		nvgFontSize(args.vg, 10);
 		if (font) nvgFontFaceId(args.vg, font->handle);
 		nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
 		float sw = box.size.x / 7.f;
 		for (int i = 0; i < 7; i++) {
-			int fx = module->order[i];
-			bool on = module->enabled[fx] != 0;
-			if (fx == module->tab) {
+			int fx = order[i];
+			bool on = enabled[fx] != 0;
+			if (fx == tab) {
 				nvgBeginPath(args.vg);
 				nvgRoundedRect(args.vg, sw * i + 1.5f, 2.f, sw - 3.f, box.size.y - 4.f, 2.f);
 				nvgStrokeColor(args.vg, nvgRGB(0xf2, 0xb7, 0x05));
@@ -700,15 +719,16 @@ struct XFXOrbitWidget : ModuleWidget {
 	Widget* knobs[64];
 	int knobTab[64];
 	int knobCount = 0;
+	int shown = -1;
 	std::shared_ptr<window::Svg> panels[7];
 
 	explicit XFXOrbitWidget(XFXOrbitModule* module) {
 		setModule(module);
 		mod = module;
-		for (int i = 0; i < 7; i++) {
-			panels[i] = APP->window->loadSvg(asset::plugin(pluginInstance, string::f("res/XFXOrbitPanel%d.svg", i)));
-		}
+		for (int i = 0; i < 7; i++)
+			panels[i] = loadResSvg(string::f("res/XFXOrbitPanel%d.svg", i));
 		setPanel(panels[0]);
+		shown = 0;
 		box.size = Vec(300, 380);
 
 		for (int i = 0; i < 7; i++) {
@@ -733,39 +753,49 @@ struct XFXOrbitWidget : ModuleWidget {
 			knobCount++;
 		}
 
-		auto portAt = [&](float cx, float cy, int id, bool output) {
-			XFXOrbitPort* p = new XFXOrbitPort();
-			p->box.pos = Vec(cx - 24.43f / 2.f, cy - 21.16f / 2.f);
-			p->module = module;
-			p->portId = id;
-			if (output) addOutput(p);
-			else addInput(p);
+		// createInputCentered / createOutputCentered set type and portId. addOutput
+		// asserts type == OUTPUT even when module is null (the module browser).
+		auto addIn = [&](float cx, float cy, int id) {
+			addInput(createInputCentered<XFXOrbitPort>(Vec(cx, cy), module, id));
 		};
-		portAt(40, 262, XFXOrbitModule::SIDE_INPUT, false);
-		portAt(95, 262, XFXOrbitModule::SYNC_INPUT, false);
-		portAt(150, 262, XFXOrbitModule::CV1_INPUT, false);
-		portAt(205, 262, XFXOrbitModule::CV2_INPUT, false);
-		portAt(260, 262, XFXOrbitModule::CV3_INPUT, false);
-		portAt(40, 312, XFXOrbitModule::IN_L_INPUT, false);
-		portAt(85, 312, XFXOrbitModule::IN_R_INPUT, false);
-		portAt(215, 312, XFXOrbitModule::OUT_L_OUTPUT, true);
-		portAt(260, 312, XFXOrbitModule::OUT_R_OUTPUT, true);
+		auto addOut = [&](float cx, float cy, int id) {
+			addOutput(createOutputCentered<XFXOrbitPort>(Vec(cx, cy), module, id));
+		};
+		addIn(40, 262, XFXOrbitModule::SIDE_INPUT);
+		addIn(95, 262, XFXOrbitModule::SYNC_INPUT);
+		addIn(150, 262, XFXOrbitModule::CV1_INPUT);
+		addIn(205, 262, XFXOrbitModule::CV2_INPUT);
+		addIn(260, 262, XFXOrbitModule::CV3_INPUT);
+		addIn(40, 312, XFXOrbitModule::IN_L_INPUT);
+		addIn(85, 312, XFXOrbitModule::IN_R_INPUT);
+		addOut(215, 312, XFXOrbitModule::OUT_L_OUTPUT);
+		addOut(260, 312, XFXOrbitModule::OUT_R_OUTPUT);
 
 		ChainDisplay* chain = new ChainDisplay();
 		chain->module = module;
 		chain->box.pos = Vec(46, 210);
 		chain->box.size = Vec(240, 16);
 		addChild(chain);
+
+		int tab = module ? module->tab : 0;
+		for (int i = 0; i < knobCount; i++)
+			knobs[i]->visible = knobTab[i] == tab;
+		if (tab != shown)
+			applyTab(tab);
+	}
+
+	void applyTab(int tab) {
+		if (tab == shown) return;
+		shown = tab;
+		if (mod) mod->shownTab = tab;
+		if (panels[tab]) setPanel(panels[tab]);
+		for (int i = 0; i < knobCount; i++)
+			knobs[i]->visible = knobTab[i] == tab;
 	}
 
 	void step() override {
 		ModuleWidget::step();
-		if (!mod) return;
-		if (mod->tab == mod->shownTab) return;
-		mod->shownTab = mod->tab;
-		setPanel(panels[mod->tab]);
-		for (int i = 0; i < knobCount; i++)
-			knobs[i]->visible = knobTab[i] == mod->tab;
+		applyTab(mod ? mod->tab : 0);
 	}
 
 	void appendContextMenu(Menu* menu) override {
@@ -795,3 +825,71 @@ struct XFXOrbitWidget : ModuleWidget {
 };
 
 Model* modelXFXOrbit = createModel<XFXOrbitModule, XFXOrbitWidget>("Blamsoft-XFXOrbit");
+
+static int orbitWidgetFail(bool ok, const char* msg) {
+	if (ok) return 0;
+	std::fprintf(stderr, "FAIL widget: %s\n", msg);
+	return 1;
+}
+
+static int orbitCheckOneWidget(XFXOrbitWidget* w, bool preview) {
+	int fails = 0;
+	fails += orbitWidgetFail(w->getModule() == w->mod, "module pointer");
+	fails += orbitWidgetFail(preview == (w->getModule() == nullptr), preview ? "preview has no module" : "live widget has a module");
+	auto outputs = w->getOutputs();
+	auto inputs = w->getInputs();
+	fails += orbitWidgetFail(outputs.size() == 2, "two outputs");
+	fails += orbitWidgetFail(inputs.size() == (size_t)XFXOrbitModule::NUM_INPUTS, "input count");
+	bool seenOut[2] = {};
+	for (PortWidget* p : outputs) {
+		fails += orbitWidgetFail(p->type == engine::Port::OUTPUT, "output type");
+		fails += orbitWidgetFail(p->portId >= 0 && p->portId < XFXOrbitModule::NUM_OUTPUTS, "output id range");
+		if (p->portId >= 0 && p->portId < 2) {
+			fails += orbitWidgetFail(!seenOut[p->portId], "duplicate output id");
+			seenOut[p->portId] = true;
+		}
+	}
+	bool seenIn[16] = {};
+	for (PortWidget* p : inputs) {
+		fails += orbitWidgetFail(p->type == engine::Port::INPUT, "input type");
+		fails += orbitWidgetFail(p->portId >= 0 && p->portId < XFXOrbitModule::NUM_INPUTS, "input id range");
+		if (p->portId >= 0 && p->portId < 16) {
+			fails += orbitWidgetFail(!seenIn[p->portId], "duplicate input id");
+			seenIn[p->portId] = true;
+		}
+	}
+	// SvgPanel::step reads APP->window, which the module browser has and this
+	// harness does not. Construction is what the browser aborts in.
+	int visible = 0;
+	for (int i = 0; i < w->knobCount; i++)
+		if (w->knobs[i]->visible) visible++;
+	fails += orbitWidgetFail(visible == 8, "preview shows one tab of knobs");
+	return fails;
+}
+
+// Constructs the browser preview (module == nullptr) and a widget with a real module.
+// Rack's addOutput/addInput assert on a wrong port type or a duplicate id.
+int orbitCheckWidgets(const char* pluginDir) {
+	Context* previous = contextGet();
+	Context ctx;
+	contextSet(&ctx);
+
+	Plugin* plugin = new Plugin;
+	plugin->path = pluginDir ? pluginDir : "";
+	pluginInstance = plugin;
+
+	int fails = 0;
+	XFXOrbitWidget* preview = new XFXOrbitWidget(nullptr);
+	fails += orbitCheckOneWidget(preview, true);
+
+	XFXOrbitModule* module = new XFXOrbitModule;
+	XFXOrbitWidget* live = new XFXOrbitWidget(module);
+	fails += orbitCheckOneWidget(live, false);
+
+	// Rack destroys framebuffer widgets through APP->window, and a live module
+	// through APP->engine. The browser has both. This check only constructs.
+	(void)preview;
+	(void)live;
+	contextSet(previous);
+	return fails;
+}
