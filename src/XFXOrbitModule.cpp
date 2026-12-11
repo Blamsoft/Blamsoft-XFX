@@ -790,12 +790,12 @@ static const KnobSpot kKnobs[] = {
 
 	{XFXOrbitModule::PHASER_STAGES, 3, 52.5f, 100, true},
 	{XFXOrbitModule::PHASER_RATE, 3, 122.5f, 100, false},
-	{XFXOrbitModule::PHASER_FREQ, 3, 192.5f, 100, true},
-	{XFXOrbitModule::PHASER_FEEDBACK, 3, 262.5f, 100, true},
+	{XFXOrbitModule::PHASER_FREQ, 3, 192.5f, 100, false},
+	{XFXOrbitModule::PHASER_FEEDBACK, 3, 262.5f, 100, false},
 	{XFXOrbitModule::PHASER_SHAPE, 3, 52.5f, 160, true},
 	{XFXOrbitModule::PHASER_OFFSET, 3, 122.5f, 160, false},
-	{XFXOrbitModule::PHASER_SPREAD, 3, 192.5f, 160, true},
-	{XFXOrbitModule::PHASER_MIX, 3, 262.5f, 160, true},
+	{XFXOrbitModule::PHASER_SPREAD, 3, 192.5f, 160, false},
+	{XFXOrbitModule::PHASER_MIX, 3, 262.5f, 160, false},
 
 	{XFXOrbitModule::DIST_MODE1, 4, 52.5f, 100, true},
 	{XFXOrbitModule::DIST_AMOUNT1, 4, 122.5f, 100, false},

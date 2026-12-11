@@ -105,8 +105,8 @@ KNOBS = {
                ('LOW GAIN', 'M'), ('MID GAIN', 'M'), ('HIGH GAIN', 'M'), ('MIX', 'M')],
     'CHORUS': [('DELAY', 'M'), ('RATE', 'M'), ('DEPTH', 'M'), ('FEEDBACK', 'M'),
                ('SPREAD', 'M'), ('MIX', 'M')],
-    'PHASER': [('STAGES', 'S'), ('RATE', 'M'), ('FREQUENCY', 'S'), ('FEEDBACK', 'S'),
-               ('SHAPE', 'S'), ('OFFSET', 'M'), ('SPREAD', 'S'), ('MIX', 'S')],
+    'PHASER': [('STAGES', 'S'), ('RATE', 'M'), ('FREQUENCY', 'M'), ('FEEDBACK', 'M'),
+               ('SHAPE', 'S'), ('OFFSET', 'M'), ('SPREAD', 'M'), ('MIX', 'M')],
     # Expanse: two parallel distortion units (Mode/Amount/Tone each) + D1-D2 balance + Mix; oversample in right-click menu
     'DIST':   [('MODE 1', 'S'), ('AMOUNT 1', 'M'), ('TONE 1', 'M'), ('D1-D2', 'M'),
                ('MODE 2', 'S'), ('AMOUNT 2', 'M'), ('TONE 2', 'M'), ('MIX', 'M')],
