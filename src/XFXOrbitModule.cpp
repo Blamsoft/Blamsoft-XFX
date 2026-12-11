@@ -5,10 +5,26 @@
 #include "routing.h"
 #include "simd.h"
 #include "effects.h"
+#include <cmath>
+#include <cstdint>
+#include <algorithm>
+#if defined(__SSE__)
 #include <xmmintrin.h>
 #include <pmmintrin.h>
-#include <cmath>
-#include <algorithm>
+#endif
+
+static void enableFlushToZero() {
+#if defined(__SSE__)
+	_MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+	_MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+#elif defined(__aarch64__) || defined(__arm64__)
+	// ARM FPSCR/FPCR flush-to-zero. There is no SSE MXCSR on arm64.
+	uint64_t fpcr;
+	__asm__ __volatile__("mrs %0, fpcr" : "=r"(fpcr));
+	fpcr |= (1ULL << 24);
+	__asm__ __volatile__("msr fpcr, %0" :: "r"(fpcr));
+#endif
+}
 
 static const char* kLcdNames[] = {"COMP", "EQ", "CHOR", "PHSR", "DIST", "DEL", "REV"};
 static const int kDelayModeMap[] = {
@@ -130,8 +146,7 @@ struct XFXOrbitModule : Module {
 
 
 	XFXOrbitModule() {
-		_MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
-		_MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+		enableFlushToZero();
 
 		config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
 		configBypass(IN_L_INPUT, OUT_L_OUTPUT);
