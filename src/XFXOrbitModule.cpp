@@ -40,6 +40,8 @@ static const float kChainBoxW = 283.f;
 static const float kChainBoxH = 22.f;
 static const float kChainGap = 3.f;
 static const float kChainPad = 2.f;
+// Half of a pill. The outline height is the slot, so a radius of 0.5*height is a capsule.
+static const float kChainRadius = 0.25f;
 static const int kDelayModeMap[] = {
 	FX_DELAY_MODE_NORMAL_100PERCENT_SPREAD,
 	FX_DELAY_MODE_PING_PONG_LEFT_100PERCENT_SPREAD,
@@ -904,7 +906,7 @@ struct ChainDisplay : Widget {
 		const float pad = kChainPad;
 		float slotW = (box.size.x - 6.f * gap) / 7.f;
 		float slotH = box.size.y - 2.f * pad;
-		float radius = slotH * 0.5f;
+		float radius = slotH * kChainRadius;
 		for (int i = 0; i < 7; i++) {
 			int fx = order[i];
 			bool on = enabled[fx] != 0;
@@ -1422,7 +1424,7 @@ int orbitCheckChainFont() {
 	const float s = kChainFontPx;
 	const float slotW = (kChainBoxW - 6.f * kChainGap) / 7.f;
 	const float slotH = kChainBoxH - 2.f * kChainPad;
-	const float radius = slotH * 0.5f;
+	const float radius = slotH * kChainRadius;
 	const float halfInk = 0.38f * s;
 	const float textW = 2.6f * s * 1.15f;
 	const float margin = (slotW - textW) * 0.5f;

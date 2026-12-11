@@ -182,7 +182,7 @@ def build(tab_idx, artwork=True, enabled=None):
             x = wx + i * (slot_w + gap)
             y = wy + pad
             col = ACCENT if t in enabled else '#6b6b6b'
-            e.append(f'<rect x="{x:.2f}" y="{y:.2f}" width="{slot_w:.2f}" height="{slot_h:.2f}" rx="{slot_h / 2:.2f}" style="fill: none;stroke: {col};stroke-width: 1"/>')
+            e.append(f'<rect x="{x:.2f}" y="{y:.2f}" width="{slot_w:.2f}" height="{slot_h:.2f}" rx="{slot_h / 4:.2f}" style="fill: none;stroke: {col};stroke-width: 1"/>')
             e.append(f'<text x="{x + slot_w / 2:.2f}" y="{y + slot_h / 2 + font * 0.38:.2f}" text-anchor="middle" style="font-family: Segment14; font-size: {font:.0f}px; fill: {col}">{t}</text>')
     e.append(f'<line x1="16" y1="246" x2="299" y2="246" style="fill: none;stroke: {DARKLINE};stroke-miterlimit: 10"/>')
     # CV jacks (fixed on every tab), recentered with the wider panel
@@ -191,7 +191,6 @@ def build(tab_idx, artwork=True, enabled=None):
         if artwork:
             e.append(place(PORT, x, 273))
     # audio jacks (fixed) - XFX convention: IN / OUT headers, I / II under the jacks
-    e.append(f'<line x1="158" y1="286" x2="158" y2="334" style="fill: none;stroke: {CREAM};stroke-miterlimit: 10"/>')
     e.append(text('IN', 70, 302)); e.append(text('OUT', 245, 302))
     for lab, x in (('I', 47.5), ('II', 92.5), ('I', 222.5), ('II', 267.5)):
         if artwork:
