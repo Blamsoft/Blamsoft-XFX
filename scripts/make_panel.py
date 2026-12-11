@@ -14,7 +14,7 @@ OUT = os.path.join(os.path.dirname(__file__), '..', 'res')
 XFX = os.environ.get('XFX_REF', '/tmp/xfx-ref')
 CREAM, BG, DISP, DARKLINE = '#f4f4e6', '#202020', '#353535', '#414042'
 ACCENT = '#f2b705'   # placeholder accent colour (each XFX module has its own)
-W, H = 300, 380      # 20 HP
+W, H = 315, 380      # 21 HP
 
 # ---------------- fonts (free OFL substitutes for Nudista Bold / Termina Demi) -----------------
 from fontTools.ttLib import TTFont
@@ -83,13 +83,14 @@ def header_footer():
         top = y1 < 34.5; bottom = y0 > 345
         if not (top or bottom): continue
         st = st.replace('#f22020', ACCENT).replace('fill: red', 'fill: ' + ACCENT)
-        out.append(f'<{t} transform="translate(45,0)" {attr}="{d}" style="{st}"/>')
+        out.append(f'<{t} transform="translate(52.5,0)" {attr}="{d}" style="{st}"/>')
     return '\n'.join(out)
 
 def frame():
     st = f'fill: none;stroke: {CREAM};stroke-miterlimit: 10'
-    l = f'<path d="M90.73,358.8H12.33a5,5,0,0,1-5-5V24.8a5,5,0,0,1,5-5H87.66" style="{st}"/>'
-    r = f'<path d="M212.91,19.8H287.67a5,5,0,0,1,5,5v329a5,5,0,0,1-5,5H208.23" style="{st}"/>'
+    # Inner ends track the recentered logo. The outer right edge stays one corner-radius in from the 315 px panel.
+    l = f'<path d="M98.23,358.8H12.33a5,5,0,0,1-5-5V24.8a5,5,0,0,1,5-5H95.16" style="{st}"/>'
+    r = f'<path d="M220.41,19.8H302.67a5,5,0,0,1,5,5v329a5,5,0,0,1-5,5H215.73" style="{st}"/>'
     return l + r
 
 # ---------------- module definition -----------------
@@ -116,7 +117,8 @@ KNOBS = {
     'REV':    [('MID TIME', 'M'), ('LOW TIME', 'M'), ('CROSSOVER', 'M'), ('DAMPING', 'M'),
                ('PRE-DELAY', 'M'), ('MOD AMOUNT', 'M'), ('MOD RATE', 'M'), ('MIX', 'M')],
 }
-BYPASSED = {'PHSR'}   # example state shown in the chain display
+# Fresh-module default: only REV is enabled. Renders show that state (gold REV, gray rest).
+ENABLED = {'REV'}
 
 def build(tab_idx, artwork=True):
     tab = TABS[tab_idx]
@@ -124,9 +126,9 @@ def build(tab_idx, artwork=True):
          f'<title>XFX multi-FX mockup - {tab} tab</title>',
          f'<rect width="{W}" height="{H}" style="fill: {BG}"/>', frame(), header_footer()]
     # subtitle (10 pt, tracking as XFX Reverb) - placeholder name
-    e.append(text('ORBIT', 150, 43.35, font=TER, fill=ACCENT, track=2.6))
-    # tabs: one row of 7, widths proportional to the label plus equal padding
-    x0, x1, gap, ty, th = 12, 288, 1.5, 52, 17
+    e.append(text('ORBIT', 157.5, 43.35, font=TER, fill=ACCENT, track=2.6))
+    # tabs: one row of 7, widths proportional to the label plus equal padding, spread across the extra HP
+    x0, x1, gap, ty, th = 14, 301, 4.0, 52, 17
     tws = [text_width(t) for t in TABS]
     pad = ((x1 - x0) - gap * 6 - sum(tws)) / 7
     x = x0
@@ -137,12 +139,12 @@ def build(tab_idx, artwork=True):
         e.append(f'<rect x="{x:.2f}" y="{ty}" width="{w:.2f}" height="{th}" rx="3" style="fill: {fill};stroke: {CREAM};stroke-miterlimit: 10"/>')
         e.append(text(t, x + w / 2, ty + th / 2 + 3.5, fill=BG if active else CREAM))
         x += w + gap
-    cols = [48, 116, 184, 252]
+    # Four-knob rows are centered on the panel (pitch 70). A short row uses the same pitch, still centered.
+    cols = [52.5, 122.5, 192.5, 262.5]
     if tab == 'DEL':
-        # 9 controls in two rows (5 + 4) of small XFX knobs; knob rows at the same heights as the other tabs (100 / 160),
-        # labels 28.85 px below the knob centre (same knob-bottom-to-label gap as the other tabs' 32 px for medium knobs)
-        top = [(['MODE'], 30), (['LEFT TIME'], 88), (['RIGHT TIME'], 146), (['FEEDBACK'], 204), (['MOD', 'AMOUNT'], 262)]
-        bot = [(['TONE'], 59), (['WIDTH'], 117), (['MOD RATE'], 175), (['MIX'], 233)]
+        # 9 small knobs: a centered row of 5, then a centered row of 4, same pitch so the gaps match.
+        top = [(['MODE'], 33.5), (['LEFT TIME'], 95.5), (['RIGHT TIME'], 157.5), (['FEEDBACK'], 219.5), (['MOD', 'AMOUNT'], 281.5)]
+        bot = [(['TONE'], 64.5), (['WIDTH'], 126.5), (['MOD RATE'], 188.5), (['MIX'], 250.5)]
         for row, cy in ((top, 100), (bot, 160)):
             for lines, cx in row:
                 if artwork:
@@ -155,42 +157,44 @@ def build(tab_idx, artwork=True):
         for n, (lab, kind) in enumerate(ks):
             r, c = divmod(n, 4)
             cy = rows[r]
-            if r == 1 and len(ks) - 4 < 4:   # centre a short second row
+            if r == 1 and len(ks) - 4 < 4:
                 n2 = len(ks) - 4
-                cx = 150 + (c - (n2 - 1) / 2) * 68
+                cx = 157.5 + (c - (n2 - 1) / 2) * 70
             else:
                 cx = cols[c]
             if artwork:
                 e.append(place(KNOB_M if kind == 'M' else KNOB_S, cx, cy))
             e.append(text(lab, cx, cy + 32))
-    e.append(f'<line x1="14" y1="205.5" x2="286" y2="205.5" style="fill: none;stroke: {DARKLINE};stroke-miterlimit: 10"/>')
-    # chain display (order + bypass): always visible
-    e.append(text('CHAIN', 14, 221, anchor='start'))
-    dx, dy, dw, dh = 46, 210, 240, 16
-    e.append(f'<rect x="{dx}" y="{dy}" width="{dw}" height="{dh}" rx="3" style="fill: {DISP};stroke: {CREAM};stroke-miterlimit: 10"/>')
-    sw = dw / 7
-    for i, t in enumerate(LCD):
-        cx = dx + sw * (i + 0.5)
-        col = ACCENT if t not in BYPASSED else '#6b6b6b'
-        if i == tab_idx:
-            e.append(f'<rect x="{dx + sw * i + 1.5:.2f}" y="{dy + 2}" width="{sw - 3:.2f}" height="{dh - 4}" rx="2" style="fill: none;stroke: {ACCENT};stroke-width: 0.75"/>')
+    e.append(f'<line x1="16" y1="198" x2="299" y2="198" style="fill: none;stroke: {DARKLINE};stroke-miterlimit: 10"/>')
+    # chain display: bezel in the panel; slot outlines are drawn by the widget (and, for screenshots, below)
+    e.append(text('CHAIN', 16, 210, anchor='start'))
+    dx, dy, dw, dh = 14, 214, 287, 26
+    e.append(f'<rect x="{dx}" y="{dy}" width="{dw}" height="{dh}" rx="4" style="fill: {DISP};stroke: {CREAM};stroke-miterlimit: 10"/>')
+    if artwork:
+        # Match ChainDisplay: every slot outlined, gold when enabled, gray when bypassed, inset so neighbours and the rules don't touch.
+        wx, wy, ww, wh = 16, 216, 283, 22
+        gap, pad, font = 3.0, 2.0, 13.0
+        slot_w = (ww - 6 * gap) / 7
+        slot_h = wh - 2 * pad
+        for i, t in enumerate(LCD):
+            x = wx + i * (slot_w + gap)
+            y = wy + pad
+            col = ACCENT if t in ENABLED else '#6b6b6b'
+            e.append(f'<rect x="{x:.2f}" y="{y:.2f}" width="{slot_w:.2f}" height="{slot_h:.2f}" rx="{slot_h / 2:.2f}" style="fill: none;stroke: {col};stroke-width: 1"/>')
+            e.append(f'<text x="{x + slot_w / 2:.2f}" y="{y + slot_h / 2 + font * 0.36:.2f}" text-anchor="middle" style="font-family: Segment14; font-size: {font:.0f}px; fill: {col}">{t}</text>')
+    e.append(f'<line x1="16" y1="246" x2="299" y2="246" style="fill: none;stroke: {DARKLINE};stroke-miterlimit: 10"/>')
+    # CV jacks (fixed on every tab), recentered with the wider panel
+    for lab, x in [('SIDE', 47.5), ('SYNC', 102.5), ('CV 1', 157.5), ('CV 2', 212.5), ('CV 3', 267.5)]:
+        e.append(text(lab, x, 258))
         if artwork:
-            e.append(f'<text x="{cx:.2f}" y="{dy + 11.6}" text-anchor="middle" style="font-family: Segment14; font-size: 10px; fill: {col}">{t}</text>')
-        if i < 6:
-            e.append(f'<line x1="{dx + sw * (i + 1):.2f}" y1="{dy + 4}" x2="{dx + sw * (i + 1):.2f}" y2="{dy + dh - 4}" style="stroke: #555;stroke-width: 0.5"/>')
-    e.append(f'<line x1="14" y1="232.5" x2="286" y2="232.5" style="fill: none;stroke: {DARKLINE};stroke-miterlimit: 10"/>')
-    # CV jacks (fixed on every tab)
-    for lab, x in [('SIDE', 40), ('SYNC', 95), ('CV 1', 150), ('CV 2', 205), ('CV 3', 260)]:
-        e.append(text(lab, x, 247))
-        if artwork:
-            e.append(place(PORT, x, 262))
+            e.append(place(PORT, x, 273))
     # audio jacks (fixed) - XFX convention: IN / OUT headers, I / II under the jacks
-    e.append(f'<line x1="150.5" y1="287" x2="150.5" y2="336" style="fill: none;stroke: {CREAM};stroke-miterlimit: 10"/>')
-    e.append(text('IN', 62.5, 296)); e.append(text('OUT', 237.5, 296))
-    for lab, x in (('I', 40), ('II', 85), ('I', 215), ('II', 260)):
+    e.append(f'<line x1="158" y1="286" x2="158" y2="334" style="fill: none;stroke: {CREAM};stroke-miterlimit: 10"/>')
+    e.append(text('IN', 70, 302)); e.append(text('OUT', 245, 302))
+    for lab, x in (('I', 47.5), ('II', 92.5), ('I', 222.5), ('II', 267.5)):
         if artwork:
-            e.append(place(PORT, x, 312))
-        e.append(text(lab, x, 337))
+            e.append(place(PORT, x, 318))
+        e.append(text(lab, x, 343))
     e.append('</svg>')
     return '\n'.join(e)
 

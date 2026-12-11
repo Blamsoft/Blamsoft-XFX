@@ -5,6 +5,7 @@
 #include "routing.h"
 #include "simd.h"
 #include "effects.h"
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -44,8 +45,9 @@ static const char* kPhaserShape[] = {"Off", "Sine", "Tri", "Saw", "Square", "Ran
 static const char* kPhaserOffset[] = {"0", "90", "180", "270"};
 static const char* kDelayModeName[] = {"Normal", "Ping Pong", "Reverse"};
 
-static const float kTabX[] = {12.f, 53.11f, 80.36f, 133.10f, 185.99f, 222.40f, 255.66f};
-static const float kTabW[] = {39.61f, 25.76f, 51.24f, 51.40f, 34.91f, 31.77f, 32.34f};
+// Tab hit targets from scripts/make_panel.py (21 HP, gap 4, span x=14..301).
+static const float kTabX[] = {14.f, 57.03f, 86.22f, 140.88f, 195.71f, 234.04f, 269.24f};
+static const float kTabW[] = {39.03f, 25.18f, 50.66f, 50.82f, 34.33f, 31.19f, 31.76f};
 
 // Knob centres from make_mockups.py. Medium knobs are 39.74 px, small are 33.45 px.
 struct KnobSpot { int param; int tab; float cx, cy; bool small; };
@@ -72,6 +74,10 @@ struct XFXOrbitModule : Module {
 	int tab;
 	int order[7];
 	int enabled[7];
+	// UI thread owns order[] and enabled[]. Audio reads this snapshot so a live
+	// reorder never publishes a half-updated permutation.
+	// bits 0..20: order, 3 bits per slot. bits 21..27: enabled[fx].
+	std::atomic<uint32_t> chainBits;
 	int cvAssign[3];
 	int oversample; // 0, 1, 2 -> 1x, 2x, 4x
 	int shownTab;
@@ -177,77 +183,77 @@ struct XFXOrbitModule : Module {
 			((OrbitQuantity*)paramQuantities[id])->kind = OrbitQuantity::ENUM;
 		};
 
-		lin(COMP_INPUT, 0.5f, "Input", " dB", -12.f, 24.f);
-		lin(COMP_THRESHOLD, 0.7f, "Threshold", " dB", -36.f, 36.f);
-		lin(COMP_KNEE, 0.003611111f, "Knee", " dB", 0.f, 36.f);
-		pow2(COMP_RATIO, 0.21f, "Ratio", ":1", 1.f, 4.f);
-		lin(COMP_ATTACK, 0.343434343f, "Attack", " ms", 1.f, 99.f);
-		lin(COMP_RELEASE, 0.314545455f, "Release", " ms", 50.f, 550.f);
-		lin(COMP_OUTPUT, 0.5f, "Output", " dB", -12.f, 24.f);
-		lin(COMP_MIX, 1.f, "Mix", "%", 0.f, 100.f);
+		lin(COMP_INPUT, 0.5f, "Compressor - Input", " dB", -12.f, 24.f);
+		lin(COMP_THRESHOLD, 0.7f, "Compressor - Threshold", " dB", -36.f, 36.f);
+		lin(COMP_KNEE, 0.003611111f, "Compressor - Knee", " dB", 0.f, 36.f);
+		pow2(COMP_RATIO, 0.21f, "Compressor - Ratio", ":1", 1.f, 4.f);
+		lin(COMP_ATTACK, 0.343434343f, "Compressor - Attack", " ms", 1.f, 99.f);
+		lin(COMP_RELEASE, 0.314545455f, "Compressor - Release", " ms", 50.f, 550.f);
+		lin(COMP_OUTPUT, 0.5f, "Compressor - Output", " dB", -12.f, 24.f);
+		lin(COMP_MIX, 1.f, "Compressor - Mix", "%", 0.f, 100.f);
 
-		pow10(EQ_LOW_FREQ, 0.5f, "Low Frequency", " Hz", 2.f, 1.f, 1.f);
-		pow10(EQ_MID_FREQ, 0.5f, "Mid Frequency", " Hz", 1.f, 2.f, 2.f);
-		pow10(EQ_HIGH_FREQ, 0.5f, "High Frequency", " Hz", 2.f, 3.f, 1.f);
-		lin(EQ_MID_Q, 0.444444444f, "Mid Q", "", 0.2f, 1.8f);
-		lin(EQ_LOW_GAIN, 0.5f, "Low Gain", " dB", -24.f, 48.f);
-		lin(EQ_MID_GAIN, 0.5f, "Mid Gain", " dB", -24.f, 48.f);
-		lin(EQ_HIGH_GAIN, 0.5f, "High Gain", " dB", -24.f, 48.f);
-		lin(EQ_MIX, 1.f, "Mix", "%", 0.f, 100.f);
+		pow10(EQ_LOW_FREQ, 0.5f, "EQ - Low Frequency", " Hz", 2.f, 1.f, 1.f);
+		pow10(EQ_MID_FREQ, 0.5f, "EQ - Mid Frequency", " Hz", 1.f, 2.f, 2.f);
+		pow10(EQ_HIGH_FREQ, 0.5f, "EQ - High Frequency", " Hz", 2.f, 3.f, 1.f);
+		lin(EQ_MID_Q, 0.444444444f, "EQ - Mid Q", "", 0.2f, 1.8f);
+		lin(EQ_LOW_GAIN, 0.5f, "EQ - Low Gain", " dB", -24.f, 48.f);
+		lin(EQ_MID_GAIN, 0.5f, "EQ - Mid Gain", " dB", -24.f, 48.f);
+		lin(EQ_HIGH_GAIN, 0.5f, "EQ - High Gain", " dB", -24.f, 48.f);
+		lin(EQ_MIX, 1.f, "EQ - Mix", "%", 0.f, 100.f);
 
-		lin(CHORUS_DELAY, 10.f / 30.f, "Delay", " ms", 0.f, 30.f);
-		pow10(CHORUS_RATE, 0.5f, "Rate", " Hz", 2.f, -1.f, 2.f);
-		lin(CHORUS_DEPTH, 0.1f, "Depth", "%", 0.f, 100.f);
-		lin(CHORUS_FEEDBACK, 0.5f, "Feedback", "%", -90.f, 180.f);
-		lin(CHORUS_SPREAD, 1.f, "Spread", "%", 0.f, 100.f);
-		lin(CHORUS_MIX, 0.25f, "Mix", "%", 0.f, 100.f);
+		lin(CHORUS_DELAY, 10.f / 30.f, "Chorus - Delay", " ms", 0.f, 30.f);
+		pow10(CHORUS_RATE, 0.5f, "Chorus - Rate", " Hz", 2.f, -1.f, 2.f);
+		lin(CHORUS_DEPTH, 0.1f, "Chorus - Depth", "%", 0.f, 100.f);
+		lin(CHORUS_FEEDBACK, 0.5f, "Chorus - Feedback", "%", -90.f, 180.f);
+		lin(CHORUS_SPREAD, 1.f, "Chorus - Spread", "%", 0.f, 100.f);
+		lin(CHORUS_MIX, 0.25f, "Chorus - Mix", "%", 0.f, 100.f);
 
-		stepped(PHASER_STAGES, 1.f, 7.f, 5.f, "Stages", "");
-		stepped(PHASER_RATE, 0.f, 21.f, 7.f, "Rate", "");
-		pow10(PHASER_FREQ, 0.5f, "Frequency", " Hz", 1.6f, 1.f, 3.096910013008056f);
-		lin(PHASER_FEEDBACK, 0.510204082f, "Feedback", "%", 0.f, 98.f);
-		stepped(PHASER_SHAPE, 0.f, 5.f, 2.f, "Shape", "");
-		stepped(PHASER_OFFSET, 0.f, 3.f, 1.f, "Offset", "°");
-		lin(PHASER_SPREAD, 1.f, "Spread", "%", 0.f, 100.f);
-		lin(PHASER_MIX, 0.5f, "Mix", "%", 0.f, 100.f);
+		stepped(PHASER_STAGES, 1.f, 7.f, 5.f, "Phaser - Stages", "");
+		stepped(PHASER_RATE, 0.f, 21.f, 7.f, "Phaser - Rate", "");
+		pow10(PHASER_FREQ, 0.5f, "Phaser - Frequency", " Hz", 1.6f, 1.f, 3.096910013008056f);
+		lin(PHASER_FEEDBACK, 0.510204082f, "Phaser - Feedback", "%", 0.f, 98.f);
+		stepped(PHASER_SHAPE, 0.f, 5.f, 2.f, "Phaser - Shape", "");
+		stepped(PHASER_OFFSET, 0.f, 3.f, 1.f, "Phaser - Offset", "°");
+		lin(PHASER_SPREAD, 1.f, "Phaser - Spread", "%", 0.f, 100.f);
+		lin(PHASER_MIX, 0.5f, "Phaser - Mix", "%", 0.f, 100.f);
 
-		stepped(DIST_MODE1, 0.f, 6.f, 0.f, "Mode 1", "");
-		lin(DIST_AMOUNT1, 0.25f, "Amount 1", "%", 0.f, 100.f);
-		lin(DIST_TONE1, 0.5f, "Tone 1", "%", -100.f, 200.f);
-		lin(DIST_BALANCE, 0.f, "D1-D2", "%", -100.f, 200.f);
-		stepped(DIST_MODE2, 0.f, 6.f, 0.f, "Mode 2", "");
-		lin(DIST_AMOUNT2, 0.25f, "Amount 2", "%", 0.f, 100.f);
-		lin(DIST_TONE2, 0.5f, "Tone 2", "%", -100.f, 200.f);
-		lin(DIST_MIX, 1.f, "Mix", "%", 0.f, 100.f);
+		stepped(DIST_MODE1, 0.f, 6.f, 0.f, "Distortion - Mode 1", "");
+		lin(DIST_AMOUNT1, 0.25f, "Distortion - Amount 1", "%", 0.f, 100.f);
+		lin(DIST_TONE1, 0.5f, "Distortion - Tone 1", "%", -100.f, 200.f);
+		lin(DIST_BALANCE, 0.f, "Distortion - D1-D2", "%", -100.f, 200.f);
+		stepped(DIST_MODE2, 0.f, 6.f, 0.f, "Distortion - Mode 2", "");
+		lin(DIST_AMOUNT2, 0.25f, "Distortion - Amount 2", "%", 0.f, 100.f);
+		lin(DIST_TONE2, 0.5f, "Distortion - Tone 2", "%", -100.f, 200.f);
+		lin(DIST_MIX, 1.f, "Distortion - Mix", "%", 0.f, 100.f);
 
-		stepped(DEL_MODE, 0.f, 2.f, 0.f, "Mode", "");
-		configParam<OrbitQuantity>(DEL_LEFT, 0.f, 1.f, 0.5f, "Left Time", " ms");
+		stepped(DEL_MODE, 0.f, 2.f, 0.f, "Delay - Mode", "");
+		configParam<OrbitQuantity>(DEL_LEFT, 0.f, 1.f, 0.5f, "Delay - Left Time", " ms");
 		((OrbitQuantity*)paramQuantities[DEL_LEFT])->kind = OrbitQuantity::TIME;
-		configParam<OrbitQuantity>(DEL_RIGHT, 0.f, 1.f, 0.5f, "Right Time", " ms");
+		configParam<OrbitQuantity>(DEL_RIGHT, 0.f, 1.f, 0.5f, "Delay - Right Time", " ms");
 		((OrbitQuantity*)paramQuantities[DEL_RIGHT])->kind = OrbitQuantity::TIME;
-		lin(DEL_FEEDBACK, 0.410526316f, "Feedback", "%", 0.f, 95.f);
-		lin(DEL_MOD_AMT, 0.2f, "Mod Amount", "%", 0.f, 100.f);
-		lin(DEL_TONE, 0.5f, "Tone", "%", -100.f, 200.f);
-		lin(DEL_WIDTH, 1.f, "Width", "", 0.f, 10.f);
-		configParam<OrbitQuantity>(DEL_MOD_RATE, 0.f, 1.f, 0.215682f, "Mod Rate", " Hz");
+		lin(DEL_FEEDBACK, 0.410526316f, "Delay - Feedback", "%", 0.f, 95.f);
+		lin(DEL_MOD_AMT, 0.2f, "Delay - Mod Amount", "%", 0.f, 100.f);
+		lin(DEL_TONE, 0.5f, "Delay - Tone", "%", -100.f, 200.f);
+		lin(DEL_WIDTH, 1.f, "Delay - Width", "", 0.f, 10.f);
+		configParam<OrbitQuantity>(DEL_MOD_RATE, 0.f, 1.f, 0.215682f, "Delay - Mod Rate", " Hz");
 		((OrbitQuantity*)paramQuantities[DEL_MOD_RATE])->kind = OrbitQuantity::RATE;
 		((OrbitQuantity*)paramQuantities[DEL_MOD_RATE])->a = 2.f;
 		((OrbitQuantity*)paramQuantities[DEL_MOD_RATE])->b = -1.f;
 		((OrbitQuantity*)paramQuantities[DEL_MOD_RATE])->c = 2.f;
-		lin(DEL_MIX, 0.25f, "Mix", "%", 0.f, 100.f);
+		lin(DEL_MIX, 0.25f, "Delay - Mix", "%", 0.f, 100.f);
 
-		pow2(REV_MID, 0.5f, "Mid Time", " s", 0.5f, 6.f);
-		pow2(REV_LOW, 0.597494f, "Low Time", " s", 0.5f, 6.f);
-		pow10(REV_CROSS, 0.880939f, "Crossover", " Hz", 50.f, 0.f, 1.301029995663981f);
-		pow10(REV_DAMP, 0.5162f, "Damping", " kHz", 1.5f, 0.f, 1.166331421766525f);
-		lin(REV_PRE, 0.08f, "Pre-delay", " ms", 0.f, 250.f);
-		lin(REV_MOD_AMT, 0.38f, "Mod Amount", "%", 0.f, 100.f);
-		configParam<OrbitQuantity>(REV_MOD_RATE, 0.f, 1.f, 0.440598f, "Mod Rate", " Hz");
+		pow2(REV_MID, 0.5f, "Reverb - Mid Time", " s", 0.5f, 6.f);
+		pow2(REV_LOW, 0.597494f, "Reverb - Low Time", " s", 0.5f, 6.f);
+		pow10(REV_CROSS, 0.880939f, "Reverb - Crossover", " Hz", 50.f, 0.f, 1.301029995663981f);
+		pow10(REV_DAMP, 0.5162f, "Reverb - Damping", " kHz", 1.5f, 0.f, 1.166331421766525f);
+		lin(REV_PRE, 0.08f, "Reverb - Pre-delay", " ms", 0.f, 250.f);
+		lin(REV_MOD_AMT, 0.38f, "Reverb - Mod Amount", "%", 0.f, 100.f);
+		configParam<OrbitQuantity>(REV_MOD_RATE, 0.f, 1.f, 0.440598f, "Reverb - Mod Rate", " Hz");
 		((OrbitQuantity*)paramQuantities[REV_MOD_RATE])->kind = OrbitQuantity::RATE;
 		((OrbitQuantity*)paramQuantities[REV_MOD_RATE])->a = 5.f;
 		((OrbitQuantity*)paramQuantities[REV_MOD_RATE])->b = -1.f;
 		((OrbitQuantity*)paramQuantities[REV_MOD_RATE])->c = 1.602059991327963f;
-		lin(REV_MIX, 0.25f, "Mix", "%", 0.f, 100.f);
+		lin(REV_MIX, 0.25f, "Reverb - Mix", "%", 0.f, 100.f);
 
 		configParam(CV_ATTEN1, -1.f, 1.f, 1.f, "CV 1 Attenuverter", "%", 0.f, 100.f, 0.f);
 		configParam(CV_ATTEN2, -1.f, 1.f, 1.f, "CV 2 Attenuverter", "%", 0.f, 100.f, 0.f);
@@ -258,15 +264,17 @@ struct XFXOrbitModule : Module {
 		configInput(CV1_INPUT, "CV 1");
 		configInput(CV2_INPUT, "CV 2");
 		configInput(CV3_INPUT, "CV 3");
+		inputInfos[CV1_INPUT]->description = "Unassigned";
+		inputInfos[CV2_INPUT]->description = "Unassigned";
+		inputInfos[CV3_INPUT]->description = "Unassigned";
 		configInput(IN_L_INPUT, "Left");
 		configInput(IN_R_INPUT, "Right");
 		configOutput(OUT_L_OUTPUT, "Left");
 		configOutput(OUT_R_OUTPUT, "Right");
 
-		tab = 0;
 		shownTab = -1;
-		for (int i = 0; i < 7; i++) { order[i] = i; enabled[i] = 1; }
 		cvAssign[0] = cvAssign[1] = cvAssign[2] = -1;
+		setDefaultChain();
 		oversample = 0;
 		syncHigh = false;
 		syncPeriod = 0.5f;
@@ -285,11 +293,14 @@ struct XFXOrbitModule : Module {
 
 	bool syncClocked() { return inputs[SYNC_INPUT].isConnected(); }
 
-	void onReset() override {
-		tab = 0;
-		for (int i = 0; i < 7; i++) { order[i] = i; enabled[i] = 1; }
+	void onReset(const ResetEvent& e) override {
+		// ParamQuantity::reset goes through the engine. The headless harness has none.
+		if (APP && APP->engine)
+			Module::onReset(e);
 		cvAssign[0] = cvAssign[1] = cvAssign[2] = -1;
 		oversample = 0;
+		setDefaultChain();
+		refreshCvPorts();
 	}
 
 	void onSampleRateChange() override {
@@ -345,12 +356,22 @@ struct XFXOrbitModule : Module {
 		if (c) for (int i = 0; i < 3; i++) cvAssign[i] = (int)json_integer_value(json_array_get(c, i));
 		tab = clamp(tab, 0, 6);
 		oversample = clamp(oversample, 0, 2);
+		for (int i = 0; i < 3; i++) {
+			if (cvAssign[i] < -1 || cvAssign[i] >= CV_ATTEN1) cvAssign[i] = -1;
+		}
+		// Saved alpha patches keep their enabled/order/tab. Only a missing key stays on the fresh-module default.
+		publishChain();
+		refreshCvPorts();
 	}
 
 	void applyChain() {
+		int liveOrder[7];
+		int liveEnabled[7];
+		loadChain(liveOrder, liveEnabled);
 		for (int slot = 0; slot < 7; slot++) {
-			int fx = order[slot];
-			int on = enabled[fx];
+			int fx = liveOrder[slot];
+			if (fx < 0 || fx > 6) continue;
+			int on = liveEnabled[fx];
 			switch (fx) {
 				case 0: props.fx_comp_slot = slot; props.fx_comp_enable = on; break;
 				case 1: props.fx_eq_slot = slot; props.fx_eq_enable = on; break;
@@ -523,12 +544,60 @@ struct XFXOrbitModule : Module {
 		outputs[OUT_R_OUTPUT].setVoltage(oR * 5.f);
 	}
 
+	void publishChain() {
+		uint32_t bits = 0;
+		for (int i = 0; i < 7; i++)
+			bits |= (uint32_t)(order[i] & 7) << (3 * i);
+		for (int i = 0; i < 7; i++)
+			if (enabled[i]) bits |= 1u << (21 + i);
+		chainBits.store(bits, std::memory_order_release);
+	}
+
+	void loadChain(int outOrder[7], int outEnabled[7]) const {
+		uint32_t bits = chainBits.load(std::memory_order_acquire);
+		for (int i = 0; i < 7; i++)
+			outOrder[i] = (int)((bits >> (3 * i)) & 7);
+		for (int i = 0; i < 7; i++)
+			outEnabled[i] = (int)((bits >> (21 + i)) & 1);
+	}
+
+	// Fresh instance and Initialize: legend order, only Reverb enabled, REV tab selected.
+	void setDefaultChain() {
+		tab = 6;
+		for (int i = 0; i < 7; i++) {
+			order[i] = i;
+			enabled[i] = (i == 6) ? 1 : 0;
+		}
+		publishChain();
+	}
+
+	void setChainOrder(const int src[7]) {
+		for (int i = 0; i < 7; i++) order[i] = src[i];
+		publishChain();
+	}
+
+	int indexOfEffect(int fx) const {
+		for (int i = 0; i < 7; i++)
+			if (order[i] == fx) return i;
+		return -1;
+	}
+
 	void toggleSlot(int slot) {
+		if (slot < 0 || slot > 6) return;
 		int fx = order[slot];
 		enabled[fx] = enabled[fx] ? 0 : 1;
+		publishChain();
 	}
-	void moveSlot(int from, int to) {
-		if (from == to || from < 0 || to < 0 || from > 6 || to > 6) return;
+
+	void toggleEffect(int fx) {
+		if (fx < 0 || fx > 6) return;
+		enabled[fx] = enabled[fx] ? 0 : 1;
+		publishChain();
+	}
+
+	// Remove the effect at `from` and insert it at `to`, shifting the others. Publishes one snapshot.
+	bool moveSlot(int from, int to) {
+		if (from == to || from < 0 || to < 0 || from > 6 || to > 6) return false;
 		int id = order[from];
 		if (from < to) {
 			for (int i = from; i < to; i++) order[i] = order[i + 1];
@@ -538,71 +607,108 @@ struct XFXOrbitModule : Module {
 			for (int i = from; i > to; i--) order[i] = order[i - 1];
 			order[to] = id;
 		}
+		publishChain();
+		return true;
+	}
+
+	// Live drag. `slot` is where the pointer is (clamped to the end slots, including outside the display).
+	// The dragged effect steps one slot at a time so every slot the pointer passes is applied, both directions.
+	// Returns true if the order changed.
+	bool dragEffectToSlot(int dragFx, int slot) {
+		if (dragFx < 0 || dragFx > 6) return false;
+		if (slot < 0) slot = 0;
+		if (slot > 6) slot = 6;
+		bool moved = false;
+		for (int guard = 0; guard < 8; guard++) {
+			int from = indexOfEffect(dragFx);
+			if (from < 0 || from == slot) break;
+			int step = from < slot ? from + 1 : from - 1;
+			if (!moveSlot(from, step)) break;
+			moved = true;
+		}
+		return moved;
+	}
+
+	void refreshCvPorts() {
+		for (int i = 0; i < 3; i++) {
+			int id = CV1_INPUT + i;
+			if (!inputInfos[id]) continue;
+			int p = cvAssign[i];
+			if (p < 0 || p >= CV_ATTEN1 || !paramQuantities[p]) {
+				inputInfos[id]->name = string::f("CV %d", i + 1);
+				inputInfos[id]->description = "Unassigned";
+			}
+			else {
+				std::string label = paramQuantities[p]->name;
+				inputInfos[id]->name = string::f("CV %d: %s", i + 1, label.c_str());
+				inputInfos[id]->description = label;
+			}
+		}
 	}
 };
 
 static const KnobSpot kKnobs[] = {
-	{XFXOrbitModule::COMP_INPUT, 0, 48, 100, false},
-	{XFXOrbitModule::COMP_THRESHOLD, 0, 116, 100, false},
-	{XFXOrbitModule::COMP_KNEE, 0, 184, 100, false},
-	{XFXOrbitModule::COMP_RATIO, 0, 252, 100, false},
-	{XFXOrbitModule::COMP_ATTACK, 0, 48, 160, false},
-	{XFXOrbitModule::COMP_RELEASE, 0, 116, 160, false},
-	{XFXOrbitModule::COMP_OUTPUT, 0, 184, 160, false},
-	{XFXOrbitModule::COMP_MIX, 0, 252, 160, false},
+	{XFXOrbitModule::COMP_INPUT, 0, 52.5f, 100, false},
+	{XFXOrbitModule::COMP_THRESHOLD, 0, 122.5f, 100, false},
+	{XFXOrbitModule::COMP_KNEE, 0, 192.5f, 100, false},
+	{XFXOrbitModule::COMP_RATIO, 0, 262.5f, 100, false},
+	{XFXOrbitModule::COMP_ATTACK, 0, 52.5f, 160, false},
+	{XFXOrbitModule::COMP_RELEASE, 0, 122.5f, 160, false},
+	{XFXOrbitModule::COMP_OUTPUT, 0, 192.5f, 160, false},
+	{XFXOrbitModule::COMP_MIX, 0, 262.5f, 160, false},
 
-	{XFXOrbitModule::EQ_LOW_FREQ, 1, 48, 100, false},
-	{XFXOrbitModule::EQ_MID_FREQ, 1, 116, 100, false},
-	{XFXOrbitModule::EQ_HIGH_FREQ, 1, 184, 100, false},
-	{XFXOrbitModule::EQ_MID_Q, 1, 252, 100, false},
-	{XFXOrbitModule::EQ_LOW_GAIN, 1, 48, 160, false},
-	{XFXOrbitModule::EQ_MID_GAIN, 1, 116, 160, false},
-	{XFXOrbitModule::EQ_HIGH_GAIN, 1, 184, 160, false},
-	{XFXOrbitModule::EQ_MIX, 1, 252, 160, false},
+	{XFXOrbitModule::EQ_LOW_FREQ, 1, 52.5f, 100, false},
+	{XFXOrbitModule::EQ_MID_FREQ, 1, 122.5f, 100, false},
+	{XFXOrbitModule::EQ_HIGH_FREQ, 1, 192.5f, 100, false},
+	{XFXOrbitModule::EQ_MID_Q, 1, 262.5f, 100, false},
+	{XFXOrbitModule::EQ_LOW_GAIN, 1, 52.5f, 160, false},
+	{XFXOrbitModule::EQ_MID_GAIN, 1, 122.5f, 160, false},
+	{XFXOrbitModule::EQ_HIGH_GAIN, 1, 192.5f, 160, false},
+	{XFXOrbitModule::EQ_MIX, 1, 262.5f, 160, false},
 
-	{XFXOrbitModule::CHORUS_DELAY, 2, 48, 100, false},
-	{XFXOrbitModule::CHORUS_RATE, 2, 116, 100, false},
-	{XFXOrbitModule::CHORUS_DEPTH, 2, 184, 100, false},
-	{XFXOrbitModule::CHORUS_FEEDBACK, 2, 252, 100, false},
-	{XFXOrbitModule::CHORUS_SPREAD, 2, 116, 160, false},
-	{XFXOrbitModule::CHORUS_MIX, 2, 184, 160, false},
+	{XFXOrbitModule::CHORUS_DELAY, 2, 52.5f, 100, false},
+	{XFXOrbitModule::CHORUS_RATE, 2, 122.5f, 100, false},
+	{XFXOrbitModule::CHORUS_DEPTH, 2, 192.5f, 100, false},
+	{XFXOrbitModule::CHORUS_FEEDBACK, 2, 262.5f, 100, false},
+	{XFXOrbitModule::CHORUS_SPREAD, 2, 122.5f, 160, false},
+	{XFXOrbitModule::CHORUS_MIX, 2, 192.5f, 160, false},
 
-	{XFXOrbitModule::PHASER_STAGES, 3, 48, 100, true},
-	{XFXOrbitModule::PHASER_RATE, 3, 116, 100, true},
-	{XFXOrbitModule::PHASER_FREQ, 3, 184, 100, false},
-	{XFXOrbitModule::PHASER_FEEDBACK, 3, 252, 100, false},
-	{XFXOrbitModule::PHASER_SHAPE, 3, 48, 160, true},
-	{XFXOrbitModule::PHASER_OFFSET, 3, 116, 160, true},
-	{XFXOrbitModule::PHASER_SPREAD, 3, 184, 160, false},
-	{XFXOrbitModule::PHASER_MIX, 3, 252, 160, false},
+	{XFXOrbitModule::PHASER_STAGES, 3, 52.5f, 100, true},
+	{XFXOrbitModule::PHASER_RATE, 3, 122.5f, 100, true},
+	{XFXOrbitModule::PHASER_FREQ, 3, 192.5f, 100, false},
+	{XFXOrbitModule::PHASER_FEEDBACK, 3, 262.5f, 100, false},
+	{XFXOrbitModule::PHASER_SHAPE, 3, 52.5f, 160, true},
+	{XFXOrbitModule::PHASER_OFFSET, 3, 122.5f, 160, true},
+	{XFXOrbitModule::PHASER_SPREAD, 3, 192.5f, 160, false},
+	{XFXOrbitModule::PHASER_MIX, 3, 262.5f, 160, false},
 
-	{XFXOrbitModule::DIST_MODE1, 4, 48, 100, true},
-	{XFXOrbitModule::DIST_AMOUNT1, 4, 116, 100, false},
-	{XFXOrbitModule::DIST_TONE1, 4, 184, 100, false},
-	{XFXOrbitModule::DIST_BALANCE, 4, 252, 100, false},
-	{XFXOrbitModule::DIST_MODE2, 4, 48, 160, true},
-	{XFXOrbitModule::DIST_AMOUNT2, 4, 116, 160, false},
-	{XFXOrbitModule::DIST_TONE2, 4, 184, 160, false},
-	{XFXOrbitModule::DIST_MIX, 4, 252, 160, false},
+	{XFXOrbitModule::DIST_MODE1, 4, 52.5f, 100, true},
+	{XFXOrbitModule::DIST_AMOUNT1, 4, 122.5f, 100, false},
+	{XFXOrbitModule::DIST_TONE1, 4, 192.5f, 100, false},
+	{XFXOrbitModule::DIST_BALANCE, 4, 262.5f, 100, false},
+	{XFXOrbitModule::DIST_MODE2, 4, 52.5f, 160, true},
+	{XFXOrbitModule::DIST_AMOUNT2, 4, 122.5f, 160, false},
+	{XFXOrbitModule::DIST_TONE2, 4, 192.5f, 160, false},
+	{XFXOrbitModule::DIST_MIX, 4, 262.5f, 160, false},
 
-	{XFXOrbitModule::DEL_MODE, 5, 30, 100, true},
-	{XFXOrbitModule::DEL_LEFT, 5, 88, 100, true},
-	{XFXOrbitModule::DEL_RIGHT, 5, 146, 100, true},
-	{XFXOrbitModule::DEL_FEEDBACK, 5, 204, 100, true},
-	{XFXOrbitModule::DEL_MOD_AMT, 5, 262, 100, true},
-	{XFXOrbitModule::DEL_TONE, 5, 59, 160, true},
-	{XFXOrbitModule::DEL_WIDTH, 5, 117, 160, true},
-	{XFXOrbitModule::DEL_MOD_RATE, 5, 175, 160, true},
-	{XFXOrbitModule::DEL_MIX, 5, 233, 160, true},
+	{XFXOrbitModule::DEL_MODE, 5, 33.5f, 100, true},
+	{XFXOrbitModule::DEL_LEFT, 5, 95.5f, 100, true},
+	{XFXOrbitModule::DEL_RIGHT, 5, 157.5f, 100, true},
+	{XFXOrbitModule::DEL_FEEDBACK, 5, 219.5f, 100, true},
+	{XFXOrbitModule::DEL_MOD_AMT, 5, 281.5f, 100, true},
+	{XFXOrbitModule::DEL_TONE, 5, 64.5f, 160, true},
+	{XFXOrbitModule::DEL_WIDTH, 5, 126.5f, 160, true},
+	{XFXOrbitModule::DEL_MOD_RATE, 5, 188.5f, 160, true},
+	{XFXOrbitModule::DEL_MIX, 5, 250.5f, 160, true},
 
-	{XFXOrbitModule::REV_MID, 6, 48, 100, false},
-	{XFXOrbitModule::REV_LOW, 6, 116, 100, false},
-	{XFXOrbitModule::REV_CROSS, 6, 184, 100, false},
-	{XFXOrbitModule::REV_DAMP, 6, 252, 100, false},
-	{XFXOrbitModule::REV_PRE, 6, 48, 160, false},
-	{XFXOrbitModule::REV_MOD_AMT, 6, 116, 160, false},
-	{XFXOrbitModule::REV_MOD_RATE, 6, 184, 160, false},
-	{XFXOrbitModule::REV_MIX, 6, 252, 160, false},
+	{XFXOrbitModule::REV_MID, 6, 52.5f, 100, false},
+	{XFXOrbitModule::REV_LOW, 6, 122.5f, 100, false},
+	{XFXOrbitModule::REV_CROSS, 6, 192.5f, 100, false},
+	{XFXOrbitModule::REV_DAMP, 6, 262.5f, 100, false},
+	{XFXOrbitModule::REV_PRE, 6, 52.5f, 160, false},
+	{XFXOrbitModule::REV_MOD_AMT, 6, 122.5f, 160, false},
+	{XFXOrbitModule::REV_MOD_RATE, 6, 192.5f, 160, false},
+	{XFXOrbitModule::REV_MIX, 6, 262.5f, 160, false},
 };
 
 static std::shared_ptr<window::Svg> loadResSvg(const std::string& filename) {
@@ -644,73 +750,112 @@ struct TabButton : Widget {
 	}
 };
 
+struct ChainReorderAction : history::ModuleAction {
+	int oldOrder[7];
+	int newOrder[7];
+	ChainReorderAction() { name = "reorder chain"; }
+	void apply(const int src[7]) {
+		if (!APP || !APP->engine) return;
+		Module* m = APP->engine->getModule(moduleId);
+		XFXOrbitModule* mod = dynamic_cast<XFXOrbitModule*>(m);
+		if (!mod) return;
+		mod->setChainOrder(src);
+	}
+	void undo() override { apply(oldOrder); }
+	void redo() override { apply(newOrder); }
+};
+
 struct ChainDisplay : Widget {
-	XFXOrbitModule* module;
-	int fromSlot = -1;
+	XFXOrbitModule* module = NULL;
+	int dragFx = -1;
 	bool moved = false;
+	int undoOrder[7] = {};
+
 	void draw(const DrawArgs& args) override {
-		// The module browser draws this with module == nullptr. Use the power-on chain.
+		// Browser preview has no module. Match a fresh instance: legend order, only REV enabled.
 		int order[7] = {0, 1, 2, 3, 4, 5, 6};
-		int enabled[7] = {1, 1, 1, 1, 1, 1, 1};
-		int tab = 0;
+		int enabled[7] = {0, 0, 0, 0, 0, 0, 1};
 		if (module) {
 			for (int i = 0; i < 7; i++) {
 				order[i] = module->order[i];
 				enabled[i] = module->enabled[i];
 			}
-			tab = module->tab;
 		}
 		std::shared_ptr<Font> font;
 		if (APP && APP->window)
 			font = APP->window->loadFont(asset::plugin(pluginInstance, "res/Segment14.ttf"));
-		nvgFontSize(args.vg, 10);
+		nvgFontSize(args.vg, 13);
 		if (font) nvgFontFaceId(args.vg, font->handle);
 		nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
-		float sw = box.size.x / 7.f;
+		const float gap = 3.f;
+		const float pad = 2.f;
+		float slotW = (box.size.x - 6.f * gap) / 7.f;
+		float slotH = box.size.y - 2.f * pad;
+		float radius = slotH * 0.5f;
 		for (int i = 0; i < 7; i++) {
 			int fx = order[i];
 			bool on = enabled[fx] != 0;
-			if (fx == tab) {
-				nvgBeginPath(args.vg);
-				nvgRoundedRect(args.vg, sw * i + 1.5f, 2.f, sw - 3.f, box.size.y - 4.f, 2.f);
-				nvgStrokeColor(args.vg, nvgRGB(0xf2, 0xb7, 0x05));
-				nvgStrokeWidth(args.vg, 0.75f);
-				nvgStroke(args.vg);
-			}
+			float x = i * (slotW + gap);
 			NVGcolor col = on ? nvgRGB(0xf2, 0xb7, 0x05) : nvgRGB(0x6b, 0x6b, 0x6b);
+			nvgBeginPath(args.vg);
+			nvgRoundedRect(args.vg, x, pad, slotW, slotH, radius);
+			nvgStrokeColor(args.vg, col);
+			nvgStrokeWidth(args.vg, (moved && fx == dragFx) ? 1.75f : 1.f);
+			nvgStroke(args.vg);
 			nvgFillColor(args.vg, col);
-			nvgText(args.vg, sw * (i + 0.5f), box.size.y * 0.5f + 0.6f, kLcdNames[fx], NULL);
-			if (i < 6) {
-				nvgBeginPath(args.vg);
-				nvgMoveTo(args.vg, sw * (i + 1), 4);
-				nvgLineTo(args.vg, sw * (i + 1), box.size.y - 4);
-				nvgStrokeColor(args.vg, nvgRGB(0x55, 0x55, 0x55));
-				nvgStrokeWidth(args.vg, 0.5f);
-				nvgStroke(args.vg);
-			}
+			nvgText(args.vg, x + slotW * 0.5f, box.size.y * 0.5f + 0.5f, kLcdNames[fx], NULL);
 		}
 	}
 	int slotAt(float x) {
+		if (x < 0.f) return 0;
+		if (x >= box.size.x) return 6;
 		int s = (int)(x / (box.size.x / 7.f));
 		return clamp(s, 0, 6);
 	}
+	void followPointer() {
+		if (!module || dragFx < 0 || !APP || !APP->scene) return;
+		Vec local = APP->scene->mousePos.minus(getAbsoluteOffset(Vec(0, 0)));
+		if (module->dragEffectToSlot(dragFx, slotAt(local.x)))
+			moved = true;
+	}
 	void onButton(const event::Button& e) override {
+		if (!module) return;
 		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS) {
-			fromSlot = slotAt(e.pos.x);
+			int slot = slotAt(e.pos.x);
+			dragFx = module->order[slot];
 			moved = false;
+			for (int i = 0; i < 7; i++) undoOrder[i] = module->order[i];
 			e.consume(this);
 		}
 	}
 	void onDragMove(const event::DragMove& e) override {
-		if (std::fabs(e.mouseDelta.x) + std::fabs(e.mouseDelta.y) > 0.5f) moved = true;
+		followPointer();
 	}
 	void onDragEnd(const event::DragEnd& e) override {
-		if (!module || fromSlot < 0) return;
-		Vec local = APP->scene->mousePos.minus(getAbsoluteOffset(Vec(0, 0)));
-		int to = slotAt(local.x);
-		if (!moved) module->toggleSlot(fromSlot);
-		else module->moveSlot(fromSlot, to);
-		fromSlot = -1;
+		if (!module || dragFx < 0) {
+			dragFx = -1;
+			return;
+		}
+		followPointer();
+		if (!moved) {
+			module->toggleEffect(dragFx);
+		}
+		else if (APP && APP->history && module->id >= 0) {
+			bool changed = false;
+			for (int i = 0; i < 7; i++)
+				if (undoOrder[i] != module->order[i]) changed = true;
+			if (changed) {
+				ChainReorderAction* action = new ChainReorderAction;
+				action->moduleId = module->id;
+				for (int i = 0; i < 7; i++) {
+					action->oldOrder[i] = undoOrder[i];
+					action->newOrder[i] = module->order[i];
+				}
+				APP->history->push(action);
+			}
+		}
+		dragFx = -1;
+		moved = false;
 	}
 };
 
@@ -727,9 +872,16 @@ struct XFXOrbitWidget : ModuleWidget {
 		mod = module;
 		for (int i = 0; i < 7; i++)
 			panels[i] = loadResSvg(string::f("res/XFXOrbitPanel%d.svg", i));
-		setPanel(panels[0]);
-		shown = 0;
-		box.size = Vec(300, 380);
+		// Fresh instance and the browser preview open on REV. A saved patch's tab is already on the module.
+		int initialTab = module ? module->tab : 6;
+		setPanel(panels[initialTab]);
+		shown = initialTab;
+		box.size = Vec(315, 380);
+
+		addChild(createWidget<ScrewSilver>(Vec(RACK_GRID_WIDTH, 0)));
+		addChild(createWidget<ScrewSilver>(Vec(box.size.x - 2 * RACK_GRID_WIDTH, 0)));
+		addChild(createWidget<ScrewSilver>(Vec(RACK_GRID_WIDTH, RACK_GRID_HEIGHT - RACK_GRID_WIDTH)));
+		addChild(createWidget<ScrewSilver>(Vec(box.size.x - 2 * RACK_GRID_WIDTH, RACK_GRID_HEIGHT - RACK_GRID_WIDTH)));
 
 		for (int i = 0; i < 7; i++) {
 			TabButton* b = new TabButton();
@@ -761,27 +913,24 @@ struct XFXOrbitWidget : ModuleWidget {
 		auto addOut = [&](float cx, float cy, int id) {
 			addOutput(createOutputCentered<XFXOrbitPort>(Vec(cx, cy), module, id));
 		};
-		addIn(40, 262, XFXOrbitModule::SIDE_INPUT);
-		addIn(95, 262, XFXOrbitModule::SYNC_INPUT);
-		addIn(150, 262, XFXOrbitModule::CV1_INPUT);
-		addIn(205, 262, XFXOrbitModule::CV2_INPUT);
-		addIn(260, 262, XFXOrbitModule::CV3_INPUT);
-		addIn(40, 312, XFXOrbitModule::IN_L_INPUT);
-		addIn(85, 312, XFXOrbitModule::IN_R_INPUT);
-		addOut(215, 312, XFXOrbitModule::OUT_L_OUTPUT);
-		addOut(260, 312, XFXOrbitModule::OUT_R_OUTPUT);
+		addIn(47.5f, 273, XFXOrbitModule::SIDE_INPUT);
+		addIn(102.5f, 273, XFXOrbitModule::SYNC_INPUT);
+		addIn(157.5f, 273, XFXOrbitModule::CV1_INPUT);
+		addIn(212.5f, 273, XFXOrbitModule::CV2_INPUT);
+		addIn(267.5f, 273, XFXOrbitModule::CV3_INPUT);
+		addIn(47.5f, 318, XFXOrbitModule::IN_L_INPUT);
+		addIn(92.5f, 318, XFXOrbitModule::IN_R_INPUT);
+		addOut(222.5f, 318, XFXOrbitModule::OUT_L_OUTPUT);
+		addOut(267.5f, 318, XFXOrbitModule::OUT_R_OUTPUT);
 
 		ChainDisplay* chain = new ChainDisplay();
 		chain->module = module;
-		chain->box.pos = Vec(46, 210);
-		chain->box.size = Vec(240, 16);
+		chain->box.pos = Vec(16, 216);
+		chain->box.size = Vec(283, 22);
 		addChild(chain);
 
-		int tab = module ? module->tab : 0;
 		for (int i = 0; i < knobCount; i++)
-			knobs[i]->visible = knobTab[i] == tab;
-		if (tab != shown)
-			applyTab(tab);
+			knobs[i]->visible = knobTab[i] == initialTab;
 	}
 
 	void applyTab(int tab) {
@@ -795,7 +944,8 @@ struct XFXOrbitWidget : ModuleWidget {
 
 	void step() override {
 		ModuleWidget::step();
-		applyTab(mod ? mod->tab : 0);
+		if (mod) mod->refreshCvPorts();
+		applyTab(mod ? mod->tab : 6);
 	}
 
 	void appendContextMenu(Menu* menu) override {
@@ -809,15 +959,38 @@ struct XFXOrbitWidget : ModuleWidget {
 				sub->addChild(createMenuItem("Medium (2x)", m->oversample == 1 ? "✓" : "", [=]() { m->oversample = 1; }));
 				sub->addChild(createMenuItem("High (4x)", m->oversample == 2 ? "✓" : "", [=]() { m->oversample = 2; }));
 			}));
+		static const struct { int first; int count; const char* name; } groups[] = {
+			{XFXOrbitModule::COMP_INPUT, 8, "Compressor"},
+			{XFXOrbitModule::EQ_LOW_FREQ, 8, "EQ"},
+			{XFXOrbitModule::CHORUS_DELAY, 6, "Chorus"},
+			{XFXOrbitModule::PHASER_STAGES, 8, "Phaser"},
+			{XFXOrbitModule::DIST_MODE1, 8, "Distortion"},
+			{XFXOrbitModule::DEL_MODE, 9, "Delay"},
+			{XFXOrbitModule::REV_MID, 8, "Reverb"},
+		};
 		for (int cv = 0; cv < 3; cv++) {
 			menu->addChild(createSubmenuItem(string::f("CV %d assign", cv + 1),
 				m->cvAssign[cv] < 0 ? "Off" : m->paramQuantities[m->cvAssign[cv]]->name,
 				[=](Menu* sub) {
-					sub->addChild(createMenuItem("Off", m->cvAssign[cv] < 0 ? "✓" : "", [=]() { m->cvAssign[cv] = -1; }));
-					for (int p = 0; p < XFXOrbitModule::CV_ATTEN1; p++) {
-						std::string mark = m->cvAssign[cv] == p ? "✓" : "";
-						std::string label = m->paramQuantities[p]->name;
-						sub->addChild(createMenuItem(label, mark, [=]() { m->cvAssign[cv] = p; }));
+					sub->addChild(createMenuItem("Off", m->cvAssign[cv] < 0 ? "✓" : "", [=]() {
+						m->cvAssign[cv] = -1;
+						m->refreshCvPorts();
+					}));
+					for (int gi = 0; gi < 7; gi++) {
+						int first = groups[gi].first;
+						int count = groups[gi].count;
+						std::string groupName = groups[gi].name;
+						sub->addChild(createSubmenuItem(groupName, "", [=](Menu* fxMenu) {
+							for (int n = 0; n < count; n++) {
+								int p = first + n;
+								std::string mark = m->cvAssign[cv] == p ? "✓" : "";
+								std::string label = m->paramQuantities[p]->name;
+								fxMenu->addChild(createMenuItem(label, mark, [=]() {
+									m->cvAssign[cv] = p;
+									m->refreshCvPorts();
+								}));
+							}
+						}));
 					}
 				}));
 		}
@@ -860,10 +1033,139 @@ static int orbitCheckOneWidget(XFXOrbitWidget* w, bool preview) {
 	}
 	// SvgPanel::step reads APP->window, which the module browser has and this
 	// harness does not. Construction is what the browser aborts in.
+	fails += orbitWidgetFail(std::fabs(w->box.size.x - 315.f) < 0.5f, "21 HP width");
+	fails += orbitWidgetFail(std::fabs(w->box.size.y - 380.f) < 0.5f, "panel height");
+	fails += orbitWidgetFail(w->shown == 6, "REV tab shown");
 	int visible = 0;
-	for (int i = 0; i < w->knobCount; i++)
-		if (w->knobs[i]->visible) visible++;
-	fails += orbitWidgetFail(visible == 8, "preview shows one tab of knobs");
+	int visibleRev = 0;
+	for (int i = 0; i < w->knobCount; i++) {
+		if (!w->knobs[i]->visible) continue;
+		visible++;
+		if (w->knobTab[i] == 6) visibleRev++;
+	}
+	fails += orbitWidgetFail(visible == 8 && visibleRev == 8, "REV tab knobs visible");
+	if (!preview && w->mod) {
+		fails += orbitWidgetFail(w->mod->tab == 6, "init tab is REV");
+		for (int i = 0; i < 7; i++) {
+			fails += orbitWidgetFail(w->mod->order[i] == i, "legend chain order");
+			fails += orbitWidgetFail(w->mod->enabled[i] == (i == 6 ? 1 : 0), "only REV enabled");
+		}
+	}
+	return fails;
+}
+
+static bool orbitOrderIs(XFXOrbitModule* m, const int expect[7]) {
+	for (int i = 0; i < 7; i++)
+		if (m->order[i] != expect[i]) return false;
+	int live[7], en[7];
+	m->loadChain(live, en);
+	for (int i = 0; i < 7; i++) {
+		if (live[i] != expect[i]) return false;
+		if (en[i] != m->enabled[i]) return false;
+	}
+	bool seen[7] = {};
+	for (int i = 0; i < 7; i++) {
+		if (expect[i] < 0 || expect[i] > 6 || seen[expect[i]]) return false;
+		seen[expect[i]] = true;
+	}
+	return true;
+}
+
+// Live reorder: the dragged effect steps through every slot the pointer enters, both directions.
+int orbitCheckChain() {
+	int fails = 0;
+	XFXOrbitModule* m = new XFXOrbitModule;
+	const int legend[7] = {0, 1, 2, 3, 4, 5, 6};
+	fails += orbitWidgetFail(orbitOrderIs(m, legend), "default order");
+	fails += orbitWidgetFail(m->tab == 6 && m->enabled[6] == 1 && m->enabled[0] == 0, "default only REV");
+
+	// Drag COMP (effect 0) one slot at a time to the right, then back left.
+	fails += orbitWidgetFail(m->dragEffectToSlot(0, 1), "step to slot 1");
+	const int s1[7] = {1, 0, 2, 3, 4, 5, 6};
+	fails += orbitWidgetFail(orbitOrderIs(m, s1), "order after slot 1");
+	fails += orbitWidgetFail(m->dragEffectToSlot(0, 2), "step to slot 2");
+	const int s2[7] = {1, 2, 0, 3, 4, 5, 6};
+	fails += orbitWidgetFail(orbitOrderIs(m, s2), "order after slot 2");
+	fails += orbitWidgetFail(m->dragEffectToSlot(0, 3), "step to slot 3");
+	const int s3[7] = {1, 2, 3, 0, 4, 5, 6};
+	fails += orbitWidgetFail(orbitOrderIs(m, s3), "order after slot 3");
+	fails += orbitWidgetFail(m->dragEffectToSlot(0, 1), "step back to slot 1");
+	fails += orbitWidgetFail(orbitOrderIs(m, s1), "order after reversing to slot 1");
+
+	// A jump still walks the slots in between, and matches stepping one at a time.
+	fails += orbitWidgetFail(m->dragEffectToSlot(0, 4), "jump to slot 4");
+	const int s4[7] = {1, 2, 3, 4, 0, 5, 6};
+	fails += orbitWidgetFail(orbitOrderIs(m, s4), "order after jump to slot 4");
+	m->setChainOrder(s1);
+	m->dragEffectToSlot(0, 2);
+	m->dragEffectToSlot(0, 3);
+	m->dragEffectToSlot(0, 4);
+	fails += orbitWidgetFail(orbitOrderIs(m, s4), "stepped path matches jump");
+
+	// Outside the display clamps to the end slots.
+	fails += orbitWidgetFail(m->dragEffectToSlot(0, 99), "clamp to last slot");
+	const int s6[7] = {1, 2, 3, 4, 5, 6, 0};
+	fails += orbitWidgetFail(orbitOrderIs(m, s6), "order at last slot");
+	fails += orbitWidgetFail(m->dragEffectToSlot(0, -5), "clamp to first slot");
+	fails += orbitWidgetFail(orbitOrderIs(m, legend), "order back at legend");
+	fails += orbitWidgetFail(!m->dragEffectToSlot(0, 0), "same slot is not a move");
+
+	// Bypass toggle does not reorder. DSP reads the published snapshot.
+	int before = m->enabled[0];
+	m->toggleEffect(0);
+	fails += orbitWidgetFail(m->enabled[0] != before, "toggle bypass");
+	fails += orbitWidgetFail(orbitOrderIs(m, legend), "toggle keeps order");
+	m->applyChain();
+	fails += orbitWidgetFail(m->props.fx_comp_slot == 0, "dsp comp slot");
+	fails += orbitWidgetFail(m->props.fx_comp_enable == m->enabled[0], "dsp comp enable");
+	fails += orbitWidgetFail(m->props.fx_reverb_slot == 6 && m->props.fx_reverb_enable == 1, "dsp reverb still on");
+	m->dragEffectToSlot(0, 3);
+	m->applyChain();
+	fails += orbitWidgetFail(m->props.fx_comp_slot == 3, "dsp follows live reorder");
+	fails += orbitWidgetFail(m->props.fx_eq_slot == 0, "dsp eq shifted");
+
+	int snapped[7];
+	for (int i = 0; i < 7; i++) snapped[i] = m->order[i];
+	m->dragEffectToSlot(6, 0);
+	m->setChainOrder(snapped);
+	fails += orbitWidgetFail(orbitOrderIs(m, snapped), "undo restores the pre-drag order");
+
+	// Initialize restores the fresh-module chain. A saved alpha patch still loads.
+	m->tab = 1;
+	m->enabled[0] = 1;
+	m->onReset({});
+	fails += orbitWidgetFail(m->tab == 6, "reset tab is REV");
+	fails += orbitWidgetFail(orbitOrderIs(m, legend), "reset order");
+	for (int i = 0; i < 7; i++)
+		fails += orbitWidgetFail(m->enabled[i] == (i == 6 ? 1 : 0), "reset only REV");
+
+	json_t* root = json_object();
+	json_object_set_new(root, "tab", json_integer(2));
+	json_t* oj = json_array();
+	json_t* ej = json_array();
+	const int saved[7] = {6, 5, 4, 3, 2, 1, 0};
+	for (int i = 0; i < 7; i++) {
+		json_array_append_new(oj, json_integer(saved[i]));
+		json_array_append_new(ej, json_integer(1));
+	}
+	json_object_set_new(root, "order", oj);
+	json_object_set_new(root, "enabled", ej);
+	m->dataFromJson(root);
+	json_decref(root);
+	fails += orbitWidgetFail(m->tab == 2, "saved tab loads");
+	fails += orbitWidgetFail(orbitOrderIs(m, saved), "saved order loads");
+	bool allOn = true;
+	for (int i = 0; i < 7; i++) if (!m->enabled[i]) allOn = false;
+	fails += orbitWidgetFail(allOn, "saved enables load");
+
+	m->cvAssign[0] = XFXOrbitModule::REV_MIX;
+	m->refreshCvPorts();
+	fails += orbitWidgetFail(m->inputInfos[XFXOrbitModule::CV1_INPUT]->description == "Reverb - Mix", "cv port description");
+	fails += orbitWidgetFail(m->paramQuantities[XFXOrbitModule::COMP_MIX]->name == "Compressor - Mix", "mix names are prefixed");
+	fails += orbitWidgetFail(m->paramQuantities[XFXOrbitModule::REV_MIX]->name == "Reverb - Mix", "reverb mix name");
+
+	delete m;
+	if (!fails) std::printf("chain reorder ok\n");
 	return fails;
 }
 
