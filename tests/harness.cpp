@@ -199,6 +199,8 @@ int main() {
 	// if a port's type was left as the default INPUT.
 	extern int orbitCheckWidgets(const char* pluginDir);
 	extern int orbitCheckChain();
+	extern int orbitCheckSyncDisplay();
+	extern int orbitCheckChainFont();
 	const char* pluginDir = std::getenv("ORBIT_PLUGIN_DIR");
 	if (!pluginDir) pluginDir = ".";
 	int widgetFails = orbitCheckWidgets(pluginDir);
@@ -210,6 +212,16 @@ int main() {
 	int chainFails = orbitCheckChain();
 	if (chainFails) {
 		std::printf("%d chain failure(s)\n", chainFails);
+		return 1;
+	}
+	int syncFails = orbitCheckSyncDisplay();
+	if (syncFails) {
+		std::printf("%d sync-display failure(s)\n", syncFails);
+		return 1;
+	}
+	int fontFails = orbitCheckChainFont();
+	if (fontFails) {
+		std::printf("%d chain-font failure(s)\n", fontFails);
 		return 1;
 	}
 	std::printf("all checks passed\n");

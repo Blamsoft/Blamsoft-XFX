@@ -6,9 +6,11 @@
 #include "simd.h"
 #include "effects.h"
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <algorithm>
 #if defined(__SSE__)
 #include <xmmintrin.h>
@@ -29,6 +31,15 @@ static void enableFlushToZero() {
 }
 
 static const char* kLcdNames[] = {"COMP", "EQ", "CHOR", "PHSR", "DIST", "DEL", "REV"};
+// Chain LCD geometry. Segment14's widest names (COMP, CHOR, PHSR, DIST) are 2.6 em.
+// 11 px keeps that advance inside the capsule with margin at the glyph corners.
+static const float kChainFontPx = 11.f;
+static const float kChainBoxX = 16.f;
+static const float kChainBoxY = 216.f;
+static const float kChainBoxW = 283.f;
+static const float kChainBoxH = 22.f;
+static const float kChainGap = 3.f;
+static const float kChainPad = 2.f;
 static const int kDelayModeMap[] = {
 	FX_DELAY_MODE_NORMAL_100PERCENT_SPREAD,
 	FX_DELAY_MODE_PING_PONG_LEFT_100PERCENT_SPREAD,
@@ -92,16 +103,38 @@ struct XFXOrbitModule : Module {
 	struct OrbitQuantity : ParamQuantity {
 		enum Kind { LIN, POW10, POW2, ENUM, TIME, RATE } kind = LIN;
 		float a = 0, b = 1, c = 0;
+		bool clockSynced() const {
+			XFXOrbitModule* m = dynamic_cast<XFXOrbitModule*>(module);
+			return m && m->syncClocked();
+		}
+		// Delay times and mod rates switch to a note division while SYNC is patched.
+		// Phaser rate is always a division.
+		bool showsDivision() const {
+			if (paramId == PHASER_RATE) return true;
+			return (kind == TIME || kind == RATE) && clockSynced();
+		}
+		int divisionCount() const {
+			return paramId == PHASER_RATE ? 22 : 15;
+		}
+		const char* divisionName(int index) const {
+			if (index < 0 || index >= divisionCount()) return "";
+			return paramId == PHASER_RATE ? kPhaserDiv[index] : kDelayDiv[index];
+		}
+		void setDivisionIndex(int index) {
+			int n = divisionCount();
+			index = clamp(index, 0, n - 1);
+			if (paramId == PHASER_RATE) setValue((float)index);
+			else setValue((float)index / 14.f);
+		}
 		float getDisplayValue() override {
 			float v = getValue();
-			XFXOrbitModule* m = dynamic_cast<XFXOrbitModule*>(module);
 			if (kind == TIME) {
-				if (m && m->syncClocked())
+				if (clockSynced())
 					return (float)(int)std::round(clamp(v, 0.f, 1.f) * 14.f);
 				return 0.0064f * std::pow(2.f / 0.0064f, v) * 1000.f;
 			}
 			if (kind == RATE) {
-				if (m && m->syncClocked())
+				if (clockSynced())
 					return (float)(int)std::round(clamp(v, 0.f, 1.f) * 14.f);
 				return a * std::pow(10.f, b + c * v);
 			}
@@ -111,6 +144,10 @@ struct XFXOrbitModule : Module {
 			return v;
 		}
 		void setDisplayValue(float displayValue) override {
+			if ((kind == TIME || kind == RATE) && clockSynced()) {
+				setDivisionIndex((int)std::round(displayValue));
+				return;
+			}
 			if (kind == ENUM) { setValue(displayValue); return; }
 			if (kind == LIN) { setValue((displayValue - a) / b); return; }
 			if (kind == TIME) {
@@ -130,24 +167,51 @@ struct XFXOrbitModule : Module {
 			}
 		}
 		std::string getDisplayValueString() override {
-			XFXOrbitModule* m = dynamic_cast<XFXOrbitModule*>(module);
 			int id = paramId;
 			if (id == PHASER_STAGES) {
 				int n = (int)std::round(getValue());
 				return n >= 7 ? "Chorus" : string::f("%d", n);
 			}
-			if (id == PHASER_RATE) return kPhaserDiv[(int)std::round(clamp(getValue(), 0.f, 21.f))];
+			if (id == PHASER_RATE) return divisionName((int)std::round(clamp(getValue(), 0.f, 21.f)));
 			if (id == PHASER_SHAPE) return kPhaserShape[(int)std::round(clamp(getValue(), 0.f, 5.f))];
 			if (id == PHASER_OFFSET) return kPhaserOffset[(int)std::round(clamp(getValue(), 0.f, 3.f))];
 			if (id == DIST_MODE1 || id == DIST_MODE2) return kDistMode[(int)std::round(clamp(getValue(), 0.f, 6.f))];
 			if (id == DEL_MODE) return kDelayModeName[(int)std::round(clamp(getValue(), 0.f, 2.f))];
-			if (kind == TIME || kind == RATE) {
-				if (m && m->syncClocked()) {
-					int idx = (int)std::round(clamp(getValue(), 0.f, 1.f) * 14.f);
-					return kDelayDiv[idx];
+			if ((kind == TIME || kind == RATE) && clockSynced())
+				return divisionName((int)std::round(clamp(getValue(), 0.f, 1.f) * 14.f));
+			return ParamQuantity::getDisplayValueString();
+		}
+		std::string getUnit() override {
+			if (showsDivision()) return " div";
+			return ParamQuantity::getUnit();
+		}
+		void setDisplayValueString(std::string s) override {
+			if (!showsDivision()) {
+				ParamQuantity::setDisplayValueString(s);
+				return;
+			}
+			std::string t = s;
+			for (char& c : t) c = (char)std::tolower((unsigned char)c);
+			while (!t.empty() && std::isspace((unsigned char)t.front())) t.erase(t.begin());
+			while (!t.empty() && std::isspace((unsigned char)t.back())) t.pop_back();
+			if (t.size() >= 4 && t.compare(t.size() - 4, 4, " div") == 0)
+				t = t.substr(0, t.size() - 4);
+			while (!t.empty() && std::isspace((unsigned char)t.back())) t.pop_back();
+			for (int i = 0; i < divisionCount(); i++) {
+				std::string name = divisionName(i);
+				for (char& c : name) c = (char)std::tolower((unsigned char)c);
+				if (t == name) {
+					setDivisionIndex(i);
+					return;
 				}
 			}
-			return ParamQuantity::getDisplayValueString();
+			char* end = NULL;
+			float v = std::strtof(t.c_str(), &end);
+			if (end != t.c_str()) {
+				while (*end && std::isspace((unsigned char)*end)) end++;
+				if (*end == 0)
+					setDivisionIndex((int)std::round(v));
+			}
 		}
 	};
 
@@ -784,11 +848,11 @@ struct ChainDisplay : Widget {
 		std::shared_ptr<Font> font;
 		if (APP && APP->window)
 			font = APP->window->loadFont(asset::plugin(pluginInstance, "res/Segment14.ttf"));
-		nvgFontSize(args.vg, 13);
+		nvgFontSize(args.vg, kChainFontPx);
 		if (font) nvgFontFaceId(args.vg, font->handle);
 		nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
-		const float gap = 3.f;
-		const float pad = 2.f;
+		const float gap = kChainGap;
+		const float pad = kChainPad;
 		float slotW = (box.size.x - 6.f * gap) / 7.f;
 		float slotH = box.size.y - 2.f * pad;
 		float radius = slotH * 0.5f;
@@ -925,8 +989,8 @@ struct XFXOrbitWidget : ModuleWidget {
 
 		ChainDisplay* chain = new ChainDisplay();
 		chain->module = module;
-		chain->box.pos = Vec(16, 216);
-		chain->box.size = Vec(283, 22);
+		chain->box.pos = Vec(kChainBoxX, kChainBoxY);
+		chain->box.size = Vec(kChainBoxW, kChainBoxH);
 		addChild(chain);
 
 		for (int i = 0; i < knobCount; i++)
@@ -1166,6 +1230,136 @@ int orbitCheckChain() {
 
 	delete m;
 	if (!fails) std::printf("chain reorder ok\n");
+	return fails;
+}
+
+static int orbitExpectStr(const std::string& got, const char* expect, const char* msg) {
+	if (got == expect) return 0;
+	std::fprintf(stderr, "FAIL %s: got \"%s\" expected \"%s\"\n", msg, got.c_str(), expect);
+	return 1;
+}
+
+// Rack's tooltip is "Name: <value><unit>". The value the user reads is the suffix.
+static int orbitExpectEnding(const std::string& got, const char* suffix, const char* msg) {
+	std::string tail = suffix;
+	if (got.size() >= tail.size() && got.compare(got.size() - tail.size(), tail.size(), tail) == 0)
+		return 0;
+	std::fprintf(stderr, "FAIL %s: got \"%s\" expected to end with \"%s\"\n", msg, got.c_str(), suffix);
+	return 1;
+}
+
+static bool orbitNear(const std::string& s, float expect) {
+	char* end = NULL;
+	float v = std::strtof(s.c_str(), &end);
+	return end != s.c_str() && std::fabs(v - expect) < 0.05f;
+}
+
+// Synced divisions read as "3/8 div". Free delay times stay in ms and free rates stay in Hz.
+int orbitCheckSyncDisplay() {
+	int fails = 0;
+	// ParamQuantity::setValue writes through the engine. A stand-in is enough for the text field.
+	Context* previous = contextGet();
+	Context ctx;
+	unsigned char engineInternal[0x200] = {};
+	struct EngineHead { void* internal; };
+	EngineHead engineHead;
+	engineHead.internal = engineInternal;
+	ctx.engine = reinterpret_cast<engine::Engine*>(&engineHead);
+	contextSet(&ctx);
+
+	XFXOrbitModule* m = new XFXOrbitModule;
+	auto* left = (XFXOrbitModule::OrbitQuantity*)m->paramQuantities[XFXOrbitModule::DEL_LEFT];
+	auto* right = (XFXOrbitModule::OrbitQuantity*)m->paramQuantities[XFXOrbitModule::DEL_RIGHT];
+	auto* dRate = (XFXOrbitModule::OrbitQuantity*)m->paramQuantities[XFXOrbitModule::DEL_MOD_RATE];
+	auto* rRate = (XFXOrbitModule::OrbitQuantity*)m->paramQuantities[XFXOrbitModule::REV_MOD_RATE];
+	auto* phaser = (XFXOrbitModule::OrbitQuantity*)m->paramQuantities[XFXOrbitModule::PHASER_RATE];
+	auto* chorus = (XFXOrbitModule::OrbitQuantity*)m->paramQuantities[XFXOrbitModule::CHORUS_RATE];
+
+	left->setDisplayValueString("250");
+	fails += orbitExpectStr(left->getUnit(), " ms", "free left unit");
+	fails += orbitWidgetFail(orbitNear(left->getDisplayValueString(), 250.f), "free left reads back in ms");
+	fails += orbitWidgetFail(left->getString().find("div") == std::string::npos, "free left has no div");
+	fails += orbitExpectEnding(left->getString(), "250 ms", "free left full string");
+
+	right->setDisplayValueString("80");
+	fails += orbitExpectStr(right->getUnit(), " ms", "free right unit");
+	fails += orbitWidgetFail(orbitNear(right->getDisplayValueString(), 80.f), "free right reads back in ms");
+
+	dRate->setDisplayValueString("4");
+	fails += orbitExpectStr(dRate->getUnit(), " Hz", "free delay rate unit");
+	fails += orbitWidgetFail(orbitNear(dRate->getDisplayValueString(), 4.f), "free delay rate reads back in Hz");
+
+	rRate->setDisplayValueString("1.5");
+	fails += orbitExpectStr(rRate->getUnit(), " Hz", "free reverb rate unit");
+	fails += orbitWidgetFail(orbitNear(rRate->getDisplayValueString(), 1.5f), "free reverb rate reads back in Hz");
+
+	chorus->setDisplayValueString("2");
+	fails += orbitExpectStr(chorus->getUnit(), " Hz", "chorus rate stays in Hz");
+
+	phaser->setDisplayValueString("1/8");
+	fails += orbitExpectStr(phaser->getDisplayValueString(), "1/8", "phaser division");
+	fails += orbitExpectStr(phaser->getUnit(), " div", "phaser unit");
+	fails += orbitExpectEnding(phaser->getString(), "1/8 div", "phaser full string");
+	phaser->setDisplayValueString("1/8T div");
+	fails += orbitExpectEnding(phaser->getString(), "1/8T div", "phaser typed with unit");
+
+	m->inputs[XFXOrbitModule::SYNC_INPUT].channels = 1;
+
+	left->setDisplayValueString("3/8");
+	fails += orbitExpectStr(left->getDisplayValueString(), "3/8", "synced left division");
+	fails += orbitExpectStr(left->getUnit(), " div", "synced left unit");
+	fails += orbitExpectEnding(left->getString(), "3/8 div", "synced left full string");
+	left->setDisplayValueString("1/8T div");
+	fails += orbitExpectEnding(left->getString(), "1/8T div", "synced left typed with unit");
+	fails += orbitWidgetFail(left->getString().find("ms") == std::string::npos, "synced left has no ms");
+
+	right->setDisplayValueString("1/4");
+	fails += orbitExpectEnding(right->getString(), "1/4 div", "synced right full string");
+
+	dRate->setDisplayValueString("3/16");
+	fails += orbitExpectEnding(dRate->getString(), "3/16 div", "synced delay rate");
+	fails += orbitWidgetFail(dRate->getString().find("Hz") == std::string::npos, "synced delay rate has no Hz");
+
+	rRate->setDisplayValueString("1/8");
+	fails += orbitExpectEnding(rRate->getString(), "1/8 div", "synced reverb rate");
+
+	fails += orbitExpectStr(chorus->getUnit(), " Hz", "chorus rate ignores sync");
+	fails += orbitExpectEnding(phaser->getString(), "1/8T div", "phaser stays a division while synced");
+
+	m->inputs[XFXOrbitModule::SYNC_INPUT].channels = 0;
+	left->setDisplayValueString("120");
+	fails += orbitExpectStr(left->getUnit(), " ms", "unsynced left unit");
+	fails += orbitWidgetFail(orbitNear(left->getDisplayValueString(), 120.f), "typing ms after sync");
+	dRate->setDisplayValueString("5");
+	fails += orbitExpectStr(dRate->getUnit(), " Hz", "unsynced delay rate unit");
+	fails += orbitWidgetFail(orbitNear(dRate->getDisplayValueString(), 5.f), "typing Hz after sync");
+
+	ctx.engine = NULL;
+	contextSet(previous);
+	delete m;
+	if (!fails) std::printf("sync display ok\n");
+	return fails;
+}
+
+// Widest chain names are 2.6 em. The capsule must clear that advance by 2 px at the glyph corners.
+int orbitCheckChainFont() {
+	const float s = kChainFontPx;
+	const float slotW = (kChainBoxW - 6.f * kChainGap) / 7.f;
+	const float slotH = kChainBoxH - 2.f * kChainPad;
+	const float stroke = 1.f;
+	const float innerW = slotW - stroke;
+	const float radius = (slotH - stroke) * 0.5f;
+	const float halfInk = 0.38f * s;
+	int fails = 0;
+	fails += orbitWidgetFail(halfInk < radius, "chain glyphs shorter than the capsule");
+	float inset = radius - std::sqrt(radius * radius - halfInk * halfInk);
+	float usable = innerW - 2.f * inset;
+	float textW = 2.6f * s;
+	fails += orbitWidgetFail(textW + 4.f <= usable, "widest chain name has 2 px of side margin");
+	if (fails)
+		std::fprintf(stderr, "chain font %.1f px, text %.2f, usable %.2f\n", s, textW, usable);
+	else
+		std::printf("chain font %.0f px ok (text %.1f, usable %.1f)\n", s, textW, usable);
 	return fails;
 }
 

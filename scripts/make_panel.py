@@ -120,7 +120,9 @@ KNOBS = {
 # Fresh-module default: only REV is enabled. Renders show that state (gold REV, gray rest).
 ENABLED = {'REV'}
 
-def build(tab_idx, artwork=True):
+def build(tab_idx, artwork=True, enabled=None):
+    if enabled is None:
+        enabled = ENABLED
     tab = TABS[tab_idx]
     e = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">',
          f'<title>XFX multi-FX mockup - {tab} tab</title>',
@@ -173,15 +175,15 @@ def build(tab_idx, artwork=True):
     if artwork:
         # Match ChainDisplay: every slot outlined, gold when enabled, gray when bypassed, inset so neighbours and the rules don't touch.
         wx, wy, ww, wh = 16, 216, 283, 22
-        gap, pad, font = 3.0, 2.0, 13.0
+        gap, pad, font = 3.0, 2.0, 11.0
         slot_w = (ww - 6 * gap) / 7
         slot_h = wh - 2 * pad
         for i, t in enumerate(LCD):
             x = wx + i * (slot_w + gap)
             y = wy + pad
-            col = ACCENT if t in ENABLED else '#6b6b6b'
+            col = ACCENT if t in enabled else '#6b6b6b'
             e.append(f'<rect x="{x:.2f}" y="{y:.2f}" width="{slot_w:.2f}" height="{slot_h:.2f}" rx="{slot_h / 2:.2f}" style="fill: none;stroke: {col};stroke-width: 1"/>')
-            e.append(f'<text x="{x + slot_w / 2:.2f}" y="{y + slot_h / 2 + font * 0.36:.2f}" text-anchor="middle" style="font-family: Segment14; font-size: {font:.0f}px; fill: {col}">{t}</text>')
+            e.append(f'<text x="{x + slot_w / 2:.2f}" y="{y + slot_h / 2 + font * 0.38:.2f}" text-anchor="middle" style="font-family: Segment14; font-size: {font:.0f}px; fill: {col}">{t}</text>')
     e.append(f'<line x1="16" y1="246" x2="299" y2="246" style="fill: none;stroke: {DARKLINE};stroke-miterlimit: 10"/>')
     # CV jacks (fixed on every tab), recentered with the wider panel
     for lab, x in [('SIDE', 47.5), ('SYNC', 102.5), ('CV 1', 157.5), ('CV 2', 212.5), ('CV 3', 267.5)]:
@@ -210,3 +212,8 @@ if __name__ == '__main__':
         png = f'{shot}/orbit-tab-{i + 1}-{FILES[i]}.png'
         cairosvg.svg2png(bytestring=full.encode(), write_to=png, scale=2)
         print(png)
+    # REV tab with a mix of enabled and bypassed slots, so the chain fit is visible in both colours.
+    mix = build(6, artwork=True, enabled={'COMP', 'CHOR', 'DIST', 'REV'})
+    mix_png = f'{shot}/orbit-chain-rev-mix.png'
+    cairosvg.svg2png(bytestring=mix.encode(), write_to=mix_png, scale=2)
+    print(mix_png)
