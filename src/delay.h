@@ -1,0 +1,48 @@
+#define DELAY_UPDATE_DIVIDER 64
+#define DELAY_REV_CROSSFADE_SAMPLES 100
+
+class delay_t {
+private:
+	// data
+    bool rev_time_match;
+    TJBox_Float32 l_rev_delay_offset;
+    TJBox_Float32 r_rev_delay_offset;
+    TJBox_Float32 l_rev_delay_offset_cf;
+    TJBox_Float32 r_rev_delay_offset_cf;
+    TJBox_Float32 l_rev_crossfade_counter;
+    TJBox_Float32 r_rev_crossfade_counter;
+	int update_counter;
+	TJBox_Float32 iir_new;
+	TJBox_Float32 iir_old;
+	TJBox_Float32 iir_new_time;
+	TJBox_Float32 iir_old_time;
+	TJBox_Float32 new_l_delay_time;
+	TJBox_Float32 new_r_delay_time;
+	TJBox_Float32 delay_feedback_value;
+    TJBox_Float32 delay_feedback_value_filtered;
+	TJBox_Float32 delay_width_value;
+	TJBox_Float32 delay_fb_tone_value;
+	TJBox_Float32 delay_fb_pan_value;
+	TJBox_Float32 delay_mix_value;
+	TJBox_Float32 delay_mix_value_filtered;
+    TJBox_Float32 l_delay_time_filtered;
+	TJBox_Float32 r_delay_time_filtered;
+	TJBox_Float32 lfo_x;
+	class circular_buffer_mono_t *delay_line_l;
+	class circular_buffer_mono_t *delay_line_r;
+	class vcf_t *vcf_hp;
+	class vcf_t *vcf_lp;
+	TJBox_Float32 filt_frequency;
+	TJBox_Float32 delay_fb_tone_value_prev;
+    TJBox_Float32 delay_mod_amt_with_mod_filtered_prev;
+	bool delay_enable_prev;
+	// functions
+    // GUI Interface
+    class data_t const *const properties;
+    class routing_t *const routing;
+public:
+	// Public Interface
+	delay_t(data_t const *const properties_init, routing_t *const routing_init);
+	float4x32 tick(int enable, float4x32 input);
+	void reset(void);
+};

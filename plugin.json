@@ -1,0 +1,21 @@
+{
+	"brand": "Blamsoft",
+	"slug": "Blamsoft-XFXOrbit",
+	"name": "XFX Orbit",
+	"version": "2.0.0",
+	"license": "MIT",
+	"author": "Blamsoft",
+	"authorEmail": "info@blamsoft.com",
+	"authorUrl": "https://blamsoft.com",
+	"pluginUrl": "https://blamsoft.com",
+	"sourceUrl": "https://github.com/Blamsoft/Blamsoft-XFXOrbit",
+	"donateUrl": "",
+	"modules": [
+		{
+			"slug": "Blamsoft-XFXOrbit",
+			"name": "XFX Orbit",
+			"description": "Multi-Effects",
+			"tags": ["Effect", "Compressor", "Equalizer", "Chorus", "Phaser", "Distortion", "Delay", "Reverb"]
+		}
+	]
+}

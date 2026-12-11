@@ -1,0 +1,19 @@
+#define SAMPLES_PER_ZERO_CROSSING 512
+#define RESAMPLE_KAISER_BETA 8
+#define NUMBER_OF_ZERO_CROSSINGS 6
+
+class circular_buffer_t;
+
+class resample_t {
+public:
+    resample_t(void);
+    int ccrma(circular_buffer_t *input,  
+              circular_buffer_t *output, 
+              double rho);
+private:
+    void create_window(int number_of_zero_crossings);
+    // windowed sinc
+    TJBox_Float32 *h;
+    double index_up;
+    double index_dn;
+};
