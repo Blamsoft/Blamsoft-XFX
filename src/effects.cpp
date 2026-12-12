@@ -72,6 +72,8 @@ void effects_t::reset(void) {
     phaser_2->reset();
     chorus_1->reset();
     chorus_2->reset();
+    distortion_1->reset();
+    distortion_2->reset();
 }
 
 float4x32 effects_t::tick(float4x32 input, float4x32 sidechain, bool sidechain_connected) {

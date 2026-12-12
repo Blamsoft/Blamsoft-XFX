@@ -1,3 +1,5 @@
+#include <cmath>
+
 // sin Lookup Table
 #define SIN_TABLE_SIZE 16384
 #define SIN_TABLE_SIZE_FLOAT 16384.0f
@@ -1645,17 +1647,19 @@ const CONST_FLOAT_TYPE sin_table[16385] = {
 };
 
 inline TJBox_Float32 sin_lookup(TJBox_Float32 x) {
-    while (x < 0) {
-        x += 1.0;
-    }
-    int factor = (int)x;
-    TJBox_Float32 x_wrapped = x - factor;
-    TJBox_Float32 i_float = SIN_TABLE_SIZE*x_wrapped;
+    if (!std::isfinite(x)) return 0.f;
+    x = x - std::floor(x);
+    if (!(x >= 0.f) || !(x < 1.f)) x = 0.f;
+    TJBox_Float32 i_float = SIN_TABLE_SIZE_FLOAT * x;
     int i = (int)i_float;
-    TJBox_Float32 interp = i_float - i;
+    if (i < 0) i = 0;
+    if (i >= SIN_TABLE_SIZE) i = SIN_TABLE_SIZE - 1;
     int j = i + 1;
+    TJBox_Float32 interp = i_float - (TJBox_Float32)i;
+    if (!(interp >= 0.f)) interp = 0.f;
+    if (interp > 1.f) interp = 1.f;
     TJBox_Float32 val1 = *(TJBox_Float32*)&sin_table[i];
     TJBox_Float32 val2 = *(TJBox_Float32*)&sin_table[j];
-    return (1.0f - interp)*val1 + interp*val2;
+    return (1.0f - interp) * val1 + interp * val2;
 }
 

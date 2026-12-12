@@ -1,6 +1,7 @@
 #include "debug.h"
 #include "tan.h"
 #include "tanh.h"
+#include <cmath>
 
 #define PI 3.14159265358979323846f
 #define fabs(x) ((x) > 0 ? (x) : -(x))
@@ -26,23 +27,23 @@ inline float4x32 fabs_vec(float4x32 x) {
 }
 
 inline TJBox_Float32 tan_lookup(TJBox_Float32 x) {
-	if (x < 0) {
-		x = -x;
-		TJBox_Float32 findex = x*TAN_TABLE_MULT;
-		int floored = (int)findex;
-		TJBox_Float32 frac = findex - floored; 
-		TJBox_Float32 val_1 = *(TJBox_Float32*)(tan_table+floored);
-		TJBox_Float32 val_2 = *(TJBox_Float32*)(tan_table+floored+1);
-		return -((1 - frac)*val_1 + frac*val_2);
+	// NaN, Inf, and huge values must not become an index. cvttss2si turns those into INT_MIN.
+	if (!std::isfinite(x)) return 0.f;
+	bool neg = x < 0.f;
+	if (neg) x = -x;
+	TJBox_Float32 findex = x * TAN_TABLE_MULT;
+	if (!(findex >= 0.f) || !(findex < (TJBox_Float32)(TAN_TABLE_SIZE - 1))) {
+		TJBox_Float32 edge = *(TJBox_Float32*)(tan_table + TAN_TABLE_SIZE - 1);
+		return neg ? -edge : edge;
 	}
-	else { 
-		TJBox_Float32 findex = x*TAN_TABLE_MULT;
-		int floored = (int)findex;
-		TJBox_Float32 frac = findex - floored; 
-		TJBox_Float32 val_1 = *(TJBox_Float32*)(tan_table+floored);
-		TJBox_Float32 val_2 = *(TJBox_Float32*)(tan_table+floored+1);
-		return (1 - frac)*val_1 + frac*val_2;
-	}
+	int floored = (int)findex;
+	if (floored < 0) floored = 0;
+	if (floored > TAN_TABLE_SIZE - 2) floored = TAN_TABLE_SIZE - 2;
+	TJBox_Float32 frac = findex - floored;
+	TJBox_Float32 val_1 = *(TJBox_Float32*)(tan_table + floored);
+	TJBox_Float32 val_2 = *(TJBox_Float32*)(tan_table + floored + 1);
+	TJBox_Float32 v = (1.f - frac) * val_1 + frac * val_2;
+	return neg ? -v : v;
 }
 
 /*
@@ -64,33 +65,22 @@ inline TJBox_Float32 tan_lookup_fast(TJBox_Float32 x) {
 */
 
 inline TJBox_Float32 tanh_lookup(TJBox_Float32 x) {
-	if (x < 0) {
-		x = -x;
-		TJBox_Float32 findex = x*TANH_TABLE_MULT;
-		int floored = (int)findex;
-		if (floored > TANH_TABLE_SIZE-2) { 
-			return -1.0f;
-		}
-		else {
-			TJBox_Float32 frac = findex - floored; 
-			TJBox_Float32 val_1 = *(TJBox_Float32*)(tanh_table+floored);
-			TJBox_Float32 val_2 = *(TJBox_Float32*)(tanh_table+floored+1);
-			return -((1 - frac)*val_1 + frac*val_2);
-		}
-	}
-	else {
-		TJBox_Float32 findex = x*TANH_TABLE_MULT;
-		int floored = (int)findex;
-		if (floored > TANH_TABLE_SIZE-2) { 
-			return 1.0f;
-		}
-		else {
-			TJBox_Float32 frac = findex - floored;
-			TJBox_Float32 val_1 = *(TJBox_Float32*)(tanh_table+floored);
-			TJBox_Float32 val_2 = *(TJBox_Float32*)(tanh_table+floored+1);
-			return (1 - frac)*val_1 + frac*val_2;
-		}
-	}
+	// Reject non-finite input, then clamp the index on both sides. A signed upper-bound
+	// check lets INT_MIN (NaN, Inf, or |x| >= 32768) through and reads before the table.
+	if (!std::isfinite(x)) return std::isnan(x) ? 0.f : (x > 0.f ? 1.f : -1.f);
+	bool neg = x < 0.f;
+	if (neg) x = -x;
+	TJBox_Float32 findex = x * TANH_TABLE_MULT;
+	if (!(findex >= 0.f) || findex >= (TJBox_Float32)(TANH_TABLE_SIZE - 1))
+		return neg ? -1.f : 1.f;
+	int floored = (int)findex;
+	if (floored < 0) floored = 0;
+	if (floored > TANH_TABLE_SIZE - 2) return neg ? -1.f : 1.f;
+	TJBox_Float32 frac = findex - (TJBox_Float32)floored;
+	TJBox_Float32 val_1 = *(TJBox_Float32*)(tanh_table + floored);
+	TJBox_Float32 val_2 = *(TJBox_Float32*)(tanh_table + floored + 1);
+	TJBox_Float32 v = (1.f - frac) * val_1 + frac * val_2;
+	return neg ? -v : v;
 }
 
 inline float4x32 tanh(float4x32 x) {
