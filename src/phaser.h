@@ -160,6 +160,7 @@ private:
     TJBox_Float32 apf_midi_nums_max[6];
     TJBox_Float32 lfo_sample_left_filtered;
     TJBox_Float32 lfo_sample_right_filtered;
+    TJBox_Float32 lfo_freq_smooth;
     // Oversampling
     //circular_buffer_t *in_samples;
     //circular_buffer_t *up_samples;
