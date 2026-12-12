@@ -1,4 +1,6 @@
 // Headless audio check for the Orbit effect chain. No Rack UI.
+// Compile src/XFXOrbitModule.cpp with -DORBIT_SELF_TEST. The plugin build does not,
+// so the self-checks are not in the .vcvplugin (GCC 16 ICE, issue #4).
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +11,7 @@
 #include "routing.h"
 #include "simd.h"
 #include "effects.h"
+#include "delay.h"
 
 static int g_fails = 0;
 
@@ -172,6 +175,69 @@ static void test_all(int sr) {
 	std::printf("chain    %5d Hz  rms %.5f\n", sr, rms(y));
 }
 
+static float window_peak(delay_t& delay, int n, int tail, float excite) {
+	float peak = 0.f;
+	for (int i = 0; i < n; i++) {
+		float s = (i < 32) ? excite : 0.f;
+		float4x32 in = {s, s, 0.f, 0.f};
+		float4x32 o = delay.tick(1, in);
+		if (bad(o[0]) || bad(o[1])) {
+			fail("delay feedback produced a non-finite sample");
+			return -1.f;
+		}
+		if (i >= n - tail) {
+			peak = std::max(peak, std::fabs(o[0]));
+			peak = std::max(peak, std::fabs(o[1]));
+		}
+	}
+	return peak;
+}
+
+// 110% feedback settles near the saturator's fixed point. Below 100% the loop decays.
+static void test_delay_feedback_loop() {
+	INTERNAL_SAMPLE_RATE = 48000;
+	data_t props;
+	routing_t routing;
+	props.fx_delay_mode = FX_DELAY_MODE_NORMAL_100PERCENT_SPREAD;
+	props.fx_delay_left_sync = 0;
+	props.fx_delay_right_sync = 0;
+	props.fx_delay_left_free = 0.005f;
+	props.fx_delay_right_free = 0.005f;
+	props.fx_delay_mod_amt_with_mod_filtered = 0.f;
+	props.fx_delay_tone_with_mod_value = 0.f;
+	props.fx_delay_width = 1.f;
+	props.fx_delay_mix_with_mod_filtered = 1.f;
+	props.fx_delay_feedback_with_mod_value = 110.f;
+	delay_t delay(&props, &routing);
+
+	float knee = delay_feedback_saturate(1.5f);
+	float knee_neg = delay_feedback_saturate(-1.5f);
+	if (knee != 1.5f || knee_neg != -1.5f) fail("saturator is not transparent inside ±2");
+	float h = 1e-3f;
+	float slope_lo = (delay_feedback_saturate(2.f) - delay_feedback_saturate(2.f - h)) / h;
+	float slope_hi = (delay_feedback_saturate(2.f + h) - delay_feedback_saturate(2.f)) / h;
+	if (std::fabs(slope_lo - 1.f) > 0.02f || std::fabs(slope_hi - 1.f) > 0.02f)
+		fail("saturator slope is not continuous at 2");
+	float ceiling = delay_feedback_saturate(8.f);
+	if (!(ceiling > 2.99f && ceiling < 3.f)) fail("saturator does not approach 3");
+
+	// Gain is applied before this saturator, so the stored peak solves y = sat(1.10*y).
+	float fixed = 0.5f;
+	for (int i = 0; i < 80; i++) fixed = delay_feedback_saturate(1.10f * fixed);
+
+	float osc = window_peak(delay, 48000, 4000, 0.75f);
+	std::printf("delay 110%% peak %.3f (fixed point %.3f)\n", osc, fixed);
+	if (osc < 0.f) return;
+	if (std::fabs(osc - fixed) > 0.08f || osc < 2.4f || osc > 2.75f)
+		fail("110% feedback did not settle into stable self-oscillation");
+
+	props.fx_delay_feedback_with_mod_value = 80.f;
+	float decayed = window_peak(delay, 24000, 2000, 0.f);
+	std::printf("delay 80%% peak %.3f\n", decayed);
+	if (decayed < 0.f) return;
+	if (!(decayed < osc * 0.25f)) fail("feedback below 100% did not decay");
+}
+
 int main() {
 	const char* names[] = {"comp", "eq", "chorus", "phaser", "dist", "delay", "reverb"};
 	for (int sr : {44100, 48000}) {
@@ -180,6 +246,7 @@ int main() {
 		test_reorder(sr);
 		test_all(sr);
 	}
+	test_delay_feedback_loop();
 	// tiny input must not come back as a denormal
 	{
 		INTERNAL_SAMPLE_RATE = 48000;
@@ -203,6 +270,7 @@ int main() {
 	extern int orbitCheckRateCv();
 	extern int orbitCheckClockChoice();
 	extern int orbitCheckChainFont();
+	extern int orbitCheckDelayFeedback();
 	const char* pluginDir = std::getenv("ORBIT_PLUGIN_DIR");
 	if (!pluginDir) pluginDir = ".";
 	int widgetFails = orbitCheckWidgets(pluginDir);
@@ -234,6 +302,11 @@ int main() {
 	int fontFails = orbitCheckChainFont();
 	if (fontFails) {
 		std::printf("%d chain-font failure(s)\n", fontFails);
+		return 1;
+	}
+	int feedbackFails = orbitCheckDelayFeedback();
+	if (feedbackFails) {
+		std::printf("%d delay-feedback failure(s)\n", feedbackFails);
 		return 1;
 	}
 	std::printf("all checks passed\n");

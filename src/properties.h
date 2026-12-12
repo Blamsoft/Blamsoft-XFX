@@ -289,7 +289,7 @@ public:
 		fx_reverb_mod_sync = 0;
 		fx_delay_left_free = 0.25f;
 		fx_delay_right_free = 0.25f;
-		fx_delay_feedback_with_mod = 0.410526316f;
+		fx_delay_feedback_with_mod = 39.f / 110.f;
 		fx_delay_mod_amt_with_mod = 0.2f;
 		fx_delay_tone_with_mod = 0.5f;
 		fx_delay_width = 1.f;
@@ -514,7 +514,7 @@ private:
 		fx_dist_tone_2_with_mod_value = -100.f + 200.f * fx_dist_tone_2_with_mod_filtered;
 		fx_dist_mix_with_mod_value = 100.f * fx_dist_mix_with_mod_filtered;
 
-		fx_delay_feedback_with_mod_value = 95.f * fx_delay_feedback_with_mod_filtered;
+		fx_delay_feedback_with_mod_value = 110.f * fx_delay_feedback_with_mod_filtered;
 		fx_delay_mod_amt_with_mod_value = 100.f * fx_delay_mod_amt_with_mod_filtered;
 		fx_delay_tone_with_mod_value = -100.f + 200.f * fx_delay_tone_with_mod_filtered;
 		if (fx_delay_mod_sync) {
