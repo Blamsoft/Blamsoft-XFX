@@ -528,7 +528,8 @@ struct XFXOrbitModule : Module {
 
 		props.fx_phaser_num_stages = (int)readParam(PHASER_STAGES, 1, 7, true);
 		{
-			float ph = clamp(params[PHASER_RATE].getValue(), 0.f, 1.f);
+			// CV offsets the 0–1 knob, then the log curve or the division list.
+			float ph = readParam(PHASER_RATE, 0, 1, false);
 			if (syncClocked()) {
 				props.fx_phaser_free = 0;
 				props.fx_phaser_rate = (int)std::round(ph * 21.f);
@@ -558,14 +559,16 @@ struct XFXOrbitModule : Module {
 		props.fx_delay_mode = kDelayModeMap[mode];
 		float left = readParam(DEL_LEFT, 0, 1, false);
 		float right = readParam(DEL_RIGHT, 0, 1, false);
+		float delayMod = readParam(DEL_MOD_RATE, 0, 1, false);
+		float reverbMod = readParam(REV_MOD_RATE, 0, 1, false);
 		bool synced = inputs[SYNC_INPUT].isConnected();
 		props.sync_on = synced ? 1 : 0;
 		if (synced) {
 			props.fx_delay_free = 0;
 			props.fx_delay_left_time = (int)std::round(left * 14.f);
 			props.fx_delay_right_time = (int)std::round(right * 14.f);
-			props.fx_delay_mod_rate_div = (int)std::round(clamp(params[DEL_MOD_RATE].getValue(), 0.f, 1.f) * 14.f);
-			props.fx_reverb_mod_rate_div = (int)std::round(clamp(params[REV_MOD_RATE].getValue(), 0.f, 1.f) * 14.f);
+			props.fx_delay_mod_rate_div = (int)std::round(delayMod * 14.f);
+			props.fx_reverb_mod_rate_div = (int)std::round(reverbMod * 14.f);
 		}
 		else {
 			props.fx_delay_free = 1;
@@ -576,7 +579,7 @@ struct XFXOrbitModule : Module {
 		props.fx_delay_mod_amt_with_mod = readParam(DEL_MOD_AMT, 0, 1, false);
 		props.fx_delay_tone_with_mod = readParam(DEL_TONE, 0, 1, false);
 		props.fx_delay_width = readParam(DEL_WIDTH, 0, 1, false);
-		props.fx_delay_mod_rate_with_mod = readParam(DEL_MOD_RATE, 0, 1, false);
+		props.fx_delay_mod_rate_with_mod = delayMod;
 		props.fx_delay_mix_with_mod = readParam(DEL_MIX, 0, 1, false);
 
 		props.fx_reverb_low_time_with_mod = readParam(REV_LOW, 0, 1, false);
@@ -585,7 +588,7 @@ struct XFXOrbitModule : Module {
 		props.fx_reverb_damping_with_mod = readParam(REV_DAMP, 0, 1, false);
 		props.fx_reverb_delay_with_mod = readParam(REV_PRE, 0, 1, false);
 		props.fx_reverb_mod_amt_with_mod = readParam(REV_MOD_AMT, 0, 1, false);
-		props.fx_reverb_mod_rate_with_mod = readParam(REV_MOD_RATE, 0, 1, false);
+		props.fx_reverb_mod_rate_with_mod = reverbMod;
 		props.fx_reverb_mix_with_mod = readParam(REV_MIX, 0, 1, false);
 
 		props.distortion_oversampling = oversample;
@@ -1443,6 +1446,61 @@ int orbitCheckSyncDisplay() {
 	contextSet(previous);
 	delete m;
 	if (!fails) std::printf("sync display ok\n");
+	return fails;
+}
+
+// CV on phaser rate, and on delay/reverb mod rate while synced, offsets the 0–1 knob then quantizes or maps to Hz.
+int orbitCheckRateCv() {
+	int fails = 0;
+	XFXOrbitModule* m = new XFXOrbitModule;
+	m->params[XFXOrbitModule::CV_ATTEN1].setValue(1.f);
+	m->inputs[XFXOrbitModule::CV1_INPUT].channels = 1;
+	m->inputs[XFXOrbitModule::CV1_INPUT].setVoltage(5.f); // +0.5 at full trim
+
+	m->cvAssign[0] = XFXOrbitModule::PHASER_RATE;
+	m->params[XFXOrbitModule::PHASER_RATE].setValue(0.f);
+	m->pullParams();
+	fails += orbitWidgetFail(m->props.fx_phaser_free == 1, "phaser free while unsynced");
+	float expectHz = 0.01f * std::pow(10.f, 3.f * 0.5f);
+	fails += orbitWidgetFail(std::fabs(m->props.fx_phaser_rate_hz - expectHz) < 1e-4f, "phaser free CV offsets the log curve");
+	m->params[XFXOrbitModule::PHASER_RATE].setValue(1.f);
+	m->pullParams();
+	fails += orbitWidgetFail(std::fabs(m->props.fx_phaser_rate_hz - 10.f) < 1e-4f, "phaser free CV clamps at 10 Hz");
+	m->params[XFXOrbitModule::CV_ATTEN1].setValue(-1.f);
+	m->params[XFXOrbitModule::PHASER_RATE].setValue(0.2f);
+	m->pullParams();
+	fails += orbitWidgetFail(std::fabs(m->props.fx_phaser_rate_hz - 0.01f) < 1e-4f, "phaser free CV clamps at 0.01 Hz");
+
+	m->params[XFXOrbitModule::CV_ATTEN1].setValue(1.f);
+	m->params[XFXOrbitModule::PHASER_RATE].setValue(0.f);
+	m->inputs[XFXOrbitModule::SYNC_INPUT].channels = 1;
+	m->pullParams();
+	fails += orbitWidgetFail(m->props.fx_phaser_free == 0, "phaser synced");
+	fails += orbitWidgetFail(m->props.fx_phaser_rate == (int)std::round(0.5f * 21.f), "phaser synced CV quantizes");
+	m->inputs[XFXOrbitModule::CV1_INPUT].channels = 0;
+	m->pullParams();
+	fails += orbitWidgetFail(m->props.fx_phaser_rate == 0, "phaser synced knob alone");
+
+	m->cvAssign[0] = XFXOrbitModule::DEL_MOD_RATE;
+	m->inputs[XFXOrbitModule::CV1_INPUT].channels = 1;
+	m->params[XFXOrbitModule::DEL_MOD_RATE].setValue(0.f);
+	m->pullParams();
+	fails += orbitWidgetFail(m->props.fx_delay_mod_rate_div == 7, "delay mod rate synced CV quantizes");
+	m->inputs[XFXOrbitModule::SYNC_INPUT].channels = 0;
+	m->pullParams();
+	fails += orbitWidgetFail(std::fabs(m->props.fx_delay_mod_rate_with_mod - 0.5f) < 1e-4f, "delay mod rate free CV offsets");
+
+	m->cvAssign[0] = XFXOrbitModule::REV_MOD_RATE;
+	m->inputs[XFXOrbitModule::SYNC_INPUT].channels = 1;
+	m->params[XFXOrbitModule::REV_MOD_RATE].setValue(0.f);
+	m->pullParams();
+	fails += orbitWidgetFail(m->props.fx_reverb_mod_rate_div == 7, "reverb mod rate synced CV quantizes");
+	m->inputs[XFXOrbitModule::CV1_INPUT].channels = 0;
+	m->pullParams();
+	fails += orbitWidgetFail(m->props.fx_reverb_mod_rate_div == 0, "reverb mod rate synced knob alone");
+
+	delete m;
+	if (!fails) std::printf("rate cv ok\n");
 	return fails;
 }
 

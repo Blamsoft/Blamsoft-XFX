@@ -498,7 +498,12 @@ private:
 		fx_delay_mod_amt_with_mod_value = 100.f * fx_delay_mod_amt_with_mod_filtered;
 		fx_delay_tone_with_mod_value = -100.f + 200.f * fx_delay_tone_with_mod_filtered;
 		if (sync_on) {
-			fx_delay_mod_rate_with_mod_value = 1.f / delay_time(tempo, fx_delay_mod_rate_div);
+			// Glide to the division's rate so a CV step between divisions doesn't jump the LFO.
+			float target = 1.f / delay_time(tempo, fx_delay_mod_rate_div);
+			if (!(fx_delay_mod_rate_with_mod_value > 0.f))
+				fx_delay_mod_rate_with_mod_value = target;
+			else
+				fx_delay_mod_rate_with_mod_value += (target - fx_delay_mod_rate_with_mod_value) * 0.05f;
 			fx_delay_mod_rate_with_mod_filtered_prev = -1.f;
 		}
 		else if (fx_delay_mod_rate_with_mod_filtered != fx_delay_mod_rate_with_mod_filtered_prev) {
@@ -526,7 +531,11 @@ private:
 		fx_reverb_delay_with_mod_value = 250.f * fx_reverb_delay_with_mod;
 		fx_reverb_mod_amt_with_mod_value = 100.f * fx_reverb_mod_amt_with_mod_filtered;
 		if (sync_on) {
-			fx_reverb_mod_rate_with_mod_value = 1.f / delay_time(tempo, fx_reverb_mod_rate_div);
+			float target = 1.f / delay_time(tempo, fx_reverb_mod_rate_div);
+			if (!(fx_reverb_mod_rate_with_mod_value > 0.f))
+				fx_reverb_mod_rate_with_mod_value = target;
+			else
+				fx_reverb_mod_rate_with_mod_value += (target - fx_reverb_mod_rate_with_mod_value) * 0.05f;
 			fx_reverb_mod_rate_with_mod_filtered_prev = -1.f;
 		}
 		else if (fx_reverb_mod_rate_with_mod_filtered != fx_reverb_mod_rate_with_mod_filtered_prev) {

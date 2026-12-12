@@ -22,6 +22,7 @@ phaser_t::phaser_t(data_t const *const properties_init, routing_t *const routing
     lfo_sample_right = 0.0;
     lfo_sample_left_filtered = 0.0;
     lfo_sample_right_filtered = 0.0;
+    lfo_freq_smooth = 0.0;
     for (int i = 0; i < 6; i++) {
         apfs_l[i] = new apf_t();
         apfs_r[i] = new apf_t();
@@ -137,11 +138,19 @@ float4x32 phaser_t::tick(int enable, float4x32 input) {
             }
             }
             lfo_freq *= fastpow2((127.0f/24)*routing->destination_phaser_rate_value(routing->cur_voice));
+            // Glide between division (or free) rates. A hard jump clicks the sweep.
+            if (!(lfo_freq_smooth > 0.f))
+                lfo_freq_smooth = lfo_freq;
+            else {
+                float a = 1.f - expf(-1.f / (0.025f * (float)INTERNAL_SAMPLE_RATE));
+                lfo_freq_smooth += (lfo_freq - lfo_freq_smooth) * a;
+            }
+            bool gliding = fabsf(lfo_freq_smooth - lfo_freq) > 0.02f * lfo_freq;
             TJBox_Float32 beat = properties->play_pos/4/240/16;
             TJBox_Float32 divider = properties->tempo/60/lfo_freq;
             TJBox_Float32 x = fmodf(beat, divider)/divider;
-            if (properties->fx_phaser_free || routing->destination_phaser_rate_connected() || properties->fx_phaser_num_stages_value > 6) {
-                lfo->tick(INTERNAL_SAMPLE_RATE, PHASER_UPDATE_DIVIDER*lfo_freq);
+            if (properties->fx_phaser_free || gliding || routing->destination_phaser_rate_connected() || properties->fx_phaser_num_stages_value > 6) {
+                lfo->tick(INTERNAL_SAMPLE_RATE, PHASER_UPDATE_DIVIDER*lfo_freq_smooth);
             }
             else {
                 lfo->set_x(x);
