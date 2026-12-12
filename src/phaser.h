@@ -15,6 +15,7 @@ public:
         a0 = a1 = a2 = 0.0;
         b1 = b2 = 0.0;
         midi_num_prev = -1.0;
+        fc_prev = -1.0;
     }
     inline TJBox_Float32 tick(int fs, TJBox_Float32 fc, TJBox_Float32 x0) {
         if (fc != fc_prev) {

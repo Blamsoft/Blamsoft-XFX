@@ -308,8 +308,12 @@ float4x32 phaser_t::tick(int enable, float4x32 input) {
             //apf_fcs_quad[5] = 260 + (INTERNAL_SAMPLE_RATE/2 - 260)*lfo_sample_right_filtered;
         }
         my_counter++;
-        lfo_sample_left_filtered = 0.9f*lfo_sample_left_filtered + 0.1f*lfo_sample_left;
-        lfo_sample_right_filtered = 0.9f*lfo_sample_right_filtered + 0.1f*lfo_sample_right;
+        // SAW, SQUARE and RANDOM jump a full cycle. A slower glide keeps that edge from ticking.
+        float lfo_keep = (properties->fx_phaser_shape == FX_PHASER_SHAPE_SAW
+            || properties->fx_phaser_shape == FX_PHASER_SHAPE_SQUARE
+            || properties->fx_phaser_shape == FX_PHASER_SHAPE_RANDOM) ? 0.99f : 0.9f;
+        lfo_sample_left_filtered = lfo_keep*lfo_sample_left_filtered + (1.f - lfo_keep)*lfo_sample_left;
+        lfo_sample_right_filtered = lfo_keep*lfo_sample_right_filtered + (1.f - lfo_keep)*lfo_sample_right;
         float4x32 feedback_amount_vec = {0.01f*properties->fx_phaser_feedback_with_mod_value, 0.01f*properties->fx_phaser_feedback_with_mod_value, 0.0, 0.0};
         if (properties->fx_phaser_num_stages_value <= 6) {
             // Phaser

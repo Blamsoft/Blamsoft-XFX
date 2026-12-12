@@ -36,7 +36,6 @@ distortion_t::distortion_t(data_t const *const properties_init, routing_t *const
     dec_output_2 = zeros;
     fx_dist_tone_1_value_prev = -999;
     fx_dist_tone_2_value_prev = -999;
-    was_enabled = false;
 }
 
 void distortion_t::reset(void) {
@@ -63,8 +62,6 @@ static float distortionFinite(float x) {
 }
 
 float4x32 distortion_t::tick(int enable, float4x32 input) {
-    if (enable && !was_enabled) reset();
-    was_enabled = enable != 0;
     float4x32 output = input;
     if (enable) {
         input[0] = distortionFinite(input[0]);

@@ -9,6 +9,8 @@ Manual: https://blamsoft.com/vcv-rack/xfx-orbit/manual/
 
 The effect code is Blamsoft's own, brought over from Expanse (compressor, EQ, phaser, distortion, delay, reverb), VK-2 (chorus) and Zero (delay width). It is adapted to Rack's sample rate and to ±5 V audio.
 
+Poly cables on IN L, IN R, SIDE, and the CV inputs are summed to one channel; the module is not polyphonic.
+
 ## Changelog
 
 ### Beta 3
@@ -25,6 +27,10 @@ Feedback now goes to 110% for self-oscillation, with a soft saturator in the loo
 ### Beta 5
 
 Distortion no longer crashes when it is enabled after every effect was bypassed, the chain strip hit targets match the drawn slots, and tooltips use full effect names.
+
+### Beta 6
+
+A chain change that arrives during a crossfade waits for that fade to finish, polyphonic inputs are summed, and the phaser smooths Spread and the hard LFO shapes.
 
 ## Building
 

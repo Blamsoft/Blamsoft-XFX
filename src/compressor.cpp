@@ -42,6 +42,11 @@ compressor_t::compressor_t(data_t const *const properties_init, routing_t *const
     m_fRMSState = 1.0;
 }
 
+void compressor_t::reset(void) {
+    fx_comp_attack_value_prev = -999.0;
+    fx_comp_release_value_prev = -999.0;
+}
+
 float4x32 compressor_t::tick(int enable, float4x32 input, float4x32 sidechain, bool sidechain_connected) {
     float4x32 output = input;
     if (enable) {
