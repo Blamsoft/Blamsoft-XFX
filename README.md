@@ -9,8 +9,9 @@ The effect code is Blamsoft's own, brought over from Expanse (compressor, EQ, ph
 
 ### Beta 3
 
-- Chorus rate follows the SYNC clock with note divisions (`1/8 div`) and falls back to Hz when the clock is unpatched.
-- Right-click a clocked knob, or open the module's Clock sync menu, to keep that control in Hz or ms while a clock is patched. Patches that don't store the choice stay synced when a clock is connected.
+Patching a cable into SYNC switches Chorus Rate, Phaser Rate, Delay Left Time, Delay Right Time, Delay Mod Rate, and Reverb Mod Rate from free units (Hz or ms) to note divisions (`1/8 div`). Unplug the cable and those controls go back to free time. There is no separate menu for this.
+
+- Chorus rate now follows that clock, the same way the phaser rate does.
 - Each chain slot shows a hover tip: click to bypass, drag to reorder.
 
 ## Building

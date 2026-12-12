@@ -132,11 +132,11 @@ struct XFXOrbitModule : Module {
 	struct OrbitQuantity : ParamQuantity {
 		enum Kind { LIN, POW10, POW2, ENUM, TIME, RATE } kind = LIN;
 		float a = 0, b = 1, c = 0;
-		// Note divisions only when a clock is patched and this control is set to follow it.
+		// Note divisions while a clock is patched into SYNC. No cable means Hz or ms.
 		bool showsDivision() const {
 			if (kind != TIME && kind != RATE) return false;
 			XFXOrbitModule* m = dynamic_cast<XFXOrbitModule*>(module);
-			return m && m->usesDivisions(paramId);
+			return m && m->syncClocked();
 		}
 		int divisionCount() const {
 			return paramId == PHASER_RATE ? 22 : 15;
@@ -373,7 +373,6 @@ struct XFXOrbitModule : Module {
 		shownTab = -1;
 		cvAssign[0] = cvAssign[1] = cvAssign[2] = -1;
 		setDefaultChain();
-		resetClockFollow();
 		oversample = 0;
 		syncHigh = false;
 		syncPeriod = 0.5f;
@@ -392,35 +391,6 @@ struct XFXOrbitModule : Module {
 
 	bool syncClocked() { return inputs[SYNC_INPUT].isConnected(); }
 
-	// 0 chorus rate, 1 phaser rate, 2 delay L, 3 delay R, 4 delay mod, 5 reverb mod.
-	// 1 = follow the clock when it is patched. Missing JSON keeps these on.
-	int clockFollow[6];
-
-	int clockSlot(int paramId) const {
-		switch (paramId) {
-			case CHORUS_RATE: return 0;
-			case PHASER_RATE: return 1;
-			case DEL_LEFT: return 2;
-			case DEL_RIGHT: return 3;
-			case DEL_MOD_RATE: return 4;
-			case REV_MOD_RATE: return 5;
-			default: return -1;
-		}
-	}
-	bool isClockParam(int paramId) const { return clockSlot(paramId) >= 0; }
-	bool paramFollowsClock(int paramId) const {
-		int s = clockSlot(paramId);
-		return s >= 0 && clockFollow[s];
-	}
-	void setClockFollow(int paramId, bool on) {
-		int s = clockSlot(paramId);
-		if (s >= 0) clockFollow[s] = on ? 1 : 0;
-	}
-	bool usesDivisions(int paramId) { return syncClocked() && paramFollowsClock(paramId); }
-	void resetClockFollow() {
-		for (int i = 0; i < 6; i++) clockFollow[i] = 1;
-	}
-
 	void onReset(const ResetEvent& e) override {
 		// ParamQuantity::reset goes through the engine. The headless harness has none.
 		if (APP && APP->engine)
@@ -428,7 +398,6 @@ struct XFXOrbitModule : Module {
 		cvAssign[0] = cvAssign[1] = cvAssign[2] = -1;
 		oversample = 0;
 		setDefaultChain();
-		resetClockFollow();
 		refreshCvPorts();
 	}
 
@@ -461,9 +430,6 @@ struct XFXOrbitModule : Module {
 		json_object_set_new(root, "cvAssign", c);
 		// Marks the phaser rate knob as 0–1 Hz. Absent on patches that stored a division index.
 		json_object_set_new(root, "phaserRateHz", json_true());
-		json_t* cf = json_array();
-		for (int i = 0; i < 6; i++) json_array_append_new(cf, json_integer(clockFollow[i]));
-		json_object_set_new(root, "clockFollow", cf);
 		return root;
 	}
 
@@ -495,13 +461,6 @@ struct XFXOrbitModule : Module {
 		}
 		// Saved alpha patches keep their enabled/order/tab. Only a missing key stays on the fresh-module default.
 		// Phaser rate used to be a division index 0–21. Map that to the free Hz of the same division at 120 BPM.
-		json_t* cf = json_object_get(root, "clockFollow");
-		if (cf) {
-			for (int i = 0; i < 6; i++) {
-				json_t* item = json_array_get(cf, i);
-				if (item) clockFollow[i] = json_integer_value(item) ? 1 : 0;
-			}
-		}
 		if (!json_object_get(root, "phaserRateHz")) {
 			float stored = params[PHASER_RATE].getValue();
 			float nearest = std::round(stored);
@@ -566,7 +525,7 @@ struct XFXOrbitModule : Module {
 		{
 			float cr = readParam(CHORUS_RATE, 0, 1, false);
 			props.fx_chorus_rate = cr;
-			if (usesDivisions(CHORUS_RATE)) {
+			if (syncClocked()) {
 				props.fx_chorus_sync = 1;
 				props.fx_chorus_rate_div = (int)std::round(cr * 14.f);
 			}
@@ -583,7 +542,7 @@ struct XFXOrbitModule : Module {
 		{
 			// CV offsets the 0–1 knob, then the log curve or the division list.
 			float ph = readParam(PHASER_RATE, 0, 1, false);
-			if (usesDivisions(PHASER_RATE)) {
+			if (syncClocked()) {
 				props.fx_phaser_free = 0;
 				props.fx_phaser_rate = (int)std::round(ph * 21.f);
 			}
@@ -614,10 +573,10 @@ struct XFXOrbitModule : Module {
 		float right = readParam(DEL_RIGHT, 0, 1, false);
 		float delayMod = readParam(DEL_MOD_RATE, 0, 1, false);
 		float reverbMod = readParam(REV_MOD_RATE, 0, 1, false);
-		bool leftSync = usesDivisions(DEL_LEFT);
-		bool rightSync = usesDivisions(DEL_RIGHT);
-		bool delayModSync = usesDivisions(DEL_MOD_RATE);
-		bool reverbModSync = usesDivisions(REV_MOD_RATE);
+		bool leftSync = syncClocked();
+		bool rightSync = leftSync;
+		bool delayModSync = leftSync;
+		bool reverbModSync = leftSync;
 		props.fx_delay_left_sync = leftSync ? 1 : 0;
 		props.fx_delay_right_sync = rightSync ? 1 : 0;
 		props.fx_delay_mod_sync = delayModSync ? 1 : 0;
@@ -910,16 +869,6 @@ struct XFXOrbitKnob : SvgKnob {
 			setSvg(loadResSvg("res/XFXOrbitMediumKnob.svg"));
 		}
 	}
-	void appendContextMenu(Menu* menu) override {
-		SvgKnob::appendContextMenu(menu);
-		XFXOrbitModule* m = dynamic_cast<XFXOrbitModule*>(module);
-		if (!m || !m->isClockParam(paramId)) return;
-		menu->addChild(new MenuSeparator);
-		int id = paramId;
-		menu->addChild(createMenuItem("Sync to clock",
-			m->paramFollowsClock(id) ? "✓" : "",
-			[=]() { m->setClockFollow(id, !m->paramFollowsClock(id)); }));
-	}
 };
 
 struct XFXOrbitTrimKnob : SvgKnob {
@@ -1186,20 +1135,6 @@ struct XFXOrbitWidget : ModuleWidget {
 		XFXOrbitModule* m = dynamic_cast<XFXOrbitModule*>(module);
 		if (!m) return;
 		menu->addChild(new MenuSeparator);
-		menu->addChild(createSubmenuItem("Clock sync", "",
-			[=](Menu* sub) {
-				static const int ids[] = {
-					XFXOrbitModule::CHORUS_RATE, XFXOrbitModule::PHASER_RATE,
-					XFXOrbitModule::DEL_LEFT, XFXOrbitModule::DEL_RIGHT,
-					XFXOrbitModule::DEL_MOD_RATE, XFXOrbitModule::REV_MOD_RATE
-				};
-				for (int i = 0; i < 6; i++) {
-					int id = ids[i];
-					sub->addChild(createMenuItem(m->paramQuantities[id]->name,
-						m->paramFollowsClock(id) ? "✓" : "",
-						[=]() { m->setClockFollow(id, !m->paramFollowsClock(id)); }));
-				}
-			}));
 		menu->addChild(createSubmenuItem("Distortion oversampling",
 			m->oversample == 0 ? "Low (1x)" : m->oversample == 1 ? "Medium (2x)" : "High (4x)",
 			[=](Menu* sub) {
@@ -1623,15 +1558,22 @@ int orbitCheckRateCv() {
 	return fails;
 }
 
-// Chorus follows the clock like the phaser. Each control can opt out and stay free.
+// A SYNC cable is the only switch: patched means divisions, unpatched means Hz.
 int orbitCheckClockChoice() {
 	int fails = 0;
 	XFXOrbitModule* m = new XFXOrbitModule;
+	auto* chorus = (XFXOrbitModule::OrbitQuantity*)m->paramQuantities[XFXOrbitModule::CHORUS_RATE];
+	m->params[XFXOrbitModule::CHORUS_RATE].setValue(0.5f);
+	m->pullParams();
+	fails += orbitWidgetFail(m->props.fx_chorus_sync == 0, "chorus is free with no clock");
+	fails += orbitWidgetFail(chorus->getUnit() == " Hz", "chorus readout is Hz");
+
 	m->inputs[XFXOrbitModule::SYNC_INPUT].channels = 1;
 	m->params[XFXOrbitModule::CHORUS_RATE].setValue(0.f);
 	m->pullParams();
 	fails += orbitWidgetFail(m->props.fx_chorus_sync == 1, "chorus syncs with the clock");
 	fails += orbitWidgetFail(m->props.fx_chorus_rate_div == 0, "chorus division at knob zero");
+	fails += orbitWidgetFail(chorus->getUnit() == " div", "chorus readout is a division");
 
 	m->cvAssign[0] = XFXOrbitModule::CHORUS_RATE;
 	m->params[XFXOrbitModule::CV_ATTEN1].setValue(1.f);
@@ -1640,42 +1582,11 @@ int orbitCheckClockChoice() {
 	m->pullParams();
 	fails += orbitWidgetFail(m->props.fx_chorus_rate_div == 7, "chorus CV quantizes while synced");
 
-	m->setClockFollow(XFXOrbitModule::CHORUS_RATE, false);
+	m->inputs[XFXOrbitModule::SYNC_INPUT].channels = 0;
 	m->pullParams();
-	fails += orbitWidgetFail(m->props.fx_chorus_sync == 0, "chorus can stay free with a clock");
+	fails += orbitWidgetFail(m->props.fx_chorus_sync == 0, "unplugging SYNC returns chorus to free");
 	fails += orbitWidgetFail(std::fabs(m->props.fx_chorus_rate - 0.5f) < 1e-4f, "free chorus keeps the CV offset");
-	auto* q = (XFXOrbitModule::OrbitQuantity*)m->paramQuantities[XFXOrbitModule::CHORUS_RATE];
-	fails += orbitWidgetFail(q->getUnit() == " Hz", "free chorus readout is Hz");
-
-	m->params[XFXOrbitModule::DEL_LEFT].setValue(0.25f);
-	m->pullParams();
-	fails += orbitWidgetFail(m->props.fx_delay_left_sync == 1, "delay time syncs by default");
-	m->setClockFollow(XFXOrbitModule::DEL_LEFT, false);
-	m->pullParams();
-	fails += orbitWidgetFail(m->props.fx_delay_left_sync == 0, "delay time can stay free");
-	float sec = 0.0064f * std::pow(2.f / 0.0064f, 0.25f);
-	fails += orbitWidgetFail(std::fabs(m->props.fx_delay_left_free - sec) < 1e-4f, "free delay time stays in seconds");
-	fails += orbitWidgetFail(m->props.fx_delay_right_sync == 1, "right delay stays synced");
-
-	json_t* empty = json_object();
-	XFXOrbitModule* legacy = new XFXOrbitModule;
-	legacy->dataFromJson(empty);
-	json_decref(empty);
-	fails += orbitWidgetFail(legacy->paramFollowsClock(XFXOrbitModule::CHORUS_RATE), "old patch follows the clock");
-	fails += orbitWidgetFail(legacy->paramFollowsClock(XFXOrbitModule::PHASER_RATE), "old patch phaser follows the clock");
-
-	json_t* saved = json_object();
-	json_t* flags = json_array();
-	for (int i = 0; i < 6; i++) json_array_append_new(flags, json_integer(i == 0 ? 0 : 1));
-	json_object_set_new(saved, "clockFollow", flags);
-	json_object_set_new(saved, "phaserRateHz", json_true());
-	legacy->dataFromJson(saved);
-	json_decref(saved);
-	fails += orbitWidgetFail(!legacy->paramFollowsClock(XFXOrbitModule::CHORUS_RATE), "saved free chorus");
-	fails += orbitWidgetFail(legacy->paramFollowsClock(XFXOrbitModule::DEL_MOD_RATE), "saved synced delay mod");
-
-	m->onReset({});
-	fails += orbitWidgetFail(m->paramFollowsClock(XFXOrbitModule::CHORUS_RATE), "initialize follows the clock");
+	fails += orbitWidgetFail(chorus->getUnit() == " Hz", "unplugged chorus readout is Hz");
 
 	ChainDisplay* chain = new ChainDisplay;
 	chain->box.size = Vec(283, 22);
@@ -1683,7 +1594,6 @@ int orbitCheckClockChoice() {
 	fails += orbitWidgetFail(tip == "DIST: click to bypass, drag to reorder", "chain hover tip");
 	delete chain;
 
-	delete legacy;
 	delete m;
 	if (!fails) std::printf("clock choice ok\n");
 	return fails;
