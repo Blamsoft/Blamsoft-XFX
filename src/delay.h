@@ -35,7 +35,9 @@ private:
 	class circular_buffer_mono_t *delay_line_l;
 	class circular_buffer_mono_t *delay_line_r;
 	class vcf_t *vcf_hp;
+	class vcf_t *vcf_hp2;
 	class vcf_t *vcf_lp;
+	class vcf_t *vcf_lp2;
 	TJBox_Float32 filt_frequency;
 	TJBox_Float32 delay_fb_tone_value_prev;
     TJBox_Float32 delay_mod_amt_with_mod_filtered_prev;
