@@ -246,6 +246,83 @@ static void test_delay_feedback_loop() {
 	if (!(decayed < osc * 0.25f)) fail("feedback below 100% did not decay");
 }
 
+// 110% feedback, 440 Hz burst. Tone at centre stays the unfiltered loop. Tone at
+// maximum (high-pass, about 300 Hz, 12 dB/oct) keeps a tail within 40 dB of that.
+static float delay_tone_tail(data_t& props, float tone, std::vector<float>* left, bool* finite) {
+	props.fx_delay_tone_with_mod_value = tone;
+	routing_t routing;
+	delay_t delay(&props, &routing);
+	const int sr = 48000;
+	const int burst = (int)(0.1f * sr);
+	const int total = (int)(0.75f * sr);
+	const int tailFrom = total - (int)(0.25f * sr);
+	double energy = 0.0;
+	int n = 0;
+	bool ok = true;
+	if (left) left->clear();
+	for (int i = 0; i < total; i++) {
+		float s = 0.f;
+		if (i < burst)
+			s = 0.5f * std::sin(2.f * 3.14159265f * 440.f * i / sr);
+		float4x32 in = {s, s, 0.f, 0.f};
+		float4x32 o = delay.tick(1, in);
+		if (!std::isfinite(o[0]) || !std::isfinite(o[1]) || std::fabs(o[0]) > 20.f || std::fabs(o[1]) > 20.f)
+			ok = false;
+		if (left) left->push_back(o[0]);
+		if (i >= tailFrom) {
+			energy += (double)o[0] * (double)o[0];
+			n++;
+		}
+	}
+	if (finite) *finite = ok;
+	return (float)std::sqrt(energy / (double)n);
+}
+
+static void test_delay_tone() {
+	INTERNAL_SAMPLE_RATE = 48000;
+	data_t props;
+	props.fx_delay_mode = FX_DELAY_MODE_NORMAL_100PERCENT_SPREAD;
+	props.fx_delay_left_sync = 0;
+	props.fx_delay_right_sync = 0;
+	props.fx_delay_left_free = 0.01f;
+	props.fx_delay_right_free = 0.01f;
+	props.fx_delay_mod_amt_with_mod_filtered = 0.f;
+	props.fx_delay_width = 1.f;
+	props.fx_delay_mix_with_mod_filtered = 1.f;
+	props.fx_delay_feedback_with_mod_value = 110.f;
+
+	std::vector<float> centre, deadzone;
+	bool finite = true;
+	float centreRms = delay_tone_tail(props, 0.f, &centre, &finite);
+	bool deadFinite = true;
+	delay_tone_tail(props, 1e-4f, &deadzone, &deadFinite);
+	finite = finite && deadFinite;
+	bool same = centre.size() == deadzone.size();
+	for (size_t i = 0; same && i < centre.size(); i++)
+		if (centre[i] != deadzone[i]) same = false;
+	if (!same) fail("centre Tone is not the bypass");
+
+	bool hiFinite = true;
+	float hiRms = delay_tone_tail(props, 100.f, 0, &hiFinite);
+	finite = finite && hiFinite;
+	float db = 20.f * std::log10(hiRms / centreRms);
+	std::printf("delay tone centre rms %.4f max rms %.4f (%.1f dB)\n", centreRms, hiRms, db);
+	if (!(centreRms > 0.2f)) fail("centre Tone tail is quiet");
+	if (!(db > -40.f)) fail("Tone maximum tail is more than 40 dB below centre");
+
+	const float tones[] = {-100.f, -50.f, -1.f, 0.f, 1.f, 50.f, 100.f};
+	for (float tone : tones) {
+		bool ok = true;
+		delay_tone_tail(props, tone, 0, &ok);
+		if (!ok) {
+			std::printf("delay tone %.0f non-finite\n", tone);
+			finite = false;
+		}
+	}
+	if (!finite) fail("delay Tone at 110% feedback was not finite");
+	else if (g_fails == 0) std::printf("delay tone ok\n");
+}
+
 static bool finitePair(float a, float b) {
 	return std::isfinite(a) && std::isfinite(b);
 }
@@ -753,6 +830,7 @@ int main() {
 		test_all(sr);
 	}
 	test_delay_feedback_loop();
+	test_delay_tone();
 	test_lookups();
 	for (int sr : {44100, 48000}) test_distortion_enable(sr);
 	for (int sr : {44100, 48000}) {

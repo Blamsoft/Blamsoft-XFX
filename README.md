@@ -35,6 +35,10 @@ A chain change that arrives during a crossfade waits for that fade to finish, po
 
 The plugin is Blamsoft XFX and the module is XFX Chain, formerly XFX Orbit (beta). Synced rates keep their phase when the clock position wraps.
 
+### Beta 8
+
+Delay Tone is a 2-pole filter, and the high-pass end sits lower, so the extremes still speak in the screaming-feedback range.
+
 ## Building
 
 This is a [VCV Rack](https://vcvrack.com) plugin. It is built with the Rack plugin Makefile framework: set `RACK_DIR` to the Rack SDK (it defaults to `../..`, i.e. this folder is placed two levels below the Rack SDK, such as in `plugins/`) and run `make`. `make dist` packages the plugin.

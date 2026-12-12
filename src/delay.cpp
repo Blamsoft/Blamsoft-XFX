@@ -36,7 +36,9 @@ delay_t::delay_t(data_t const *const properties_init, routing_t *const routing_i
 	delay_line_l = new circular_buffer_mono_t(true);
 	delay_line_r = new circular_buffer_mono_t(true);
 	vcf_hp = new vcf_t();
+	vcf_hp2 = new vcf_t();
 	vcf_lp = new vcf_t();
+	vcf_lp2 = new vcf_t();
     l_delay_time_filtered = -1.0;
     r_delay_time_filtered = -1.0;
     filt_frequency = 0.0;
@@ -57,6 +59,10 @@ delay_t::delay_t(data_t const *const properties_init, routing_t *const routing_i
 void delay_t::reset(void) {
 	delay_line_l->clear();
 	delay_line_r->clear();
+	vcf_hp->reset();
+	vcf_hp2->reset();
+	vcf_lp->reset();
+	vcf_lp2->reset();
     l_rev_delay_offset = 0.0;
     r_rev_delay_offset = 0.0;
     l_rev_delay_offset_cf = 0.0;
@@ -341,7 +347,8 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
 		r_delayed_fb = r_mult*samples[1] + r_mult*0.01f*delay_feedback_value_filtered*r_delayed_fb;
 		if (delay_fb_tone_value > KNOB_AT_ZERO) {
 			if (delay_fb_tone_value != delay_fb_tone_value_prev) {
-				filt_frequency = 2*powf(10, 1 + 3*0.15f*0.05f*delay_fb_tone_value);
+				// 2*10^(1 + 0.011761*t) is about 300 Hz at t = 100. Two one-pole passes are 12 dB/oct.
+				filt_frequency = 2*powf(10, 1 + 0.011761f*delay_fb_tone_value);
 				if (filt_frequency > 20e3) {
 					filt_frequency = 20e3;
 				}
@@ -349,6 +356,7 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
 			}
             float4x32 delayed_fb_vec = {l_delayed_fb, r_delayed_fb, 0.0, 0.0};
 			delayed_fb_vec = vcf_hp->hp_1(INTERNAL_SAMPLE_RATE, filt_frequency, delayed_fb_vec);
+			delayed_fb_vec = vcf_hp2->hp_1(INTERNAL_SAMPLE_RATE, filt_frequency, delayed_fb_vec);
             l_delayed_fb = delayed_fb_vec[0];
             r_delayed_fb = delayed_fb_vec[1];
 		}
@@ -359,6 +367,7 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
 			}
             float4x32 delayed_fb_vec = {l_delayed_fb, r_delayed_fb, 0.0, 0.0};
 			delayed_fb_vec = vcf_lp->lp_1(INTERNAL_SAMPLE_RATE, filt_frequency, delayed_fb_vec);
+			delayed_fb_vec = vcf_lp2->lp_1(INTERNAL_SAMPLE_RATE, filt_frequency, delayed_fb_vec);
             l_delayed_fb = delayed_fb_vec[0];
             r_delayed_fb = delayed_fb_vec[1];
 		}
