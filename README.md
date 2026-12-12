@@ -1,11 +1,10 @@
-# Blamsoft-XFXOrbit
-Blamsoft XFX Orbit
+# Blamsoft XFX: XFX Chain
 
-XFX Orbit 2.0.0 is a 21 HP tabbed multi-effect for VCV Rack 2. Seven effects — compressor, EQ, chorus, phaser, distortion, delay, and reverb — share one panel. The tab row shows one effect's knobs at a time. The CHAIN display bypasses an effect on click and reorders the chain on drag. Sidechain, clock sync, and three assignable CV inputs stay on the panel.
+Blamsoft XFX is Blamsoft's free, open-source plugin that will hold future free modules. XFX Chain 2.0.0 is a 21 HP tabbed multi-effect for VCV Rack 2. Seven effects — compressor, EQ, chorus, phaser, distortion, delay, and reverb — share one panel. The tab row shows one effect's knobs at a time. The CHAIN display bypasses an effect on click and reorders the chain on drag. Sidechain, clock sync, and three assignable CV inputs stay on the panel.
 
-Product page: https://blamsoft.com/vcv-rack/xfx-orbit/
+Product page: https://blamsoft.com/vcv-rack/xfx-chain/
 
-Manual: https://blamsoft.com/vcv-rack/xfx-orbit/manual/
+Manual: https://blamsoft.com/vcv-rack/xfx-chain/manual/
 
 The effect code is Blamsoft's own, brought over from Expanse (compressor, EQ, phaser, distortion, delay, reverb), VK-2 (chorus) and Zero (delay width). It is adapted to Rack's sample rate and to ±5 V audio.
 
@@ -31,6 +30,10 @@ Distortion no longer crashes when it is enabled after every effect was bypassed,
 ### Beta 6
 
 A chain change that arrives during a crossfade waits for that fade to finish, polyphonic inputs are summed, and the phaser smooths Spread and the hard LFO shapes.
+
+### Beta 7
+
+The plugin is Blamsoft XFX and the module is XFX Chain, formerly XFX Orbit (beta). Synced rates keep their phase when the clock position wraps.
 
 ## Building
 

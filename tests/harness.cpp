@@ -1,5 +1,5 @@
-// Headless audio check for the Orbit effect chain. No Rack UI.
-// Compile src/XFXOrbitModule.cpp with -DORBIT_SELF_TEST. The plugin build does not,
+// Headless audio check for XFX Chain. No Rack UI.
+// Compile src/XFXChainModule.cpp with -DCHAIN_SELF_TEST. The plugin build does not,
 // so the self-checks are not in the .vcvplugin (GCC 16 ICE, issue #4).
 #include <cmath>
 #include <cstdio>
@@ -56,8 +56,9 @@ static void render(Run& r, int sr, int n, std::vector<float>& outL, float amp = 
 		float s = amp * std::sin(2.f * 3.14159265f * 220.f * i / sr);
 		// a short burst, then a quieter tail, so delays and reverb have something to ring
 		if (i > sr / 5) s *= 0.2f;
-		r.props.play_pos += 15360.f * (r.props.tempo / 60.f) / sr;
-		if (r.props.play_pos > 15360.f * 64.f) r.props.play_pos -= 15360.f * 64.f;
+		r.props.play_pos += kPlayPosUnitsPerBeat * ((double)r.props.tempo / 60.0) / (double)sr;
+		if (r.props.play_pos > kPlayPosUnitsPerBeat * kPlayPosWrapBeats)
+			r.props.play_pos -= kPlayPosUnitsPerBeat * kPlayPosWrapBeats;
 		r.props.tick(64);
 		float4x32 in = {s, 0.7f * s, 0.f, 0.f};
 		float4x32 sc = {s, s, 0.f, 0.f};
@@ -574,6 +575,175 @@ static void test_phaser_square(int sr) {
 	else std::printf("phaser square %5d Hz ok\n", sr);
 }
 
+// Period of a synced division, in beats. Phaser, chorus, delay, and the mod LFOs
+// share these ratios: period = 4 * (note length in whole notes).
+struct SyncDiv {
+	const char* name;
+	int num;
+	int den;
+	bool jumpsAt256;
+};
+
+static const SyncDiv kSyncDivs[] = {
+	{"32/4", 32, 1, false},
+	{"16/4", 16, 1, false},
+	{"12/4", 12, 1, true},
+	{"8/4", 8, 1, false},
+	{"7/4", 7, 1, true},
+	{"3/2", 6, 1, true},
+	{"5/4", 5, 1, true},
+	{"4/4", 4, 1, false},
+	{"3/4", 3, 1, true},
+	{"1/2", 2, 1, false},
+	{"3/8", 3, 2, true},
+	{"1/4", 1, 1, false},
+	{"3/16", 3, 4, true},
+	{"1/4T", 2, 3, false},
+	{"1/8", 1, 2, false},
+	{"3/32", 3, 8, true},
+	{"1/8T", 1, 3, false},
+	{"1/16", 1, 4, false},
+	{"1/16T", 1, 6, false},
+	{"1/32", 1, 8, false},
+	{"1/64", 1, 16, false},
+	{"1/128", 1, 32, false},
+};
+
+static bool wrapCovers(long wrap, int num, int den) {
+	return (wrap * (long)den) % (long)num == 0;
+}
+
+// Same beat and divider the synced phaser LFO uses.
+static float phaserSyncPhase(double playPos, float tempo, float ratio) {
+	float lfoFreq = tempo / 60.f / 4.f / ratio;
+	float beat = (float)(playPos / 4.0 / 240.0 / 16.0);
+	float divider = tempo / 60.f / lfoFreq;
+	float x = std::fmod(beat, divider);
+	if (x < 0.f) x += divider;
+	return x / divider;
+}
+
+// How far the phase steps, past the natural one-sample advance, when play_pos wraps.
+static float phaseJump(double wrapBeats, double periodBeats) {
+	const double step = kPlayPosUnitsPerBeat * (120.0 / 60.0) / 48000.0;
+	double at = kPlayPosUnitsPerBeat * wrapBeats;
+	double next = at + step;
+	double limit = kPlayPosUnitsPerBeat * wrapBeats;
+	if (next > limit) next -= limit;
+	float ratio = (float)(periodBeats / 4.0);
+	float x0 = phaserSyncPhase(at, 120.f, ratio);
+	float x1 = phaserSyncPhase(next, 120.f, ratio);
+	float d = x1 - x0;
+	if (d < -0.5f) d += 1.f;
+	float expected = (float)((step / kPlayPosUnitsPerBeat) / periodBeats);
+	return std::fabs(d - expected);
+}
+
+static float phaserAcrossWrap(int rateIndex, double wrapBeats, bool doWrap) {
+	INTERNAL_SAMPLE_RATE = 48000;
+	const int sr = 48000;
+	const double step = kPlayPosUnitsPerBeat * (120.0 / 60.0) / (double)sr;
+	auto make = [&]() {
+		Run* r = new Run();
+		r->silence_all();
+		r->props.fx_phaser_enable = 1;
+		r->props.fx_phaser_free = 0;
+		r->props.fx_phaser_rate = rateIndex;
+		r->props.fx_phaser_shape = FX_PHASER_SHAPE_SAW;
+		r->props.fx_phaser_num_stages = 4;
+		r->props.fx_phaser_mix_with_mod = 1.f;
+		r->props.fx_phaser_feedback_with_mod = 0.f;
+		r->props.fx_phaser_spread_with_mod = 0.f;
+		r->props.tempo = 120.f;
+		r->build();
+		return r;
+	};
+	Run* a = make();
+	Run* b = make();
+	double play = 0.0;
+	for (int i = 0; i < 2000; i++) {
+		play += step;
+		float s = 0.2f * std::sin(2.f * 3.14159265f * 110.f * i / sr);
+		float4x32 in = {s, s, 0.f, 0.f};
+		a->props.play_pos = play;
+		b->props.play_pos = play;
+		a->props.tick(64);
+		b->props.tick(64);
+		a->fx->tick(in, in, false);
+		b->fx->tick(in, in, false);
+	}
+	double wrapped = kPlayPosUnitsPerBeat * wrapBeats;
+	double plain = wrapped;
+	float peak = 0.f;
+	for (int i = 0; i < 400; i++) {
+		wrapped += step;
+		plain += step;
+		if (doWrap) {
+			double limit = kPlayPosUnitsPerBeat * wrapBeats;
+			if (wrapped > limit) wrapped -= limit;
+		}
+		float s = 0.2f * std::sin(2.f * 3.14159265f * 110.f * (2000 + i) / sr);
+		float4x32 in = {s, s, 0.f, 0.f};
+		a->props.play_pos = wrapped;
+		b->props.play_pos = plain;
+		a->props.tick(64);
+		b->props.tick(64);
+		float ya = a->fx->tick(in, in, false)[0];
+		float yb = b->fx->tick(in, in, false)[0];
+		peak = std::max(peak, std::fabs(ya - yb));
+	}
+	delete a;
+	delete b;
+	return peak;
+}
+
+static void test_play_pos_wrap() {
+	if (kPlayPosWrapBeats != 3360.0) {
+		std::printf("wrap beats %.0f\n", kPlayPosWrapBeats);
+		fail("play_pos wrap is not the 3360-beat LCM");
+		return;
+	}
+	for (const SyncDiv& d : kSyncDivs) {
+		double period = (double)d.num / (double)d.den;
+		if (!wrapCovers((long)kPlayPosWrapBeats, d.num, d.den)) {
+			std::printf("wrap misses %s\n", d.name);
+			fail("play_pos wrap is not a whole number of synced cycles");
+			return;
+		}
+		bool covers256 = wrapCovers(256, d.num, d.den);
+		if (d.jumpsAt256 == covers256) {
+			std::printf("256 coverage of %s is %d\n", d.name, (int)covers256);
+			fail("256-beat wrap coverage does not match the synced divisions");
+			return;
+		}
+		float fixed = phaseJump(kPlayPosWrapBeats, period);
+		// Float division of the LFO period leaves a sub-millicycle residual. A 256-beat wrap jumps by a large fraction of a cycle.
+		if (fixed > 1e-3f) {
+			std::printf("%s phase jump %.6f\n", d.name, fixed);
+			fail("synced phase jumps at the play_pos wrap");
+			return;
+		}
+		if (d.jumpsAt256) {
+			float broken = phaseJump(256.0, period);
+			if (broken < 0.05f) {
+				std::printf("%s 256-beat jump %.6f\n", d.name, broken);
+				fail("256-beat wrap was expected to jump this division");
+				return;
+			}
+		}
+	}
+	// 7/4 is one of the divisions a 256-beat wrap breaks. The phaser output
+	// follows the unwrapped clock at 3360 beats, and it does not at 256.
+	float match = phaserAcrossWrap(FX_PHASER_RATE_7_4, kPlayPosWrapBeats, true);
+	float broken = phaserAcrossWrap(FX_PHASER_RATE_7_4, 256.0, true);
+	if (match > 1e-3f || broken < 0.02f) {
+		std::printf("phaser wrap match %.6f 256-beat %.6f\n", match, broken);
+		fail("synced phaser jumps at a 256-beat wrap");
+		return;
+	}
+	std::printf("play_pos wrap %.0f beats ok (7/4 step %.5f, 256-beat step %.5f)\n", kPlayPosWrapBeats, match, broken);
+}
+
 int main() {
 	const char* names[] = {"comp", "eq", "chorus", "phaser", "dist", "delay", "reverb"};
 	for (int sr : {44100, 48000}) {
@@ -591,7 +761,8 @@ int main() {
 		test_phaser_spread(sr);
 		test_phaser_square(sr);
 	}
-	// play_pos is checked with the module self-tests.
+	test_play_pos_wrap();
+	// The module's own accumulator is checked with the self-tests.
 	// tiny input must not come back as a denormal
 	{
 		INTERNAL_SAMPLE_RATE = 48000;
@@ -609,59 +780,59 @@ int main() {
 
 	// Browser preview builds the widget with module == nullptr. addOutput asserts
 	// if a port's type was left as the default INPUT.
-	extern int orbitCheckWidgets(const char* pluginDir);
-	extern int orbitCheckChain();
-	extern int orbitCheckSyncDisplay();
-	extern int orbitCheckRateCv();
-	extern int orbitCheckClockChoice();
-	extern int orbitCheckChainFont();
-	extern int orbitCheckDelayFeedback();
-	extern int orbitCheckPolyInputs();
-	extern int orbitCheckPlayPos();
-	const char* pluginDir = std::getenv("ORBIT_PLUGIN_DIR");
+	extern int chainCheckWidgets(const char* pluginDir);
+	extern int chainCheckChain();
+	extern int chainCheckSyncDisplay();
+	extern int chainCheckRateCv();
+	extern int chainCheckClockChoice();
+	extern int chainCheckChainFont();
+	extern int chainCheckDelayFeedback();
+	extern int chainCheckPolyInputs();
+	extern int chainCheckPlayPos();
+	const char* pluginDir = std::getenv("CHAIN_PLUGIN_DIR");
 	if (!pluginDir) pluginDir = ".";
-	int widgetFails = orbitCheckWidgets(pluginDir);
+	int widgetFails = chainCheckWidgets(pluginDir);
 	if (widgetFails) {
 		std::printf("%d widget failure(s)\n", widgetFails);
 		return 1;
 	}
 	std::printf("widget preview ok\n");
-	int chainFails = orbitCheckChain();
+	int chainFails = chainCheckChain();
 	if (chainFails) {
 		std::printf("%d chain failure(s)\n", chainFails);
 		return 1;
 	}
-	int syncFails = orbitCheckSyncDisplay();
+	int syncFails = chainCheckSyncDisplay();
 	if (syncFails) {
 		std::printf("%d sync-display failure(s)\n", syncFails);
 		return 1;
 	}
-	int rateCvFails = orbitCheckRateCv();
+	int rateCvFails = chainCheckRateCv();
 	if (rateCvFails) {
 		std::printf("%d rate-cv failure(s)\n", rateCvFails);
 		return 1;
 	}
-	int clockFails = orbitCheckClockChoice();
+	int clockFails = chainCheckClockChoice();
 	if (clockFails) {
 		std::printf("%d clock-choice failure(s)\n", clockFails);
 		return 1;
 	}
-	int fontFails = orbitCheckChainFont();
+	int fontFails = chainCheckChainFont();
 	if (fontFails) {
 		std::printf("%d chain-font failure(s)\n", fontFails);
 		return 1;
 	}
-	int feedbackFails = orbitCheckDelayFeedback();
+	int feedbackFails = chainCheckDelayFeedback();
 	if (feedbackFails) {
 		std::printf("%d delay-feedback failure(s)\n", feedbackFails);
 		return 1;
 	}
-	int polyFails = orbitCheckPolyInputs();
+	int polyFails = chainCheckPolyInputs();
 	if (polyFails) {
 		std::printf("%d poly-input failure(s)\n", polyFails);
 		return 1;
 	}
-	int playFails = orbitCheckPlayPos();
+	int playFails = chainCheckPlayPos();
 	if (playFails) {
 		std::printf("%d play-pos failure(s)\n", playFails);
 		return 1;

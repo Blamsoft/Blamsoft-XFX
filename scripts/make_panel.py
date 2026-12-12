@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the XFX Orbit panel SVGs (one per tab) and comparison PNGs.
+"""Generate the XFX Chain panel SVGs (one per tab) and comparison PNGs.
 Labels are outlined from Barlow ExtraBold and Lexend Exa ExtraBold (SIL OFL).
 Knob, port and logo art is read from a checkout of the public XFX repos (XFX_REF).
 """
@@ -64,7 +64,7 @@ def place(fn, cx, cy, tint=True):
 REV = XFX + '/Blamsoft-XFXReverb/res/'
 KNOB_M, KNOB_S, PORT = REV + 'XFXReverbMediumKnob.svg', REV + 'XFXReverbSmallKnob.svg', REV + 'XFXReverbPort.svg'
 # XFX Wave's Mod 1 trim (XFXWaveSmallestKnob), recolored to this module's gold.
-TRIM = os.path.join(os.path.dirname(__file__), '..', 'res', 'XFXOrbitTrimKnob.svg')
+TRIM = os.path.join(os.path.dirname(__file__), '..', 'res', 'XFXChainTrimKnob.svg')
 
 def header_footer():
     """XFX logo + chevrons (top) and blamsoft wordmark (bottom) copied from XFXReverbPanel.svg, shifted to the
@@ -125,8 +125,8 @@ def build(tab_idx, artwork=True, enabled=None):
     e = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">',
          f'<title>XFX multi-FX mockup - {tab} tab</title>',
          f'<rect width="{W}" height="{H}" style="fill: {BG}"/>', frame(), header_footer()]
-    # subtitle (10 pt, tracking as XFX Reverb) - placeholder name
-    e.append(text('ORBIT', 157.5, 43.35, font=TER, fill=ACCENT, track=2.6))
+    # subtitle: Lexend Exa ExtraBold, 10 pt, tracking 2.6, centered at (157.5, 43.35)
+    e.append(text('CHAIN', 157.5, 43.35, font=TER, fill=ACCENT, track=2.6))
     # tabs: one row of 7, widths proportional to the label plus equal padding, spread across the extra HP
     x0, x1, gap, ty, th = 14, 301, 4.0, 52, 17
     tws = [text_width(t) for t in TABS]
@@ -209,17 +209,17 @@ def build(tab_idx, artwork=True, enabled=None):
 if __name__ == '__main__':
     import cairosvg, os
     os.makedirs(OUT, exist_ok=True)
-    shot = os.environ.get('ORBIT_SHOTS', '/tmp')
+    shot = os.environ.get('CHAIN_SHOTS', '/tmp')
     os.makedirs(shot, exist_ok=True)
     for i, t in enumerate(TABS):
         panel = build(i, artwork=False)
-        open(f'{OUT}/XFXOrbitPanel{i}.svg', 'w').write(panel)
+        open(f'{OUT}/XFXChainPanel{i}.svg', 'w').write(panel)
         full = build(i, artwork=True)
-        png = f'{shot}/orbit-tab-{i + 1}-{FILES[i]}.png'
+        png = f'{shot}/chain-tab-{i + 1}-{FILES[i]}.png'
         cairosvg.svg2png(bytestring=full.encode(), write_to=png, scale=2)
         print(png)
     # REV tab with a mix of enabled and bypassed slots, so the chain fit is visible in both colours.
     mix = build(6, artwork=True, enabled={'COMP', 'CHOR', 'DIST', 'REV'})
-    mix_png = f'{shot}/orbit-chain-rev-mix.png'
+    mix_png = f'{shot}/chain-rev-mix.png'
     cairosvg.svg2png(bytestring=mix.encode(), write_to=mix_png, scale=2)
     print(mix_png)
