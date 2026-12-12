@@ -862,6 +862,7 @@ int main() {
 	extern int chainCheckChain();
 	extern int chainCheckSyncDisplay();
 	extern int chainCheckRateCv();
+	extern int chainCheckSteppedCv();
 	extern int chainCheckClockChoice();
 	extern int chainCheckChainFont();
 	extern int chainCheckDelayFeedback();
@@ -888,6 +889,11 @@ int main() {
 	int rateCvFails = chainCheckRateCv();
 	if (rateCvFails) {
 		std::printf("%d rate-cv failure(s)\n", rateCvFails);
+		return 1;
+	}
+	int steppedCvFails = chainCheckSteppedCv();
+	if (steppedCvFails) {
+		std::printf("%d stepped-cv failure(s)\n", steppedCvFails);
 		return 1;
 	}
 	int clockFails = chainCheckClockChoice();
