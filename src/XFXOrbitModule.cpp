@@ -351,9 +351,9 @@ struct XFXOrbitModule : Module {
 		((OrbitQuantity*)paramQuantities[REV_MOD_RATE])->c = 1.602059991327963f;
 		lin(REV_MIX, 0.25f, "Reverb - Mix", "%", 0.f, 100.f);
 
-		configParam(CV_ATTEN1, -1.f, 1.f, 1.f, "CV 1 - Trim", "%", 0.f, 100.f, 0.f);
-		configParam(CV_ATTEN2, -1.f, 1.f, 1.f, "CV 2 - Trim", "%", 0.f, 100.f, 0.f);
-		configParam(CV_ATTEN3, -1.f, 1.f, 1.f, "CV 3 - Trim", "%", 0.f, 100.f, 0.f);
+		configParam(CV_ATTEN1, -1.f, 1.f, 0.f, "CV 1 - Trim", "%", 0.f, 100.f, 0.f);
+		configParam(CV_ATTEN2, -1.f, 1.f, 0.f, "CV 2 - Trim", "%", 0.f, 100.f, 0.f);
+		configParam(CV_ATTEN3, -1.f, 1.f, 0.f, "CV 3 - Trim", "%", 0.f, 100.f, 0.f);
 
 		configInput(SIDE_INPUT, "Sidechain");
 		configInput(SYNC_INPUT, "Sync clock");
@@ -1423,6 +1423,21 @@ int orbitCheckSyncDisplay() {
 	dRate->setDisplayValueString("5");
 	fails += orbitExpectStr(dRate->getUnit(), " Hz", "unsynced delay rate unit");
 	fails += orbitWidgetFail(orbitNear(dRate->getDisplayValueString(), 5.f), "typing Hz after sync");
+
+	for (int i = 0; i < 3; i++) {
+		float v = m->params[XFXOrbitModule::CV_ATTEN1 + i].getValue();
+		fails += orbitWidgetFail(std::fabs(v) < 1e-5f, "new cv trim is centered");
+		fails += orbitWidgetFail(std::fabs(m->paramQuantities[XFXOrbitModule::CV_ATTEN1 + i]->getDisplayValue()) < 0.05f, "new cv trim displays 0%");
+	}
+	// A saved +100% trim is the raw value 1. Loading must not rewrite it.
+	m->params[XFXOrbitModule::CV_ATTEN1].setValue(1.f);
+	json_t* keepTrim = json_object();
+	json_object_set_new(keepTrim, "phaserRateHz", json_true());
+	m->dataFromJson(keepTrim);
+	json_decref(keepTrim);
+	fails += orbitWidgetFail(std::fabs(m->params[XFXOrbitModule::CV_ATTEN1].getValue() - 1.f) < 1e-5f, "saved cv trim stays +100%");
+	m->onReset({});
+	fails += orbitWidgetFail(std::fabs(m->params[XFXOrbitModule::CV_ATTEN1].getValue()) < 1e-5f, "initialize centers cv trim");
 
 	ctx.engine = NULL;
 	contextSet(previous);
