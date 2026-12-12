@@ -93,14 +93,12 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
 			update_counter--;
 
 			// Times. Unsynced: free seconds. Synced: Expanse divisions at the clock tempo.
-			if (properties->fx_delay_free) {
-				new_l_delay_time = properties->fx_delay_left_free;
-				new_r_delay_time = properties->fx_delay_right_free;
-			}
-			else {
-				new_l_delay_time = delay_time(properties->tempo, properties->fx_delay_left_time);
-				new_r_delay_time = delay_time(properties->tempo, properties->fx_delay_right_time);
-			}
+			new_l_delay_time = properties->fx_delay_left_sync
+				? delay_time(properties->tempo, properties->fx_delay_left_time)
+				: properties->fx_delay_left_free;
+			new_r_delay_time = properties->fx_delay_right_sync
+				? delay_time(properties->tempo, properties->fx_delay_right_time)
+				: properties->fx_delay_right_free;
             new_l_delay_time *= fastpow2((127.0f/24)*routing->destination_delay_l_time_value(routing->cur_voice));
             new_r_delay_time *= fastpow2((127.0f/24)*routing->destination_delay_r_time_value(routing->cur_voice));
 		
@@ -155,10 +153,10 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
 
         // time not set yet
         if (l_delay_time_filtered == -1.0f) {
-            l_delay_time_filtered = properties->fx_delay_free ? properties->fx_delay_left_free : delay_time(properties->tempo, properties->fx_delay_left_time);
+            l_delay_time_filtered = properties->fx_delay_left_sync ? delay_time(properties->tempo, properties->fx_delay_left_time) : properties->fx_delay_left_free;
         }
         if (r_delay_time_filtered == -1.0f) {
-            r_delay_time_filtered = properties->fx_delay_free ? properties->fx_delay_right_free : delay_time(properties->tempo, properties->fx_delay_right_time);
+            r_delay_time_filtered = properties->fx_delay_right_sync ? delay_time(properties->tempo, properties->fx_delay_right_time) : properties->fx_delay_right_free;
         }
         
         // filtering

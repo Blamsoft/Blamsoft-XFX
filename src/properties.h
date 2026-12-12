@@ -107,6 +107,8 @@ public:
 
 	TJBox_Float32 fx_chorus_delay;
 	TJBox_Float32 fx_chorus_rate;
+	int fx_chorus_sync;
+	int fx_chorus_rate_div;
 	TJBox_Float32 fx_chorus_depth;
 	TJBox_Float32 fx_chorus_feedback;
 	TJBox_Float32 fx_chorus_mix;
@@ -136,6 +138,10 @@ public:
 	int fx_delay_left_time;
 	int fx_delay_right_time;
 	int fx_delay_free;
+	int fx_delay_left_sync;
+	int fx_delay_right_sync;
+	int fx_delay_mod_sync;
+	int fx_reverb_mod_sync;
 	TJBox_Float32 fx_delay_left_free;
 	TJBox_Float32 fx_delay_right_free;
 	TJBox_Float32 fx_delay_feedback_with_mod;
@@ -246,6 +252,8 @@ public:
 
 		fx_chorus_delay = 10.f / 30.f;
 		fx_chorus_rate = 0.5f;
+		fx_chorus_sync = 0;
+		fx_chorus_rate_div = 7;
 		fx_chorus_depth = 0.1f;
 		fx_chorus_feedback = 0.5f;
 		fx_chorus_mix = 0.25f;
@@ -275,6 +283,10 @@ public:
 		fx_delay_left_time = 7;
 		fx_delay_right_time = 7;
 		fx_delay_free = 1;
+		fx_delay_left_sync = 0;
+		fx_delay_right_sync = 0;
+		fx_delay_mod_sync = 0;
+		fx_reverb_mod_sync = 0;
 		fx_delay_left_free = 0.25f;
 		fx_delay_right_free = 0.25f;
 		fx_delay_feedback_with_mod = 0.410526316f;
@@ -470,7 +482,15 @@ private:
 		fx_eq_mix_with_mod_value = 100.f * fx_eq_mix_with_mod_filtered;
 
 		fx_chorus_delay_value = 30.f * fx_chorus_delay_filtered;
-		if (fx_chorus_rate_filtered != fx_chorus_rate_filtered_prev) {
+		if (fx_chorus_sync) {
+			float target = 1.f / delay_time(tempo, fx_chorus_rate_div);
+			if (!(fx_chorus_rate_value > 0.f))
+				fx_chorus_rate_value = target;
+			else
+				fx_chorus_rate_value += (target - fx_chorus_rate_value) * 0.05f;
+			fx_chorus_rate_filtered_prev = -1.f;
+		}
+		else if (fx_chorus_rate_filtered != fx_chorus_rate_filtered_prev) {
 			fx_chorus_rate_value = 2.f * powf(10.f, -1.f + 2.f * fx_chorus_rate_filtered);
 			fx_chorus_rate_filtered_prev = fx_chorus_rate_filtered;
 		}
@@ -497,7 +517,7 @@ private:
 		fx_delay_feedback_with_mod_value = 95.f * fx_delay_feedback_with_mod_filtered;
 		fx_delay_mod_amt_with_mod_value = 100.f * fx_delay_mod_amt_with_mod_filtered;
 		fx_delay_tone_with_mod_value = -100.f + 200.f * fx_delay_tone_with_mod_filtered;
-		if (sync_on) {
+		if (fx_delay_mod_sync) {
 			// Glide to the division's rate so a CV step between divisions doesn't jump the LFO.
 			float target = 1.f / delay_time(tempo, fx_delay_mod_rate_div);
 			if (!(fx_delay_mod_rate_with_mod_value > 0.f))
@@ -530,7 +550,7 @@ private:
 		}
 		fx_reverb_delay_with_mod_value = 250.f * fx_reverb_delay_with_mod;
 		fx_reverb_mod_amt_with_mod_value = 100.f * fx_reverb_mod_amt_with_mod_filtered;
-		if (sync_on) {
+		if (fx_reverb_mod_sync) {
 			float target = 1.f / delay_time(tempo, fx_reverb_mod_rate_div);
 			if (!(fx_reverb_mod_rate_with_mod_value > 0.f))
 				fx_reverb_mod_rate_with_mod_value = target;
