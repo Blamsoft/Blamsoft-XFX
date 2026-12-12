@@ -59,14 +59,12 @@ def inner_svg(fn, x, y):
 
 def place(fn, cx, cy, tint=True):
     _, w, h = inner_svg(fn, 0, 0)
-    out = inner_svg(fn, cx - w / 2, cy - h / 2)[0]
-    if fn == KNOB_T:  # Wave teal ring -> module accent
-        out = out.replace('#00aab7', ACCENT)
-    return out
+    return inner_svg(fn, cx - w / 2, cy - h / 2)[0]
 
 REV = XFX + '/Blamsoft-XFXReverb/res/'
 KNOB_M, KNOB_S, PORT = REV + 'XFXReverbMediumKnob.svg', REV + 'XFXReverbSmallKnob.svg', REV + 'XFXReverbPort.svg'
-KNOB_T = XFX + '/Blamsoft-XFXWave/res/XFXWaveSmallestKnob.svg'  # smallest XFX knob, used only as trim-size knobs on XFX Wave
+# XFX Wave's Mod 1 trim (XFXWaveSmallestKnob), recolored to this module's gold.
+TRIM = os.path.join(os.path.dirname(__file__), '..', 'res', 'XFXOrbitTrimKnob.svg')
 
 def header_footer():
     """XFX logo + chevrons (top) and blamsoft wordmark (bottom) copied from XFXReverbPanel.svg, shifted to the
@@ -185,17 +183,26 @@ def build(tab_idx, artwork=True, enabled=None):
             e.append(f'<rect x="{x:.2f}" y="{y:.2f}" width="{slot_w:.2f}" height="{slot_h:.2f}" rx="{slot_h / 4:.2f}" style="fill: none;stroke: {col};stroke-width: 1"/>')
             e.append(f'<text x="{x + slot_w / 2:.2f}" y="{y + slot_h / 2 + font * 0.38:.2f}" text-anchor="middle" style="font-family: Segment14; font-size: {font:.0f}px; fill: {col}">{t}</text>')
     e.append(f'<line x1="16" y1="246" x2="299" y2="246" style="fill: none;stroke: {DARKLINE};stroke-miterlimit: 10"/>')
-    # CV jacks (fixed on every tab), recentered with the wider panel
-    for lab, x in [('SIDE', 47.5), ('SYNC', 102.5), ('CV 1', 157.5), ('CV 2', 212.5), ('CV 3', 267.5)]:
+    # SIDE, SYNC, and three CV jack+trim pairs, evenly gapped and centered.
+    # Trim sits 29 px to the right of its jack, the same center offset as XFX Wave Mod 1.
+    jacks = [('SIDE', 46.46, None), ('SYNC', 81.89, None),
+             ('CV 1', 117.32, 146.32), ('CV 2', 179.54, 208.54), ('CV 3', 241.75, 270.75)]
+    line = f'fill: none;stroke: {CREAM};stroke-miterlimit: 10'
+    for lab, x, trim in jacks:
+        if trim is not None:
+            e.append(f'<line x1="{x + 8:.2f}" y1="273" x2="{trim - 4:.2f}" y2="273" style="{line}"/>')
+    for lab, x, trim in jacks:
         e.append(text(lab, x, 258))
         if artwork:
             e.append(place(PORT, x, 273))
-    # audio jacks (fixed) - XFX convention: IN / OUT headers, I / II under the jacks
-    e.append(text('IN', 70, 302)); e.append(text('OUT', 245, 302))
+            if trim is not None:
+                e.append(place(TRIM, trim, 273))
+    # Audio jacks sit a little lower so the gap under the CV row stays even.
+    e.append(text('IN', 70, 306)); e.append(text('OUT', 245, 306))
     for lab, x in (('I', 47.5), ('II', 92.5), ('I', 222.5), ('II', 267.5)):
         if artwork:
-            e.append(place(PORT, x, 318))
-        e.append(text(lab, x, 343))
+            e.append(place(PORT, x, 322))
+        e.append(text(lab, x, 347))
     e.append('</svg>')
     return '\n'.join(e)
 

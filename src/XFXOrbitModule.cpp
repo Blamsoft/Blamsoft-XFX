@@ -351,9 +351,9 @@ struct XFXOrbitModule : Module {
 		((OrbitQuantity*)paramQuantities[REV_MOD_RATE])->c = 1.602059991327963f;
 		lin(REV_MIX, 0.25f, "Reverb - Mix", "%", 0.f, 100.f);
 
-		configParam(CV_ATTEN1, -1.f, 1.f, 1.f, "CV 1 Attenuverter", "%", 0.f, 100.f, 0.f);
-		configParam(CV_ATTEN2, -1.f, 1.f, 1.f, "CV 2 Attenuverter", "%", 0.f, 100.f, 0.f);
-		configParam(CV_ATTEN3, -1.f, 1.f, 1.f, "CV 3 Attenuverter", "%", 0.f, 100.f, 0.f);
+		configParam(CV_ATTEN1, -1.f, 1.f, 1.f, "CV 1 - Trim", "%", 0.f, 100.f, 0.f);
+		configParam(CV_ATTEN2, -1.f, 1.f, 1.f, "CV 2 - Trim", "%", 0.f, 100.f, 0.f);
+		configParam(CV_ATTEN3, -1.f, 1.f, 1.f, "CV 3 - Trim", "%", 0.f, 100.f, 0.f);
 
 		configInput(SIDE_INPUT, "Sidechain");
 		configInput(SYNC_INPUT, "Sync clock");
@@ -848,6 +848,15 @@ struct XFXOrbitKnob : SvgKnob {
 	}
 };
 
+struct XFXOrbitTrimKnob : SvgKnob {
+	XFXOrbitTrimKnob() {
+		// Same travel as XFX Wave's Mod 1 trim. The SVG is 20 px, which is the on-screen size.
+		minAngle = -0.75 * M_PI;
+		maxAngle = 0.75 * M_PI;
+		setSvg(loadResSvg("res/XFXOrbitTrimKnob.svg"));
+	}
+};
+
 struct XFXOrbitPort : SvgPort {
 	XFXOrbitPort() {
 		setSvg(loadResSvg("res/XFXOrbitPort.svg"));
@@ -1028,15 +1037,18 @@ struct XFXOrbitWidget : ModuleWidget {
 		auto addOut = [&](float cx, float cy, int id) {
 			addOutput(createOutputCentered<XFXOrbitPort>(Vec(cx, cy), module, id));
 		};
-		addIn(47.5f, 273, XFXOrbitModule::SIDE_INPUT);
-		addIn(102.5f, 273, XFXOrbitModule::SYNC_INPUT);
-		addIn(157.5f, 273, XFXOrbitModule::CV1_INPUT);
-		addIn(212.5f, 273, XFXOrbitModule::CV2_INPUT);
-		addIn(267.5f, 273, XFXOrbitModule::CV3_INPUT);
-		addIn(47.5f, 318, XFXOrbitModule::IN_L_INPUT);
-		addIn(92.5f, 318, XFXOrbitModule::IN_R_INPUT);
-		addOut(222.5f, 318, XFXOrbitModule::OUT_L_OUTPUT);
-		addOut(267.5f, 318, XFXOrbitModule::OUT_R_OUTPUT);
+		addIn(46.46f, 273, XFXOrbitModule::SIDE_INPUT);
+		addIn(81.89f, 273, XFXOrbitModule::SYNC_INPUT);
+		addIn(117.32f, 273, XFXOrbitModule::CV1_INPUT);
+		addIn(179.54f, 273, XFXOrbitModule::CV2_INPUT);
+		addIn(241.75f, 273, XFXOrbitModule::CV3_INPUT);
+		addParam(createParamCentered<XFXOrbitTrimKnob>(Vec(146.32f, 273), module, XFXOrbitModule::CV_ATTEN1));
+		addParam(createParamCentered<XFXOrbitTrimKnob>(Vec(208.54f, 273), module, XFXOrbitModule::CV_ATTEN2));
+		addParam(createParamCentered<XFXOrbitTrimKnob>(Vec(270.75f, 273), module, XFXOrbitModule::CV_ATTEN3));
+		addIn(47.5f, 322, XFXOrbitModule::IN_L_INPUT);
+		addIn(92.5f, 322, XFXOrbitModule::IN_R_INPUT);
+		addOut(222.5f, 322, XFXOrbitModule::OUT_L_OUTPUT);
+		addOut(267.5f, 322, XFXOrbitModule::OUT_R_OUTPUT);
 
 		ChainDisplay* chain = new ChainDisplay();
 		chain->module = module;
