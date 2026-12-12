@@ -1,4 +1,6 @@
 // Headless audio check for the Orbit effect chain. No Rack UI.
+// Compile src/XFXOrbitModule.cpp with -DORBIT_SELF_TEST. The plugin build does not,
+// so the self-checks are not in the .vcvplugin (GCC 16 ICE, issue #4).
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>

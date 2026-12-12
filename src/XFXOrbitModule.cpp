@@ -42,6 +42,19 @@ static const float kChainGap = 3.f;
 static const float kChainPad = 2.f;
 // Half of a pill. The outline height is the slot, so a radius of 0.5*height is a capsule.
 static const float kChainRadius = 0.25f;
+
+// GCC 16 on MinGW aborts in IRA on a vectorized V4SI equality of a short int array
+// (issue #4, orbitCheckChain). A volatile index keeps the compare scalar. The
+// optimize attribute is GCC-only; clang defines __GNUC__ and does not get it.
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("no-tree-vectorize")))
+#endif
+static bool orbitSameInts(const int* a, const int* b, int n) {
+	for (volatile int i = 0; i < n; ++i) {
+		if (a[i] != b[i]) return false;
+	}
+	return true;
+}
 static const int kDelayModeMap[] = {
 	FX_DELAY_MODE_NORMAL_100PERCENT_SPREAD,
 	FX_DELAY_MODE_PING_PONG_LEFT_100PERCENT_SPREAD,
@@ -1029,9 +1042,7 @@ struct ChainDisplay : Widget {
 			module->toggleEffect(dragFx);
 		}
 		else if (APP && APP->history && module->id >= 0) {
-			bool changed = false;
-			for (int i = 0; i < 7; i++)
-				if (undoOrder[i] != module->order[i]) changed = true;
+			bool changed = !orbitSameInts(undoOrder, module->order, 7);
 			if (changed) {
 				ChainReorderAction* action = new ChainReorderAction;
 				action->moduleId = module->id;
@@ -1190,6 +1201,9 @@ struct XFXOrbitWidget : ModuleWidget {
 
 Model* modelXFXOrbit = createModel<XFXOrbitModule, XFXOrbitWidget>("Blamsoft-XFXOrbit");
 
+// Harness only. The plugin build leaves this unset so GCC 16 never compiles orbitCheckChain.
+#ifdef ORBIT_SELF_TEST
+
 static int orbitWidgetFail(bool ok, const char* msg) {
 	if (ok) return 0;
 	std::fprintf(stderr, "FAIL widget: %s\n", msg);
@@ -1246,14 +1260,11 @@ static int orbitCheckOneWidget(XFXOrbitWidget* w, bool preview) {
 }
 
 static bool orbitOrderIs(XFXOrbitModule* m, const int expect[7]) {
-	for (int i = 0; i < 7; i++)
-		if (m->order[i] != expect[i]) return false;
+	if (!orbitSameInts(m->order, expect, 7)) return false;
 	int live[7], en[7];
 	m->loadChain(live, en);
-	for (int i = 0; i < 7; i++) {
-		if (live[i] != expect[i]) return false;
-		if (en[i] != m->enabled[i]) return false;
-	}
+	if (!orbitSameInts(live, expect, 7)) return false;
+	if (!orbitSameInts(en, m->enabled, 7)) return false;
 	bool seen[7] = {};
 	for (int i = 0; i < 7; i++) {
 		if (expect[i] < 0 || expect[i] > 6 || seen[expect[i]]) return false;
@@ -1698,3 +1709,5 @@ int orbitCheckWidgets(const char* pluginDir) {
 	contextSet(previous);
 	return fails;
 }
+
+#endif // ORBIT_SELF_TEST

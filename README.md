@@ -16,7 +16,7 @@ Patching a cable into SYNC switches Chorus Rate, Phaser Rate, Delay Left Time, D
 
 ### Beta 4
 
-Feedback now goes to 110% for self-oscillation, with a soft saturator in the loop, and equal ping-pong feedback times on both channels. A patch saved at 60% still loads at 60%.
+Feedback now goes to 110% for self-oscillation, with a soft saturator in the loop, and equal ping-pong feedback times on both channels. A patch saved at 60% still loads at 60%. Fixed a Windows build error with GCC 16.
 
 ## Building
 
