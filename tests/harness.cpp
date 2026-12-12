@@ -12,6 +12,13 @@
 #include "simd.h"
 #include "effects.h"
 #include "delay.h"
+#include "circular.h"
+#include "oversample.h"
+#include "resample.h"
+#include "vcf.h"
+#undef fabs
+#include "sin.h"
+#include <limits>
 
 static int g_fails = 0;
 
@@ -238,6 +245,128 @@ static void test_delay_feedback_loop() {
 	if (!(decayed < osc * 0.25f)) fail("feedback below 100% did not decay");
 }
 
+static bool finitePair(float a, float b) {
+	return std::isfinite(a) && std::isfinite(b);
+}
+
+static void test_lookups() {
+	const float nasty[] = {
+		std::numeric_limits<float>::quiet_NaN(),
+		std::numeric_limits<float>::infinity(),
+		-std::numeric_limits<float>::infinity(),
+		1e30f, -1e30f, 0.f, 0.5f, -0.25f
+	};
+	for (float x : nasty) {
+		float th = tanh_lookup(x);
+		float tn = tan_lookup(x);
+		float sn = sin_lookup(x);
+		if (!std::isfinite(th) || !std::isfinite(tn) || !std::isfinite(sn)) {
+			fail("table lookup returned a non-finite value");
+			return;
+		}
+		float4x32 v = {x, -x, 0.f, 0.f};
+		float4x32 h = tanh(v);
+		if (!finitePair(h[0], h[1])) {
+			fail("vcf tanh returned a non-finite value");
+			return;
+		}
+	}
+	if (std::fabs(tanh_lookup(0.f)) > 1e-6f) fail("tanh lookup of 0");
+	if (tanh_lookup(1e30f) < 0.99f) fail("tanh lookup of +huge");
+	if (tanh_lookup(-1e30f) > -0.99f) fail("tanh lookup of -huge");
+	vcf_t vcf;
+	float4x32 tone = {0.2f, -0.1f, 0.f, 0.f};
+	for (float f : nasty) {
+		float4x32 lo = vcf.lp_1(48000, f, tone);
+		float4x32 hi = vcf.hp_1(48000, f, tone);
+		if (!finitePair(lo[0], lo[1]) || !finitePair(hi[0], hi[1])) {
+			fail("vcf filter returned a non-finite value");
+			return;
+		}
+	}
+	std::printf("lookups finite\n");
+}
+
+// Enable Distortion from a fully bypassed chain, including the bad samples that
+// used to index tanh_table with INT_MIN.
+static void test_distortion_enable(int sr) {
+	const float nasty[] = {
+		std::numeric_limits<float>::quiet_NaN(),
+		std::numeric_limits<float>::infinity(),
+		-std::numeric_limits<float>::infinity(),
+		1e30f
+	};
+	for (int os = 0; os <= 2; os++) {
+		INTERNAL_SAMPLE_RATE = sr;
+		Run r;
+		r.silence_all();
+		r.props.fx_dist_mode_1 = FX_DIST_MODE_1_SATURATE;
+		r.props.fx_dist_mode_2 = FX_DIST_MODE_1_SATURATE;
+		r.props.fx_dist_amount_1_with_mod = 0.25f;
+		r.props.fx_dist_amount_2_with_mod = 0.25f;
+		r.props.fx_dist_tone_1_with_mod = 0.5f;
+		r.props.fx_dist_tone_2_with_mod = 0.5f;
+		r.props.fx_dist_balance_with_mod = 0.f;
+		r.props.fx_dist_mix_with_mod = 1.f;
+		r.props.distortion_oversampling = os;
+		r.props.fx_dist_enable = 0;
+		r.build();
+		for (int i = 0; i < 32; i++) {
+			float4x32 in = {0.2f, -0.1f, 0.f, 0.f};
+			r.props.tick(64);
+			r.fx->tick(in, in, false);
+		}
+		r.props.fx_dist_enable = 1;
+		// The chain crossfades for a tenth of a second. Settle, then send the bad samples.
+		int settle = sr / 8;
+		for (int i = 0; i < settle; i++) {
+			float s = 0.25f * std::sin(0.07f * i);
+			float4x32 in = {s, 0.5f * s, 0.f, 0.f};
+			r.props.tick(64);
+			float4x32 o = r.fx->tick(in, in, false);
+			if (!finitePair(o[0], o[1])) {
+				fail("distortion enable produced a non-finite sample");
+				return;
+			}
+		}
+		for (float n : nasty) {
+			float4x32 in = {n, n, 0.f, 0.f};
+			r.props.tick(64);
+			float4x32 o = r.fx->tick(in, in, false);
+			if (!finitePair(o[0], o[1])) {
+				fail("saturate mode passed a non-finite sample");
+				return;
+			}
+		}
+		for (int k = 0; k < 4; k++) {
+			r.props.fx_dist_enable = 0;
+			float4x32 in = {0.2f, 0.2f, 0.f, 0.f};
+			r.props.tick(64);
+			r.fx->tick(in, in, false);
+			r.props.fx_dist_enable = 1;
+			for (int i = 0; i < settle; i++) {
+				float s = 0.2f * std::sin(0.05f * i);
+				float4x32 sine = {s, s, 0.f, 0.f};
+				r.props.tick(64);
+				float4x32 o = r.fx->tick(sine, sine, false);
+				if (!finitePair(o[0], o[1])) {
+					fail("distortion re-enable produced a non-finite sample");
+					return;
+				}
+			}
+			in[0] = nasty[k];
+			in[1] = -nasty[k];
+			r.props.tick(64);
+			float4x32 o = r.fx->tick(in, in, false);
+			if (!finitePair(o[0], o[1])) {
+				fail("distortion re-enable passed a non-finite sample");
+				return;
+			}
+		}
+	}
+	std::printf("distortion enable %5d Hz ok\n", sr);
+}
+
 int main() {
 	const char* names[] = {"comp", "eq", "chorus", "phaser", "dist", "delay", "reverb"};
 	for (int sr : {44100, 48000}) {
@@ -247,6 +376,8 @@ int main() {
 		test_all(sr);
 	}
 	test_delay_feedback_loop();
+	test_lookups();
+	for (int sr : {44100, 48000}) test_distortion_enable(sr);
 	// tiny input must not come back as a denormal
 	{
 		INTERNAL_SAMPLE_RATE = 48000;

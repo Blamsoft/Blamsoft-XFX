@@ -31,6 +31,7 @@ static void enableFlushToZero() {
 }
 
 static const char* kLcdNames[] = {"COMP", "EQ", "CHOR", "PHSR", "DIST", "DEL", "REV"};
+static const char* kEffectNames[] = {"Compressor", "EQ", "Chorus", "Phaser", "Distortion", "Delay", "Reverb"};
 // Chain LCD geometry. Segment14's widest names (COMP, CHOR, PHSR, DIST) are 2.6 em.
 // 9 px, with the harness treating glyphs as 15% wider, leaves 5 px beside that advance.
 static const float kChainFontPx = 9.f;
@@ -40,6 +41,8 @@ static const float kChainBoxW = 283.f;
 static const float kChainBoxH = 22.f;
 static const float kChainGap = 3.f;
 static const float kChainPad = 2.f;
+// A click that jitters by less than this stays a bypass toggle.
+static const float kChainDragPx = 4.f;
 // Half of a pill. The outline height is the slot, so a radius of 0.5*height is a capsule.
 static const float kChainRadius = 0.25f;
 
@@ -910,6 +913,33 @@ struct XFXOrbitPort : SvgPort {
 struct TabButton : Widget {
 	XFXOrbitModule* module;
 	int index;
+	ui::Tooltip* tooltip = NULL;
+	void destroyTooltip() {
+		if (!tooltip) return;
+		if (APP && APP->scene)
+			APP->scene->removeChild(tooltip);
+		delete tooltip;
+		tooltip = NULL;
+	}
+	~TabButton() { destroyTooltip(); }
+	void onEnter(const event::Enter& e) override {
+		Widget::onEnter(e);
+		if (!settings::tooltips || !APP || !APP->scene) return;
+		if (index < 0 || index > 6) return;
+		destroyTooltip();
+		tooltip = new ui::Tooltip;
+		tooltip->text = kEffectNames[index];
+		APP->scene->addChild(tooltip);
+	}
+	void onHover(const event::Hover& e) override {
+		e.consume(this);
+		if (tooltip && index >= 0 && index <= 6)
+			tooltip->text = kEffectNames[index];
+	}
+	void onLeave(const event::Leave& e) override {
+		Widget::onLeave(e);
+		destroyTooltip();
+	}
 	void onButton(const event::Button& e) override {
 		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS && module) {
 			module->tab = index;
@@ -937,6 +967,7 @@ struct ChainDisplay : Widget {
 	XFXOrbitModule* module = NULL;
 	int dragFx = -1;
 	bool moved = false;
+	Vec pressPos;
 	int undoOrder[7] = {};
 
 	void draw(const DrawArgs& args) override {
@@ -964,7 +995,8 @@ struct ChainDisplay : Widget {
 			int fx = order[i];
 			bool on = enabled[fx] != 0;
 			float x = i * (slotW + gap);
-			NVGcolor col = on ? nvgRGB(0xf2, 0xb7, 0x05) : nvgRGB(0x6b, 0x6b, 0x6b);
+			// Bypassed stays grey, bright enough to read. Enabled gold is a step lighter than the panel gold.
+			NVGcolor col = on ? nvgRGB(0xff, 0xce, 0x3a) : nvgRGB(0xc6, 0xc6, 0xc6);
 			nvgBeginPath(args.vg);
 			nvgRoundedRect(args.vg, x, pad, slotW, slotH, radius);
 			nvgStrokeColor(args.vg, col);
@@ -975,10 +1007,18 @@ struct ChainDisplay : Widget {
 		}
 	}
 	int slotAt(float x) {
+		// Same pitch the pills are drawn with: slot, then a gap, seven times, no trailing gap.
+		float slotW = (box.size.x - 6.f * kChainGap) / 7.f;
+		float pitch = slotW + kChainGap;
+		if (!(pitch > 0.f)) return 0;
 		if (x < 0.f) return 0;
-		if (x >= box.size.x) return 6;
-		int s = (int)(x / (box.size.x / 7.f));
-		return clamp(s, 0, 6);
+		int s = (int)(x / pitch);
+		if (s < 0) s = 0;
+		if (s > 6) s = 6;
+		float into = x - (float)s * pitch;
+		if (into > slotW && s < 6 && into - slotW >= kChainGap * 0.5f)
+			s++;
+		return s;
 	}
 	ui::Tooltip* tooltip = NULL;
 	std::string tipFor(float x) {
@@ -986,7 +1026,7 @@ struct ChainDisplay : Widget {
 		int fx = slot;
 		if (module && module->order[slot] >= 0 && module->order[slot] < 7)
 			fx = module->order[slot];
-		return string::f("%s: click to bypass, drag to reorder", kLcdNames[fx]);
+		return string::f("%s: click to bypass, drag to reorder", kEffectNames[fx]);
 	}
 	void destroyTooltip() {
 		if (!tooltip) return;
@@ -1015,7 +1055,12 @@ struct ChainDisplay : Widget {
 	~ChainDisplay() { destroyTooltip(); }
 	void followPointer() {
 		if (!module || dragFx < 0 || !APP || !APP->scene) return;
-		Vec local = APP->scene->mousePos.minus(getAbsoluteOffset(Vec(0, 0)));
+		// mousePos is in root pixels. getAbsoluteOffset includes zoom, so divide it back out.
+		float zoom = getAbsoluteZoom();
+		if (!(zoom > 1e-6f)) zoom = 1.f;
+		Vec local = APP->scene->getMousePos().minus(getAbsoluteOffset(Vec(0, 0))).div(zoom);
+		Vec d = local.minus(pressPos);
+		if (d.x * d.x + d.y * d.y < kChainDragPx * kChainDragPx) return;
 		if (module->dragEffectToSlot(dragFx, slotAt(local.x)))
 			moved = true;
 	}
@@ -1025,6 +1070,7 @@ struct ChainDisplay : Widget {
 			int slot = slotAt(e.pos.x);
 			dragFx = module->order[slot];
 			moved = false;
+			pressPos = e.pos;
 			for (int i = 0; i < 7; i++) undoOrder[i] = module->order[i];
 			e.consume(this);
 		}
@@ -1609,8 +1655,14 @@ int orbitCheckClockChoice() {
 
 	ChainDisplay* chain = new ChainDisplay;
 	chain->box.size = Vec(283, 22);
-	std::string tip = chain->tipFor(4.5f * (283.f / 7.f));
-	fails += orbitWidgetFail(tip == "DIST: click to bypass, drag to reorder", "chain hover tip");
+	float slotW = (283.f - 6.f * kChainGap) / 7.f;
+	float pitch = slotW + kChainGap;
+	for (int i = 0; i < 7; i++) {
+		float center = (float)i * pitch + slotW * 0.5f;
+		fails += orbitWidgetFail(chain->slotAt(center) == i, "chain slot hit matches the drawn pill");
+	}
+	std::string tip = chain->tipFor(4.f * pitch + slotW * 0.5f);
+	fails += orbitWidgetFail(tip == "Distortion: click to bypass, drag to reorder", "chain hover tip");
 	delete chain;
 
 	delete m;

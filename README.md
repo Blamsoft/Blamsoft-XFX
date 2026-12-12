@@ -1,7 +1,11 @@
 # Blamsoft-XFXOrbit
 Blamsoft XFX Orbit
 
-XFX Orbit 2.0.0 is a 21 HP tabbed multi-effect for VCV Rack 2. Seven effects — compressor, EQ, chorus, phaser, distortion, delay and reverb — share one panel. The tab row shows one effect's knobs at a time. The CHAIN display bypasses an effect on click and reorders the chain on drag. Sidechain, clock sync and three assignable CV inputs stay on the panel.
+XFX Orbit 2.0.0 is a 21 HP tabbed multi-effect for VCV Rack 2. Seven effects — compressor, EQ, chorus, phaser, distortion, delay, and reverb — share one panel. The tab row shows one effect's knobs at a time. The CHAIN display bypasses an effect on click and reorders the chain on drag. Sidechain, clock sync, and three assignable CV inputs stay on the panel.
+
+Product page: https://blamsoft.com/vcv-rack/xfx-orbit/
+
+Manual: https://blamsoft.com/vcv-rack/xfx-orbit/manual/
 
 The effect code is Blamsoft's own, brought over from Expanse (compressor, EQ, phaser, distortion, delay, reverb), VK-2 (chorus) and Zero (delay width). It is adapted to Rack's sample rate and to ±5 V audio.
 
@@ -17,6 +21,10 @@ Patching a cable into SYNC switches Chorus Rate, Phaser Rate, Delay Left Time, D
 ### Beta 4
 
 Feedback now goes to 110% for self-oscillation, with a soft saturator in the loop, and equal ping-pong feedback times on both channels. A patch saved at 60% still loads at 60%. Fixed a Windows build error with GCC 16.
+
+### Beta 5
+
+Distortion no longer crashes when it is enabled after every effect was bypassed, the chain strip hit targets match the drawn slots, and tooltips use full effect names.
 
 ## Building
 

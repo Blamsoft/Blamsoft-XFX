@@ -1,5 +1,6 @@
 #include <math.h>
 #include <stdlib.h>
+#include <cmath>
 #include "types.h"
 #include "simd.h"
 #include "properties.h"
@@ -35,11 +36,39 @@ distortion_t::distortion_t(data_t const *const properties_init, routing_t *const
     dec_output_2 = zeros;
     fx_dist_tone_1_value_prev = -999;
     fx_dist_tone_2_value_prev = -999;
+    was_enabled = false;
+}
+
+void distortion_t::reset(void) {
+    in_samples->clear();
+    up_samples->clear();
+    dist_samples->clear();
+    out_samples->clear();
+    vcf_hp_1->reset();
+    vcf_hp_2->reset();
+    vcf_lp_1->reset();
+    vcf_lp_2->reset();
+    dec_counter_1 = 0.f;
+    dec_counter_2 = 0.f;
+    dec_output_1 = zeros;
+    dec_output_2 = zeros;
+    amount_1 = 0.f;
+    amount_2 = 0.f;
+    fx_dist_tone_1_value_prev = -999;
+    fx_dist_tone_2_value_prev = -999;
+}
+
+static float distortionFinite(float x) {
+    return std::isfinite(x) ? x : 0.f;
 }
 
 float4x32 distortion_t::tick(int enable, float4x32 input) {
+    if (enable && !was_enabled) reset();
+    was_enabled = enable != 0;
     float4x32 output = input;
     if (enable) {
+        input[0] = distortionFinite(input[0]);
+        input[1] = distortionFinite(input[1]);
         TJBox_Float32 amount_1_new = properties->fx_dist_amount_1_with_mod_filtered;
         amount_1 = 0.99f*amount_1 + 0.01f*amount_1_new;
         
@@ -263,6 +292,8 @@ float4x32 distortion_t::tick(int enable, float4x32 input) {
         }
         oversampler->downsample(dist_samples, out_samples, oversample_factor);
         output = out_samples->popSample();
+        output[0] = distortionFinite(output[0]);
+        output[1] = distortionFinite(output[1]);
     }
     return output;
 }
