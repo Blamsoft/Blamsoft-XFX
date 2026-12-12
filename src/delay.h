@@ -1,6 +1,10 @@
 #define DELAY_UPDATE_DIVIDER 64
 #define DELAY_REV_CROSSFADE_SAMPLES 100
 
+// Feedback-loop saturator. Identity through ±2 (10 V), then a C1 exponential knee
+// toward ±3 (15 V). Levels inside ±2 never touch a transcendental.
+float delay_feedback_saturate(float x);
+
 class delay_t {
 private:
 	// data

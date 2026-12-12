@@ -329,7 +329,7 @@ struct XFXOrbitModule : Module {
 		((OrbitQuantity*)paramQuantities[DEL_LEFT])->kind = OrbitQuantity::TIME;
 		configParam<OrbitQuantity>(DEL_RIGHT, 0.f, 1.f, 0.5f, "Delay - Right Time", " ms");
 		((OrbitQuantity*)paramQuantities[DEL_RIGHT])->kind = OrbitQuantity::TIME;
-		lin(DEL_FEEDBACK, 0.410526316f, "Delay - Feedback", "%", 0.f, 95.f);
+		lin(DEL_FEEDBACK, 39.f / 110.f, "Delay - Feedback", "%", 0.f, 110.f);
 		lin(DEL_MOD_AMT, 0.2f, "Delay - Mod Amount", "%", 0.f, 100.f);
 		lin(DEL_TONE, 0.5f, "Delay - Tone", "%", -100.f, 200.f);
 		lin(DEL_WIDTH, 1.f, "Delay - Width", "", 0.f, 10.f);
@@ -430,6 +430,8 @@ struct XFXOrbitModule : Module {
 		json_object_set_new(root, "cvAssign", c);
 		// Marks the phaser rate knob as 0–1 Hz. Absent on patches that stored a division index.
 		json_object_set_new(root, "phaserRateHz", json_true());
+		// Delay feedback is percent/110. Absent on patches that stored percent/95.
+		json_object_set_new(root, "delayFeedback110", json_true());
 		return root;
 	}
 
@@ -466,6 +468,12 @@ struct XFXOrbitModule : Module {
 			float nearest = std::round(stored);
 			if (nearest >= 0.f && nearest <= 21.f && std::fabs(stored - nearest) < 0.001f)
 				params[PHASER_RATE].setValue(phaserNormFromHz(phaserHzFromIndex((int)nearest)));
+		}
+		// The knob is still 0..1. Old saves meant percent/95, so 60% was 60/95. Rescale onto percent/110
+		// so that same knob position still reads 60%, not 60/95*110.
+		if (!json_object_get(root, "delayFeedback110")) {
+			float stored = params[DEL_FEEDBACK].getValue();
+			params[DEL_FEEDBACK].setValue(stored * (95.f / 110.f));
 		}
 		publishChain();
 		refreshCvPorts();
@@ -1596,6 +1604,52 @@ int orbitCheckClockChoice() {
 
 	delete m;
 	if (!fails) std::printf("clock choice ok\n");
+	return fails;
+}
+
+// Delay feedback is still a 0..1 knob. Old patches stored percent/95. New ones store percent/110.
+int orbitCheckDelayFeedback() {
+	int fails = 0;
+	Context* previous = contextGet();
+	Context ctx;
+	unsigned char engineInternal[0x200] = {};
+	struct EngineHead { void* internal; };
+	EngineHead engineHead;
+	engineHead.internal = engineInternal;
+	ctx.engine = reinterpret_cast<engine::Engine*>(&engineHead);
+	contextSet(&ctx);
+
+	XFXOrbitModule* m = new XFXOrbitModule;
+	auto* q = (XFXOrbitModule::OrbitQuantity*)m->paramQuantities[XFXOrbitModule::DEL_FEEDBACK];
+	fails += orbitWidgetFail(std::fabs(q->getDisplayValue() - 39.f) < 0.05f, "fresh feedback is 39%");
+	fails += orbitWidgetFail(std::fabs(q->getDisplayValue() - 110.f * m->params[XFXOrbitModule::DEL_FEEDBACK].getValue()) < 0.001f, "feedback display is percent of 110");
+
+	// A knob saved at 60% on the old 95% scale.
+	m->params[XFXOrbitModule::DEL_FEEDBACK].setValue(60.f / 95.f);
+	json_t* legacy = json_object();
+	m->dataFromJson(legacy);
+	json_decref(legacy);
+	fails += orbitWidgetFail(std::fabs(q->getDisplayValue() - 60.f) < 0.05f, "legacy 60% stays 60%");
+	fails += orbitWidgetFail(std::fabs(m->params[XFXOrbitModule::DEL_FEEDBACK].getValue() - 60.f / 110.f) < 1e-4f, "legacy 60% lands on the 110 scale");
+
+	// A new save at 60% (already percent/110) must not be scaled again.
+	m->params[XFXOrbitModule::DEL_FEEDBACK].setValue(60.f / 110.f);
+	json_t* current = json_object();
+	json_object_set_new(current, "delayFeedback110", json_true());
+	m->dataFromJson(current);
+	json_decref(current);
+	fails += orbitWidgetFail(std::fabs(q->getDisplayValue() - 60.f) < 0.05f, "new 60% stays 60%");
+
+	m->params[XFXOrbitModule::DEL_FEEDBACK].setValue(1.f);
+	fails += orbitWidgetFail(std::fabs(q->getDisplayValue() - 110.f) < 0.05f, "full knob is 110%");
+	json_t* saved = m->dataToJson();
+	fails += orbitWidgetFail(json_is_true(json_object_get(saved, "delayFeedback110")), "saves mark the 110 scale");
+	json_decref(saved);
+
+	ctx.engine = NULL;
+	contextSet(previous);
+	delete m;
+	if (!fails) std::printf("delay feedback scale ok\n");
 	return fails;
 }
 

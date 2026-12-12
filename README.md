@@ -14,6 +14,10 @@ Patching a cable into SYNC switches Chorus Rate, Phaser Rate, Delay Left Time, D
 - Chorus rate now follows that clock, the same way the phaser rate does.
 - Each chain slot shows a hover tip: click to bypass, drag to reorder.
 
+### Beta 4
+
+Feedback now goes to 110% for self-oscillation, with a soft saturator in the loop, and equal ping-pong feedback times on both channels. A patch saved at 60% still loads at 60%.
+
 ## Building
 
 This is a [VCV Rack](https://vcvrack.com) plugin. It is built with the Rack plugin Makefile framework: set `RACK_DIR` to the Rack SDK (it defaults to `../..`, i.e. this folder is placed two levels below the Rack SDK, such as in `plugins/`) and run `make`. `make dist` packages the plugin.

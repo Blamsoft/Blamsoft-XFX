@@ -17,7 +17,16 @@
 #include "circular_mono.h"
 #include "delay.h"
 
-#define my_fabs(a) (((a) < 0) ? -(a) : (a)) 
+#define my_fabs(a) (((a) < 0) ? -(a) : (a))
+
+float delay_feedback_saturate(float x) {
+	// Match value and slope of y = x at ±2, then bend toward ±3.
+	if (x > 2.f)
+		return 3.f - expf(2.f - x);
+	if (x < -2.f)
+		return -3.f + expf(2.f + x);
+	return x;
+} 
 
 delay_t::delay_t(data_t const *const properties_init, routing_t *const routing_init) : properties(properties_init), routing(routing_init) {
     if (routing) {
@@ -107,8 +116,8 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
 			if (delay_feedback_value < 0) {
 				delay_feedback_value = 0;
 			}
-			else if (delay_feedback_value > 95) {
-				delay_feedback_value = 95;
+			else if (delay_feedback_value > 110.f) {
+				delay_feedback_value = 110.f;
 			}
 
 			// Width. Zero's 0..1 crossfade (the panel knob is 0..10).
@@ -322,9 +331,11 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
             l_delayed_fb = delay_line_l->delayed(l_delay_samples);
             r_delayed_fb = delay_line_r->delayed(r_delay_samples);
         }
-        else { // Ping Pong
-            l_delayed_fb = delay_line_l->delayed(l_delay_samples+r_delay_samples);
-            r_delayed_fb = delay_line_r->delayed(r_delay_samples+r_delay_samples);
+        else { // Ping pong. Both loops regenerate on the round trip (left time + right time).
+            // The right tap was 2*right, so unequal left and right times ran the two loops at different periods.
+            float round_trip = l_delay_samples + r_delay_samples;
+            l_delayed_fb = delay_line_l->delayed(round_trip);
+            r_delayed_fb = delay_line_r->delayed(round_trip);
         }
         l_delayed_fb = l_mult*samples[0] + l_mult*0.01f*delay_feedback_value_filtered*l_delayed_fb;
 		r_delayed_fb = r_mult*samples[1] + r_mult*0.01f*delay_feedback_value_filtered*r_delayed_fb;
@@ -351,6 +362,9 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
             l_delayed_fb = delayed_fb_vec[0];
             r_delayed_fb = delayed_fb_vec[1];
 		}
+		// After the tone filter, before the lines are written. Keeps 110% feedback from running away.
+		l_delayed_fb = delay_feedback_saturate(l_delayed_fb);
+		r_delayed_fb = delay_feedback_saturate(r_delayed_fb);
 		delay_line_l->pushSample(l_delayed_fb);
 		delay_line_r->pushSample(r_delayed_fb);
 		delay_line_l->popSample();
