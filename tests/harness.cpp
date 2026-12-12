@@ -340,9 +340,12 @@ static void test_distortion_enable(int sr) {
 		}
 		for (int k = 0; k < 4; k++) {
 			r.props.fx_dist_enable = 0;
-			float4x32 in = {0.2f, 0.2f, 0.f, 0.f};
-			r.props.tick(64);
-			r.fx->tick(in, in, false);
+			for (int i = 0; i < settle; i++) {
+				float s = 0.2f * std::sin(0.05f * i);
+				float4x32 sine = {s, s, 0.f, 0.f};
+				r.props.tick(64);
+				r.fx->tick(sine, sine, false);
+			}
 			r.props.fx_dist_enable = 1;
 			for (int i = 0; i < settle; i++) {
 				float s = 0.2f * std::sin(0.05f * i);
@@ -354,8 +357,7 @@ static void test_distortion_enable(int sr) {
 					return;
 				}
 			}
-			in[0] = nasty[k];
-			in[1] = -nasty[k];
+			float4x32 in = {nasty[k], -nasty[k], 0.f, 0.f};
 			r.props.tick(64);
 			float4x32 o = r.fx->tick(in, in, false);
 			if (!finitePair(o[0], o[1])) {
@@ -365,6 +367,211 @@ static void test_distortion_enable(int sr) {
 		}
 	}
 	std::printf("distortion enable %5d Hz ok\n", sr);
+}
+
+static float second_diff(const std::vector<float>& y, int i) {
+	return std::fabs(y[i] - 2.f * y[i - 1] + y[i - 2]);
+}
+
+static void test_xfade_retrigger(int sr) {
+	INTERNAL_SAMPLE_RATE = sr;
+	Run r;
+	r.silence_all();
+	r.props.fx_comp_enable = 1;
+	r.props.fx_chorus_enable = 1;
+	r.props.fx_phaser_enable = 1;
+	r.props.fx_comp_mix_with_mod = 1.f;
+	r.props.fx_chorus_mix = 0.5f;
+	r.props.fx_chorus_depth = 0.4f;
+	r.props.fx_phaser_mix_with_mod = 1.f;
+	r.props.fx_phaser_num_stages = 5;
+	r.props.tempo = 120.f;
+	r.build();
+	std::vector<float> y;
+	int n = 0;
+	auto step = [&](float s) {
+		r.props.play_pos += 15360.0 * (120.0 / 60.0) / (double)sr;
+		r.props.tick(64);
+		float4x32 in = {s, s, 0.f, 0.f};
+		float4x32 o = r.fx->tick(in, in, false);
+		y.push_back(o[0]);
+		n++;
+	};
+	for (int i = 0; i < sr / 2; i++)
+		step(0.25f * std::sin(2.f * 3.14159265f * 220.f * i / sr));
+	const int gaps_ms[] = {10, 30, 60};
+	for (int gap_ms : gaps_ms) {
+		int at = n;
+		int gap = sr * gap_ms / 1000;
+		int tail = (int)(0.4f * sr);
+		r.props.fx_phaser_enable = r.props.fx_phaser_enable ? 0 : 1;
+		for (int i = 0; i < gap + tail; i++) {
+			if (i == gap) r.props.fx_chorus_enable = r.props.fx_chorus_enable ? 0 : 1;
+			step(0.25f * std::sin(2.f * 3.14159265f * 220.f * (at + i) / sr));
+		}
+		int pre = (int)(0.3f * sr);
+		float base = 0.f;
+		for (int i = at - pre + 1; i < at; i++) {
+			if (i < 1) continue;
+			base = std::max(base, std::fabs(y[i] - y[i - 1]));
+		}
+		float peak = 0.f;
+		int from = std::max(1, at - 100);
+		int to = std::min((int)y.size(), at + (int)(0.4f * sr));
+		for (int i = from; i < to; i++) peak = std::max(peak, std::fabs(y[i] - y[i - 1]));
+		// A restarted fade is a single-sample jump well above the sine's own slope.
+		if (peak > 3.f * base + 1e-4f) {
+			std::printf("xfade gap %d ms step %.5f base %.5f\n", gap_ms, peak, base);
+			fail("crossfade retrigger stepped the output");
+			return;
+		}
+	}
+	std::printf("xfade retrigger %5d Hz ok\n", sr);
+}
+
+static void feed(Run& r, int sr, int count, float amp, float hz) {
+	for (int i = 0; i < count; i++) {
+		float s = amp * std::sin(2.f * 3.14159265f * hz * i / sr);
+		if (amp > 0.5f) s = amp * ((i * 17 % 100) / 50.f - 1.f);
+		r.props.tick(64);
+		float4x32 in = {s, s, 0.f, 0.f};
+		r.fx->tick(in, in, false);
+	}
+}
+
+static void capture(Run& r, int sr, int count, std::vector<float>& y) {
+	y.assign(count, 0.f);
+	for (int i = 0; i < count; i++) {
+		float s = 0.25f * std::sin(2.f * 3.14159265f * 440.f * i / sr);
+		r.props.tick(64);
+		float4x32 in = {s, s, 0.f, 0.f};
+		float4x32 o = r.fx->tick(in, in, false);
+		y[i] = o[0];
+	}
+}
+
+static void test_distortion_stale(int sr) {
+	INTERNAL_SAMPLE_RATE = sr;
+	auto prepare = [&](bool loud) {
+		Run* r = new Run();
+		r->silence_all();
+		r->props.fx_dist_mode_1 = FX_DIST_MODE_1_SATURATE;
+		r->props.fx_dist_mode_2 = FX_DIST_MODE_2_SATURATE;
+		r->props.fx_dist_amount_1_with_mod = 0.8f;
+		r->props.fx_dist_amount_2_with_mod = 0.25f;
+		r->props.fx_dist_tone_1_with_mod = 0.5f;
+		r->props.fx_dist_tone_2_with_mod = 0.5f;
+		r->props.fx_dist_balance_with_mod = 0.f;
+		r->props.fx_dist_mix_with_mod = 1.f;
+		r->props.distortion_oversampling = 1;
+		r->props.fx_dist_enable = 0;
+		r->props.fx_eq_enable = 0;
+		r->build();
+		if (loud) {
+			r->props.fx_dist_enable = 1;
+			feed(*r, sr, (int)(0.5f * sr), 0.8f, 0.f);
+			r->props.fx_dist_enable = 0;
+		}
+		else {
+			r->props.fx_eq_enable = 1;
+			feed(*r, sr, (int)(0.2f * sr), 0.2f, 440.f);
+			r->props.fx_eq_enable = 0;
+			feed(*r, sr, (int)(0.3f * sr), 0.2f, 440.f);
+		}
+		feed(*r, sr, (int)(0.3f * sr), 0.25f, 440.f);
+		r->props.fx_dist_enable = 1;
+		return r;
+	};
+	Run* loud = prepare(true);
+	Run* clean = prepare(false);
+	int n = (int)(0.2f * sr);
+	std::vector<float> a, b;
+	capture(*loud, sr, n, a);
+	capture(*clean, sr, n, b);
+	float diff = 0.f;
+	for (int i = 0; i < n; i++) diff = std::max(diff, std::fabs(a[i] - b[i]));
+	delete loud;
+	delete clean;
+	if (diff >= 1e-4f) {
+		std::printf("stale distortion diff %.6f\n", diff);
+		fail("stale distortion copy was not reset");
+	}
+	else std::printf("distortion stale reset %5d Hz ok\n", sr);
+}
+
+static void test_phaser_spread(int sr) {
+	INTERNAL_SAMPLE_RATE = sr;
+	Run r;
+	r.silence_all();
+	r.props.fx_phaser_enable = 1;
+	r.props.fx_phaser_mix_with_mod = 1.f;
+	r.props.fx_phaser_spread_with_mod = 1.f;
+	r.props.fx_phaser_feedback_with_mod = 0.f;
+	r.props.fx_phaser_num_stages = 5;
+	r.build();
+	float prev = 0.f;
+	for (int i = 0; i < 4000; i++) {
+		float s = 0.25f * std::sin(2.f * 3.14159265f * 220.f * i / sr);
+		r.props.tick(64);
+		float4x32 in = {s, -s, 0.f, 0.f};
+		prev = r.fx->tick(in, in, false)[0];
+	}
+	r.props.fx_phaser_spread_with_mod = 0.f;
+	float step = 0.f;
+	for (int i = 0; i < 128; i++) {
+		float s = 0.25f * std::sin(2.f * 3.14159265f * 220.f * (4000 + i) / sr);
+		r.props.tick(64);
+		float4x32 in = {s, -s, 0.f, 0.f};
+		float4x32 sc = {0.f, 0.f, 0.f, 0.f};
+		float y = r.fx->tick(in, sc, false)[0];
+		step = std::max(step, std::fabs(y - prev));
+		prev = y;
+	}
+	if (step > 0.1f * 0.25f) {
+		std::printf("spread step %.5f\n", step);
+		fail("phaser spread jumped");
+	}
+	else std::printf("phaser spread %5d Hz ok\n", sr);
+}
+
+static void test_phaser_square(int sr) {
+	INTERNAL_SAMPLE_RATE = sr;
+	Run r;
+	r.silence_all();
+	r.props.fx_phaser_enable = 1;
+	r.props.fx_phaser_mix_with_mod = 1.f;
+	r.props.fx_phaser_feedback_with_mod = 0.f;
+	r.props.fx_phaser_num_stages = 5;
+	r.props.fx_phaser_shape = FX_PHASER_SHAPE_SQUARE;
+	r.props.fx_phaser_free = 1;
+	r.props.fx_phaser_rate_hz = 0.5f;
+	r.build();
+	const float amp = 0.25f;
+	int n = (int)(2.5f * sr);
+	std::vector<float> y(n);
+	float dryMax = 0.f;
+	float wetMax = 0.f;
+	float peak = 0.f;
+	for (int i = 0; i < n; i++) {
+		float s = amp * std::sin(2.f * 3.14159265f * 220.f * i / sr);
+		r.props.tick(64);
+		float4x32 in = {s, s, 0.f, 0.f};
+		float o = r.fx->tick(in, in, false)[0];
+		y[i] = o;
+		peak = std::max(peak, std::fabs(o));
+		if (i >= 2) {
+			float d0 = amp * std::sin(2.f * 3.14159265f * 220.f * i / sr);
+			float d1 = amp * std::sin(2.f * 3.14159265f * 220.f * (i - 1) / sr);
+			float d2 = amp * std::sin(2.f * 3.14159265f * 220.f * (i - 2) / sr);
+			dryMax = std::max(dryMax, std::fabs(d0 - 2.f * d1 + d2));
+			wetMax = std::max(wetMax, second_diff(y, i));
+		}
+	}
+	if (wetMax > 4.f * dryMax + 1e-4f || peak > 1.f) {
+		std::printf("square lfo wet %.5f dry %.5f peak %.3f\n", wetMax, dryMax, peak);
+		fail("square phaser LFO clicked");
+	}
+	else std::printf("phaser square %5d Hz ok\n", sr);
 }
 
 int main() {
@@ -378,6 +585,13 @@ int main() {
 	test_delay_feedback_loop();
 	test_lookups();
 	for (int sr : {44100, 48000}) test_distortion_enable(sr);
+	for (int sr : {44100, 48000}) {
+		test_xfade_retrigger(sr);
+		test_distortion_stale(sr);
+		test_phaser_spread(sr);
+		test_phaser_square(sr);
+	}
+	// play_pos is checked with the module self-tests.
 	// tiny input must not come back as a denormal
 	{
 		INTERNAL_SAMPLE_RATE = 48000;
@@ -402,6 +616,8 @@ int main() {
 	extern int orbitCheckClockChoice();
 	extern int orbitCheckChainFont();
 	extern int orbitCheckDelayFeedback();
+	extern int orbitCheckPolyInputs();
+	extern int orbitCheckPlayPos();
 	const char* pluginDir = std::getenv("ORBIT_PLUGIN_DIR");
 	if (!pluginDir) pluginDir = ".";
 	int widgetFails = orbitCheckWidgets(pluginDir);
@@ -438,6 +654,16 @@ int main() {
 	int feedbackFails = orbitCheckDelayFeedback();
 	if (feedbackFails) {
 		std::printf("%d delay-feedback failure(s)\n", feedbackFails);
+		return 1;
+	}
+	int polyFails = orbitCheckPolyInputs();
+	if (polyFails) {
+		std::printf("%d poly-input failure(s)\n", polyFails);
+		return 1;
+	}
+	int playFails = orbitCheckPlayPos();
+	if (playFails) {
+		std::printf("%d play-pos failure(s)\n", playFails);
 		return 1;
 	}
 	std::printf("all checks passed\n");

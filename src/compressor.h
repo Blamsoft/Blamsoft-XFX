@@ -50,4 +50,5 @@ public:
     // Public Interface
     compressor_t(data_t const *const properties_init, routing_t *const routing_init);
     float4x32 tick(int enable, float4x32 input, float4x32 sidechain, bool sidechain_connected);
+    void reset(void);
 };

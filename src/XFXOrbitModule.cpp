@@ -142,6 +142,7 @@ struct XFXOrbitModule : Module {
 	float syncTime;
 	float resampPhase;
 	float holdL, holdR;
+	float cvSum[3];
 	int hostRate;
 	int dspRate;
 
@@ -519,7 +520,7 @@ struct XFXOrbitModule : Module {
 		float v = params[id].getValue();
 		for (int i = 0; i < 3; i++) {
 			if (cvAssign[i] == id && inputs[CV1_INPUT + i].isConnected())
-				v += params[CV_ATTEN1 + i].getValue() * 0.1f * inputs[CV1_INPUT + i].getVoltage();
+				v += params[CV_ATTEN1 + i].getValue() * 0.1f * cvSum[i];
 		}
 		v = clamp(v, minV, maxV);
 		if (integer) v = std::round(v);
@@ -527,6 +528,8 @@ struct XFXOrbitModule : Module {
 	}
 
 	void pullParams() {
+		for (int i = 0; i < 3; i++)
+			cvSum[i] = inputs[CV1_INPUT + i].isConnected() ? inputs[CV1_INPUT + i].getVoltageSum() : 0.f;
 		props.fx_comp_input_gain_with_mod = readParam(COMP_INPUT, 0, 1, false);
 		props.fx_comp_threshold_with_mod = readParam(COMP_THRESHOLD, 0, 1, false);
 		props.fx_comp_knee_with_mod = readParam(COMP_KNEE, 0, 1, false);
@@ -656,8 +659,8 @@ struct XFXOrbitModule : Module {
 	}
 
 	void dspSample(float inL, float inR, float side, float& outL, float& outR) {
-		props.play_pos += 15360.f * (props.tempo / 60.f) / (float)INTERNAL_SAMPLE_RATE;
-		if (props.play_pos > 15360.f * 256.f) props.play_pos -= 15360.f * 256.f;
+		props.play_pos += 15360.0 * ((double)props.tempo / 60.0) / (double)INTERNAL_SAMPLE_RATE;
+		if (props.play_pos > 15360.0 * 256.0) props.play_pos -= 15360.0 * 256.0;
 		props.tick(64);
 		float4x32 in = {inL, inR, 0.f, 0.f};
 		float4x32 sc = {side, side, 0.f, 0.f};
@@ -680,11 +683,11 @@ struct XFXOrbitModule : Module {
 
 		bool inLCon = inputs[IN_L_INPUT].isConnected();
 		bool inRCon = inputs[IN_R_INPUT].isConnected();
-		float L = inLCon ? inputs[IN_L_INPUT].getVoltage() : 0.f;
-		float R = inRCon ? inputs[IN_R_INPUT].getVoltage() : 0.f;
+		float L = inLCon ? inputs[IN_L_INPUT].getVoltageSum() : 0.f;
+		float R = inRCon ? inputs[IN_R_INPUT].getVoltageSum() : 0.f;
 		if (inLCon && !inRCon) R = L;
 		if (inRCon && !inLCon) L = R;
-		float side = inputs[SIDE_INPUT].isConnected() ? inputs[SIDE_INPUT].getVoltage() : 0.f;
+		float side = inputs[SIDE_INPUT].isConnected() ? inputs[SIDE_INPUT].getVoltageSum() : 0.f;
 		// ±5 V is full scale inside the effect code (±1).
 		L *= 0.2f; R *= 0.2f; side *= 0.2f;
 
@@ -1759,6 +1762,91 @@ int orbitCheckWidgets(const char* pluginDir) {
 	(void)preview;
 	(void)live;
 	contextSet(previous);
+	return fails;
+}
+
+int orbitCheckPolyInputs() {
+	int fails = 0;
+	XFXOrbitModule* m = new XFXOrbitModule;
+	for (int i = 0; i < 7; i++) m->enabled[i] = 0;
+	m->publishChain();
+	m->inputs[XFXOrbitModule::IN_L_INPUT].channels = 4;
+	for (int c = 0; c < 4; c++) m->inputs[XFXOrbitModule::IN_L_INPUT].setVoltage(1.f, c);
+	m->inputs[XFXOrbitModule::IN_R_INPUT].channels = 2;
+	m->inputs[XFXOrbitModule::IN_R_INPUT].setVoltage(0.5f, 0);
+	m->inputs[XFXOrbitModule::IN_R_INPUT].setVoltage(0.5f, 1);
+	Module::ProcessArgs args;
+	args.sampleRate = 48000.f;
+	args.sampleTime = 1.f / 48000.f;
+	for (int i = 0; i < 8000; i++) m->process(args);
+	float outL = m->outputs[XFXOrbitModule::OUT_L_OUTPUT].getVoltage();
+	float outR = m->outputs[XFXOrbitModule::OUT_R_OUTPUT].getVoltage();
+	fails += orbitWidgetFail(std::fabs(outL - 4.f) < 1e-3f, "poly left sums to 4 V");
+	fails += orbitWidgetFail(std::fabs(outR - 1.f) < 1e-3f, "poly right sums to 1 V");
+
+	m->inputs[XFXOrbitModule::IN_L_INPUT].channels = 1;
+	m->inputs[XFXOrbitModule::IN_L_INPUT].setVoltage(1.f, 0);
+	m->process(args);
+	fails += orbitWidgetFail(std::fabs(m->outputs[XFXOrbitModule::OUT_L_OUTPUT].getVoltage() - 1.f) < 1e-3f, "mono left stays 1 V");
+
+	m->cvAssign[0] = XFXOrbitModule::CHORUS_MIX;
+	m->inputs[XFXOrbitModule::CV1_INPUT].channels = 3;
+	for (int c = 0; c < 3; c++) m->inputs[XFXOrbitModule::CV1_INPUT].setVoltage(1.f, c);
+	m->params[XFXOrbitModule::CV_ATTEN1].setValue(1.f);
+	m->params[XFXOrbitModule::CHORUS_MIX].setValue(0.f);
+	m->pullParams();
+	fails += orbitWidgetFail(std::fabs(m->props.fx_chorus_mix - 0.3f) < 1e-4f, "three CV volts sum");
+	m->inputs[XFXOrbitModule::CV1_INPUT].channels = 1;
+	m->inputs[XFXOrbitModule::CV1_INPUT].setVoltage(1.f, 0);
+	m->pullParams();
+	fails += orbitWidgetFail(std::fabs(m->props.fx_chorus_mix - 0.1f) < 1e-4f, "one CV volt is unchanged");
+
+	for (int i = 0; i < 7; i++) m->enabled[i] = 0;
+	m->enabled[0] = 1;
+	m->publishChain();
+	m->inputs[XFXOrbitModule::IN_L_INPUT].channels = 1;
+	m->inputs[XFXOrbitModule::IN_L_INPUT].setVoltage(1.f, 0);
+	m->inputs[XFXOrbitModule::SIDE_INPUT].channels = 2;
+	m->inputs[XFXOrbitModule::SIDE_INPUT].setVoltage(1.f, 0);
+	m->inputs[XFXOrbitModule::SIDE_INPUT].setVoltage(1.f, 1);
+	bool finite = true;
+	for (int i = 0; i < 200; i++) {
+		m->process(args);
+		float l = m->outputs[XFXOrbitModule::OUT_L_OUTPUT].getVoltage();
+		float r = m->outputs[XFXOrbitModule::OUT_R_OUTPUT].getVoltage();
+		if (!std::isfinite(l) || !std::isfinite(r)) finite = false;
+	}
+	fails += orbitWidgetFail(finite, "poly sidechain stays finite");
+
+	delete m;
+	if (!fails) std::printf("poly inputs ok\n");
+	return fails;
+}
+
+int orbitCheckPlayPos() {
+	int fails = 0;
+	INTERNAL_SAMPLE_RATE = 48000;
+	XFXOrbitModule* m = new XFXOrbitModule;
+	for (int i = 0; i < 7; i++) m->enabled[i] = 0;
+	m->publishChain();
+	Module::ProcessArgs args;
+	args.sampleRate = 48000.f;
+	args.sampleTime = 1.f / 48000.f;
+	double prev = 0.0;
+	int wraps = 0;
+	const int n = 130 * 48000;
+	for (int i = 0; i < n; i++) {
+		m->process(args);
+		double p = m->props.play_pos;
+		if (p + 1.0 < prev) wraps++;
+		prev = p;
+	}
+	double beats = m->props.play_pos / 15360.0 + wraps * 256.0;
+	delete m;
+	fails += orbitWidgetFail(wraps == 1, "play_pos wraps once in 130 s");
+	fails += orbitWidgetFail(std::fabs(beats - 260.0) < 1e-3, "play_pos matches elapsed beats");
+	if (!fails) std::printf("play_pos ok (%.6f beats, %d wrap)\n", beats, wraps);
+	else std::printf("play_pos beats %.6f wraps %d\n", beats, wraps);
 	return fails;
 }
 

@@ -74,6 +74,8 @@ void effects_t::reset(void) {
     chorus_2->reset();
     distortion_1->reset();
     distortion_2->reset();
+    compressor_1->reset();
+    compressor_2->reset();
 }
 
 float4x32 effects_t::tick(float4x32 input, float4x32 sidechain, bool sidechain_connected) {
@@ -82,8 +84,10 @@ float4x32 effects_t::tick(float4x32 input, float4x32 sidechain, bool sidechain_c
     }
     float4x32 output = input;
     if (silence_counter < INTERNAL_SAMPLE_RATE) {
-        // check for changes requiring crossfade
-        if (
+        // A change that arrives while a fade is running is held until this one finishes,
+        // then it gets its own fade. Restarting mid-fade jumps the output.
+        int fade_len = (int)(0.1f * INTERNAL_SAMPLE_RATE);
+        if (crossfade_counter >= fade_len && (
             // slots prev
             fx_dist_slot_prev != properties->fx_dist_slot ||
             fx_phaser_slot_prev != properties->fx_phaser_slot ||
@@ -99,11 +103,11 @@ float4x32 effects_t::tick(float4x32 input, float4x32 sidechain, bool sidechain_c
             fx_eq_enable_prev != properties->fx_eq_enable ||
             fx_comp_enable_prev != properties->fx_comp_enable ||
             fx_reverb_enable_prev != properties->fx_reverb_enable ||
-            fx_chorus_enable_prev != properties->fx_chorus_enable) {
+            fx_chorus_enable_prev != properties->fx_chorus_enable)) {
             
             crossfade_counter = 0;
             cur_effects_1 = !cur_effects_1;
-            // slots fade
+            // slots fade: the config the main path was running
             fx_dist_slot_fade = fx_dist_slot_prev;
             fx_phaser_slot_fade = fx_phaser_slot_prev;
             fx_delay_slot_fade = fx_delay_slot_prev;
@@ -120,7 +124,7 @@ float4x32 effects_t::tick(float4x32 input, float4x32 sidechain, bool sidechain_c
             fx_reverb_enable_fade = fx_reverb_enable_prev;
             fx_chorus_enable_fade = fx_chorus_enable_prev;
             
-            // clear delay and reverb
+            // clear delay and reverb of the copy that is about to go live
             if (cur_effects_1 == true) {
                 delay_1->reset();
                 reverb_1->reset();
@@ -129,62 +133,81 @@ float4x32 effects_t::tick(float4x32 input, float4x32 sidechain, bool sidechain_c
                 delay_2->reset();
                 reverb_2->reset();
             }
+            // The incoming Distortion copy is cold. Reset it whenever the new config uses it.
+            distortion_t* dist_new = cur_effects_1 ? distortion_1 : distortion_2;
+            if (properties->fx_dist_enable) dist_new->reset();
+
+            // prev is the config the main path runs, and it changes only when a fade starts.
+            fx_dist_slot_prev = properties->fx_dist_slot;
+            fx_phaser_slot_prev = properties->fx_phaser_slot;
+            fx_delay_slot_prev = properties->fx_delay_slot;
+            fx_eq_slot_prev = properties->fx_eq_slot;
+            fx_comp_slot_prev = properties->fx_comp_slot;
+            fx_reverb_slot_prev = properties->fx_reverb_slot;
+            fx_chorus_slot_prev = properties->fx_chorus_slot;
+            fx_dist_enable_prev = properties->fx_dist_enable;
+            fx_phaser_enable_prev = properties->fx_phaser_enable;
+            fx_delay_enable_prev = properties->fx_delay_enable;
+            fx_eq_enable_prev = properties->fx_eq_enable;
+            fx_comp_enable_prev = properties->fx_comp_enable;
+            fx_reverb_enable_prev = properties->fx_reverb_enable;
+            fx_chorus_enable_prev = properties->fx_chorus_enable;
         }
         
         // main signal
         if (cur_effects_1 == true) {
             for (int slot = 0; slot < 7; slot++) {
-                if (properties->fx_dist_slot == slot) {
-                    output = distortion_1->tick(properties->fx_dist_enable, output);
+                if (fx_dist_slot_prev == slot) {
+                    output = distortion_1->tick(fx_dist_enable_prev, output);
                 }
-                if (properties->fx_phaser_slot == slot) {
-                    output = phaser_1->tick(properties->fx_phaser_enable, output);
+                if (fx_phaser_slot_prev == slot) {
+                    output = phaser_1->tick(fx_phaser_enable_prev, output);
                 }
-                if (properties->fx_delay_slot == slot) {
-                    output = delay_1->tick(properties->fx_delay_enable, output);
+                if (fx_delay_slot_prev == slot) {
+                    output = delay_1->tick(fx_delay_enable_prev, output);
                 }
-                if (properties->fx_eq_slot == slot) {
-                    output = eq_1->tick(properties->fx_eq_enable, output);
+                if (fx_eq_slot_prev == slot) {
+                    output = eq_1->tick(fx_eq_enable_prev, output);
                 }
-                if (properties->fx_comp_slot == slot) {
-                    output = compressor_1->tick(properties->fx_comp_enable, output, sidechain, sidechain_connected);
+                if (fx_comp_slot_prev == slot) {
+                    output = compressor_1->tick(fx_comp_enable_prev, output, sidechain, sidechain_connected);
                 }
-                if (properties->fx_reverb_slot == slot) {
-                    output = reverb_1->tick(properties->fx_reverb_enable, output);
+                if (fx_reverb_slot_prev == slot) {
+                    output = reverb_1->tick(fx_reverb_enable_prev, output);
                 }
-                    if (properties->fx_chorus_slot == slot) {
-                        output = chorus_1->tick(properties->fx_chorus_enable, output);
+                    if (fx_chorus_slot_prev == slot) {
+                        output = chorus_1->tick(fx_chorus_enable_prev, output);
                     }
             }
         }
         else {
            for (int slot = 0; slot < 7; slot++) {
-                if (properties->fx_dist_slot == slot) {
-                    output = distortion_2->tick(properties->fx_dist_enable, output);
+                if (fx_dist_slot_prev == slot) {
+                    output = distortion_2->tick(fx_dist_enable_prev, output);
                 }
-                if (properties->fx_phaser_slot == slot) {
-                    output = phaser_2->tick(properties->fx_phaser_enable, output);
+                if (fx_phaser_slot_prev == slot) {
+                    output = phaser_2->tick(fx_phaser_enable_prev, output);
                 }
-                if (properties->fx_delay_slot == slot) {
-                    output = delay_2->tick(properties->fx_delay_enable, output);
+                if (fx_delay_slot_prev == slot) {
+                    output = delay_2->tick(fx_delay_enable_prev, output);
                 }
-                if (properties->fx_eq_slot == slot) {
-                    output = eq_2->tick(properties->fx_eq_enable, output);
+                if (fx_eq_slot_prev == slot) {
+                    output = eq_2->tick(fx_eq_enable_prev, output);
                 }
-                if (properties->fx_comp_slot == slot) {
-                    output = compressor_2->tick(properties->fx_comp_enable, output, sidechain, sidechain_connected);
+                if (fx_comp_slot_prev == slot) {
+                    output = compressor_2->tick(fx_comp_enable_prev, output, sidechain, sidechain_connected);
                 }
-                if (properties->fx_reverb_slot == slot) {
-                    output = reverb_2->tick(properties->fx_reverb_enable, output);
+                if (fx_reverb_slot_prev == slot) {
+                    output = reverb_2->tick(fx_reverb_enable_prev, output);
                 }
-                    if (properties->fx_chorus_slot == slot) {
-                        output = chorus_2->tick(properties->fx_chorus_enable, output);
+                    if (fx_chorus_slot_prev == slot) {
+                        output = chorus_2->tick(fx_chorus_enable_prev, output);
                     }
             }
         }
         
         // crossfade signal
-        if (crossfade_counter < 0.1f*INTERNAL_SAMPLE_RATE) {
+        if (crossfade_counter < fade_len) {
             float4x32 output_fade = input;
             if (cur_effects_1 == false) {
                 for (int slot = 0; slot < 7; slot++) {
@@ -241,23 +264,6 @@ float4x32 effects_t::tick(float4x32 input, float4x32 sidechain, bool sidechain_c
             output = (ones - fader_vec)*output_fade + fader_vec*output;
             crossfade_counter++;
         }
-        
-        // slots prev
-        fx_dist_slot_prev = properties->fx_dist_slot;
-        fx_phaser_slot_prev = properties->fx_phaser_slot;
-        fx_delay_slot_prev = properties->fx_delay_slot;
-        fx_eq_slot_prev = properties->fx_eq_slot;
-        fx_comp_slot_prev = properties->fx_comp_slot;
-        fx_reverb_slot_prev = properties->fx_reverb_slot;
-        fx_chorus_slot_prev = properties->fx_chorus_slot;
-        // enable prev
-        fx_dist_enable_prev = properties->fx_dist_enable;
-        fx_phaser_enable_prev = properties->fx_phaser_enable;
-        fx_delay_enable_prev = properties->fx_delay_enable;
-        fx_eq_enable_prev = properties->fx_eq_enable;
-        fx_comp_enable_prev = properties->fx_comp_enable;
-        fx_reverb_enable_prev = properties->fx_reverb_enable;
-        fx_chorus_enable_prev = properties->fx_chorus_enable;
         
         silence_counter++;
         if (my_fabs(output[0]) > 2e-8 || my_fabs(output[1]) > 2e-8) {

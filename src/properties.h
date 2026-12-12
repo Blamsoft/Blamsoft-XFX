@@ -168,7 +168,7 @@ public:
 	int oversampling;
 	int distortion_oversampling;
 	TJBox_Float32 tempo;
-	TJBox_Float32 play_pos;
+	double play_pos;
 	int sync_on;
 	// When sync is patched, mod-rate knobs select a division (0..14) instead of Hz.
 	int fx_delay_mod_rate_div;
@@ -204,6 +204,7 @@ public:
 	int fx_phaser_num_stages_value;
 	TJBox_Float32 fx_phaser_freq_with_mod_filtered, fx_phaser_freq_with_mod_value, fx_phaser_freq_with_mod_filtered_prev;
 	TJBox_Float32 fx_phaser_feedback_with_mod_filtered, fx_phaser_feedback_with_mod_value;
+	TJBox_Float32 fx_phaser_spread_with_mod_filtered;
 	TJBox_Float32 fx_phaser_spread_with_mod_value;
 	TJBox_Float32 fx_phaser_mix_with_mod_filtered, fx_phaser_mix_with_mod_value;
 
@@ -364,6 +365,7 @@ public:
 		fx_chorus_spread_filtered = fx_chorus_spread;
 		fx_phaser_freq_with_mod_filtered = fx_phaser_freq_with_mod;
 		fx_phaser_feedback_with_mod_filtered = fx_phaser_feedback_with_mod;
+		fx_phaser_spread_with_mod_filtered = fx_phaser_spread_with_mod;
 		fx_phaser_mix_with_mod_filtered = fx_phaser_mix_with_mod;
 		fx_dist_amount_1_with_mod_filtered = fx_dist_amount_1_with_mod;
 		fx_dist_tone_1_with_mod_filtered = fx_dist_tone_1_with_mod;
@@ -419,6 +421,7 @@ public:
 		smooth(fx_chorus_spread_filtered, fx_chorus_spread, oversample_factor);
 		smooth(fx_phaser_freq_with_mod_filtered, fx_phaser_freq_with_mod, oversample_factor);
 		smooth(fx_phaser_feedback_with_mod_filtered, fx_phaser_feedback_with_mod, oversample_factor);
+		smooth(fx_phaser_spread_with_mod_filtered, fx_phaser_spread_with_mod, oversample_factor);
 		smooth(fx_phaser_mix_with_mod_filtered, fx_phaser_mix_with_mod, oversample_factor);
 		smooth(fx_dist_amount_1_with_mod_filtered, fx_dist_amount_1_with_mod, oversample_factor);
 		smooth(fx_dist_tone_1_with_mod_filtered, fx_dist_tone_1_with_mod, oversample_factor);
@@ -504,7 +507,7 @@ private:
 			fx_phaser_freq_with_mod_filtered_prev = fx_phaser_freq_with_mod_filtered;
 		}
 		fx_phaser_feedback_with_mod_value = 98.f * fx_phaser_feedback_with_mod_filtered;
-		fx_phaser_spread_with_mod_value = 100.f * fx_phaser_spread_with_mod;
+		fx_phaser_spread_with_mod_value = 100.f * fx_phaser_spread_with_mod_filtered;
 		fx_phaser_mix_with_mod_value = 100.f * fx_phaser_mix_with_mod_filtered;
 
 		fx_dist_amount_1_with_mod_value = 100.f * fx_dist_amount_1_with_mod_filtered;
