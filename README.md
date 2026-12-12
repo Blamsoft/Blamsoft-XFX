@@ -5,6 +5,15 @@ XFX Orbit 2.0.0 is a 21 HP tabbed multi-effect for VCV Rack 2. Seven effects —
 
 The effect code is Blamsoft's own, brought over from Expanse (compressor, EQ, phaser, distortion, delay, reverb), VK-2 (chorus) and Zero (delay width). It is adapted to Rack's sample rate and to ±5 V audio.
 
+## Changelog
+
+### Beta 3
+
+Patching a cable into SYNC switches Chorus Rate, Phaser Rate, Delay Left Time, Delay Right Time, Delay Mod Rate, and Reverb Mod Rate from free units (Hz or ms) to note divisions (`1/8 div`). Unplug the cable and those controls go back to free time. There is no separate menu for this.
+
+- Chorus rate now follows that clock, the same way the phaser rate does.
+- Each chain slot shows a hover tip: click to bypass, drag to reorder.
+
 ## Building
 
 This is a [VCV Rack](https://vcvrack.com) plugin. It is built with the Rack plugin Makefile framework: set `RACK_DIR` to the Rack SDK (it defaults to `../..`, i.e. this folder is placed two levels below the Rack SDK, such as in `plugins/`) and run `make`. `make dist` packages the plugin.

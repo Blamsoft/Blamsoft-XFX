@@ -201,6 +201,7 @@ int main() {
 	extern int orbitCheckChain();
 	extern int orbitCheckSyncDisplay();
 	extern int orbitCheckRateCv();
+	extern int orbitCheckClockChoice();
 	extern int orbitCheckChainFont();
 	const char* pluginDir = std::getenv("ORBIT_PLUGIN_DIR");
 	if (!pluginDir) pluginDir = ".";
@@ -223,6 +224,11 @@ int main() {
 	int rateCvFails = orbitCheckRateCv();
 	if (rateCvFails) {
 		std::printf("%d rate-cv failure(s)\n", rateCvFails);
+		return 1;
+	}
+	int clockFails = orbitCheckClockChoice();
+	if (clockFails) {
+		std::printf("%d clock-choice failure(s)\n", clockFails);
 		return 1;
 	}
 	int fontFails = orbitCheckChainFont();

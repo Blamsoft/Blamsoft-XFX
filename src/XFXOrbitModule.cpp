@@ -132,13 +132,11 @@ struct XFXOrbitModule : Module {
 	struct OrbitQuantity : ParamQuantity {
 		enum Kind { LIN, POW10, POW2, ENUM, TIME, RATE } kind = LIN;
 		float a = 0, b = 1, c = 0;
-		bool clockSynced() const {
+		// Note divisions while a clock is patched into SYNC. No cable means Hz or ms.
+		bool showsDivision() const {
+			if (kind != TIME && kind != RATE) return false;
 			XFXOrbitModule* m = dynamic_cast<XFXOrbitModule*>(module);
 			return m && m->syncClocked();
-		}
-		// Delay times, delay/reverb mod rates, and phaser rate show a division while SYNC is patched.
-		bool showsDivision() const {
-			return (kind == TIME || kind == RATE) && clockSynced();
 		}
 		int divisionCount() const {
 			return paramId == PHASER_RATE ? 22 : 15;
@@ -158,12 +156,12 @@ struct XFXOrbitModule : Module {
 		float getDisplayValue() override {
 			float v = getValue();
 			if (kind == TIME) {
-				if (clockSynced())
+				if (showsDivision())
 					return (float)(int)std::round(clamp(v, 0.f, 1.f) * 14.f);
 				return 0.0064f * std::pow(2.f / 0.0064f, v) * 1000.f;
 			}
 			if (kind == RATE) {
-				if (clockSynced())
+				if (showsDivision())
 					return (float)(int)std::round(clamp(v, 0.f, 1.f) * divisionSpan());
 				return a * std::pow(10.f, b + c * v);
 			}
@@ -173,7 +171,7 @@ struct XFXOrbitModule : Module {
 			return v;
 		}
 		void setDisplayValue(float displayValue) override {
-			if ((kind == TIME || kind == RATE) && clockSynced()) {
+			if (showsDivision()) {
 				setDivisionIndex((int)std::round(displayValue));
 				return;
 			}
@@ -205,7 +203,7 @@ struct XFXOrbitModule : Module {
 			if (id == PHASER_OFFSET) return kPhaserOffset[(int)std::round(clamp(getValue(), 0.f, 3.f))];
 			if (id == DIST_MODE1 || id == DIST_MODE2) return kDistMode[(int)std::round(clamp(getValue(), 0.f, 6.f))];
 			if (id == DEL_MODE) return kDelayModeName[(int)std::round(clamp(getValue(), 0.f, 2.f))];
-			if ((kind == TIME || kind == RATE) && clockSynced())
+			if (showsDivision())
 				return divisionName((int)std::round(clamp(getValue(), 0.f, 1.f) * divisionSpan()));
 			return ParamQuantity::getDisplayValueString();
 		}
@@ -294,7 +292,11 @@ struct XFXOrbitModule : Module {
 		lin(EQ_MIX, 1.f, "EQ - Mix", "%", 0.f, 100.f);
 
 		lin(CHORUS_DELAY, 10.f / 30.f, "Chorus - Delay", " ms", 0.f, 30.f);
-		pow10(CHORUS_RATE, 0.5f, "Chorus - Rate", " Hz", 2.f, -1.f, 2.f);
+		configParam<OrbitQuantity>(CHORUS_RATE, 0.f, 1.f, 0.5f, "Chorus - Rate", " Hz");
+		((OrbitQuantity*)paramQuantities[CHORUS_RATE])->kind = OrbitQuantity::RATE;
+		((OrbitQuantity*)paramQuantities[CHORUS_RATE])->a = 2.f;
+		((OrbitQuantity*)paramQuantities[CHORUS_RATE])->b = -1.f;
+		((OrbitQuantity*)paramQuantities[CHORUS_RATE])->c = 2.f;
 		lin(CHORUS_DEPTH, 0.1f, "Chorus - Depth", "%", 0.f, 100.f);
 		lin(CHORUS_FEEDBACK, 0.5f, "Chorus - Feedback", "%", -90.f, 180.f);
 		lin(CHORUS_SPREAD, 1.f, "Chorus - Spread", "%", 0.f, 100.f);
@@ -520,7 +522,17 @@ struct XFXOrbitModule : Module {
 		props.fx_eq_mix_with_mod = readParam(EQ_MIX, 0, 1, false);
 
 		props.fx_chorus_delay = readParam(CHORUS_DELAY, 0, 1, false);
-		props.fx_chorus_rate = readParam(CHORUS_RATE, 0, 1, false);
+		{
+			float cr = readParam(CHORUS_RATE, 0, 1, false);
+			props.fx_chorus_rate = cr;
+			if (syncClocked()) {
+				props.fx_chorus_sync = 1;
+				props.fx_chorus_rate_div = (int)std::round(cr * 14.f);
+			}
+			else {
+				props.fx_chorus_sync = 0;
+			}
+		}
 		props.fx_chorus_depth = readParam(CHORUS_DEPTH, 0, 1, false);
 		props.fx_chorus_feedback = readParam(CHORUS_FEEDBACK, 0, 1, false);
 		props.fx_chorus_spread = readParam(CHORUS_SPREAD, 0, 1, false);
@@ -561,20 +573,28 @@ struct XFXOrbitModule : Module {
 		float right = readParam(DEL_RIGHT, 0, 1, false);
 		float delayMod = readParam(DEL_MOD_RATE, 0, 1, false);
 		float reverbMod = readParam(REV_MOD_RATE, 0, 1, false);
-		bool synced = inputs[SYNC_INPUT].isConnected();
-		props.sync_on = synced ? 1 : 0;
-		if (synced) {
-			props.fx_delay_free = 0;
+		bool leftSync = syncClocked();
+		bool rightSync = leftSync;
+		bool delayModSync = leftSync;
+		bool reverbModSync = leftSync;
+		props.fx_delay_left_sync = leftSync ? 1 : 0;
+		props.fx_delay_right_sync = rightSync ? 1 : 0;
+		props.fx_delay_mod_sync = delayModSync ? 1 : 0;
+		props.fx_reverb_mod_sync = reverbModSync ? 1 : 0;
+		props.sync_on = (delayModSync || reverbModSync) ? 1 : 0;
+		props.fx_delay_free = (leftSync || rightSync) ? 0 : 1;
+		if (leftSync)
 			props.fx_delay_left_time = (int)std::round(left * 14.f);
-			props.fx_delay_right_time = (int)std::round(right * 14.f);
-			props.fx_delay_mod_rate_div = (int)std::round(delayMod * 14.f);
-			props.fx_reverb_mod_rate_div = (int)std::round(reverbMod * 14.f);
-		}
-		else {
-			props.fx_delay_free = 1;
+		else
 			props.fx_delay_left_free = 0.0064f * std::pow(2.f / 0.0064f, left);
+		if (rightSync)
+			props.fx_delay_right_time = (int)std::round(right * 14.f);
+		else
 			props.fx_delay_right_free = 0.0064f * std::pow(2.f / 0.0064f, right);
-		}
+		if (delayModSync)
+			props.fx_delay_mod_rate_div = (int)std::round(delayMod * 14.f);
+		if (reverbModSync)
+			props.fx_reverb_mod_rate_div = (int)std::round(reverbMod * 14.f);
 		props.fx_delay_feedback_with_mod = readParam(DEL_FEEDBACK, 0, 1, false);
 		props.fx_delay_mod_amt_with_mod = readParam(DEL_MOD_AMT, 0, 1, false);
 		props.fx_delay_tone_with_mod = readParam(DEL_TONE, 0, 1, false);
@@ -939,6 +959,39 @@ struct ChainDisplay : Widget {
 		int s = (int)(x / (box.size.x / 7.f));
 		return clamp(s, 0, 6);
 	}
+	ui::Tooltip* tooltip = NULL;
+	std::string tipFor(float x) {
+		int slot = slotAt(x);
+		int fx = slot;
+		if (module && module->order[slot] >= 0 && module->order[slot] < 7)
+			fx = module->order[slot];
+		return string::f("%s: click to bypass, drag to reorder", kLcdNames[fx]);
+	}
+	void destroyTooltip() {
+		if (!tooltip) return;
+		if (APP && APP->scene)
+			APP->scene->removeChild(tooltip);
+		delete tooltip;
+		tooltip = NULL;
+	}
+	void onHover(const event::Hover& e) override {
+		e.consume(this);
+		if (tooltip)
+			tooltip->text = tipFor(e.pos.x);
+	}
+	void onEnter(const event::Enter& e) override {
+		Widget::onEnter(e);
+		if (!settings::tooltips || !APP || !APP->scene) return;
+		destroyTooltip();
+		tooltip = new ui::Tooltip;
+		tooltip->text = tipFor(0.f);
+		APP->scene->addChild(tooltip);
+	}
+	void onLeave(const event::Leave& e) override {
+		Widget::onLeave(e);
+		destroyTooltip();
+	}
+	~ChainDisplay() { destroyTooltip(); }
 	void followPointer() {
 		if (!module || dragFx < 0 || !APP || !APP->scene) return;
 		Vec local = APP->scene->mousePos.minus(getAbsoluteOffset(Vec(0, 0)));
@@ -1390,7 +1443,8 @@ int orbitCheckSyncDisplay() {
 	rRate->setDisplayValueString("1/8");
 	fails += orbitExpectEnding(rRate->getString(), "1/8 div", "synced reverb rate");
 
-	fails += orbitExpectStr(chorus->getUnit(), " Hz", "chorus rate ignores sync");
+	fails += orbitExpectStr(chorus->getUnit(), " div", "chorus rate follows sync");
+	fails += orbitExpectEnding(chorus->getString(), "1/8 div", "chorus rate division");
 
 	phaser->setDisplayValueString("1/8");
 	fails += orbitExpectStr(phaser->getDisplayValueString(), "1/8", "synced phaser division");
@@ -1501,6 +1555,47 @@ int orbitCheckRateCv() {
 
 	delete m;
 	if (!fails) std::printf("rate cv ok\n");
+	return fails;
+}
+
+// A SYNC cable is the only switch: patched means divisions, unpatched means Hz.
+int orbitCheckClockChoice() {
+	int fails = 0;
+	XFXOrbitModule* m = new XFXOrbitModule;
+	auto* chorus = (XFXOrbitModule::OrbitQuantity*)m->paramQuantities[XFXOrbitModule::CHORUS_RATE];
+	m->params[XFXOrbitModule::CHORUS_RATE].setValue(0.5f);
+	m->pullParams();
+	fails += orbitWidgetFail(m->props.fx_chorus_sync == 0, "chorus is free with no clock");
+	fails += orbitWidgetFail(chorus->getUnit() == " Hz", "chorus readout is Hz");
+
+	m->inputs[XFXOrbitModule::SYNC_INPUT].channels = 1;
+	m->params[XFXOrbitModule::CHORUS_RATE].setValue(0.f);
+	m->pullParams();
+	fails += orbitWidgetFail(m->props.fx_chorus_sync == 1, "chorus syncs with the clock");
+	fails += orbitWidgetFail(m->props.fx_chorus_rate_div == 0, "chorus division at knob zero");
+	fails += orbitWidgetFail(chorus->getUnit() == " div", "chorus readout is a division");
+
+	m->cvAssign[0] = XFXOrbitModule::CHORUS_RATE;
+	m->params[XFXOrbitModule::CV_ATTEN1].setValue(1.f);
+	m->inputs[XFXOrbitModule::CV1_INPUT].channels = 1;
+	m->inputs[XFXOrbitModule::CV1_INPUT].setVoltage(5.f);
+	m->pullParams();
+	fails += orbitWidgetFail(m->props.fx_chorus_rate_div == 7, "chorus CV quantizes while synced");
+
+	m->inputs[XFXOrbitModule::SYNC_INPUT].channels = 0;
+	m->pullParams();
+	fails += orbitWidgetFail(m->props.fx_chorus_sync == 0, "unplugging SYNC returns chorus to free");
+	fails += orbitWidgetFail(std::fabs(m->props.fx_chorus_rate - 0.5f) < 1e-4f, "free chorus keeps the CV offset");
+	fails += orbitWidgetFail(chorus->getUnit() == " Hz", "unplugged chorus readout is Hz");
+
+	ChainDisplay* chain = new ChainDisplay;
+	chain->box.size = Vec(283, 22);
+	std::string tip = chain->tipFor(4.5f * (283.f / 7.f));
+	fails += orbitWidgetFail(tip == "DIST: click to bypass, drag to reorder", "chain hover tip");
+	delete chain;
+
+	delete m;
+	if (!fails) std::printf("clock choice ok\n");
 	return fails;
 }
 
