@@ -1,0 +1,6 @@
+build/*
+dist/*
+*.dylib
+*.dll
+*.so
+tests/orbit_test
