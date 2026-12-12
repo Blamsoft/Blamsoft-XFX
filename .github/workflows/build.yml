@@ -1,4 +1,4 @@
-# Builds XFX Orbit for every platform VCV Rack 2.6.4 ships.
+# Builds XFX Chain for every platform VCV Rack 2.6.4 ships.
 # Mac packages are built on macos-latest (Apple Silicon). The x64 package
 # cross-compiles with Apple clang --target. Linux is native. Windows is
 # MinGW on the same Ubuntu runner the Rack SDK's libRack.dll.a expects.
@@ -72,6 +72,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Blamsoft-XFXOrbit-${{ matrix.arch }}
+          name: Blamsoft-XFX-2.0.0-${{ matrix.arch }}
           path: dist/*.vcvplugin
           if-no-files-found: error

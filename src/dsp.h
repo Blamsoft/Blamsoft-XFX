@@ -25,7 +25,7 @@ public:
 	}
 };
 
-// Filter mode ids referenced by vcf.cpp. Only the one-pole helpers are used by Orbit.
+// Filter mode ids referenced by vcf.cpp. Only the one-pole helpers are used by XFX Chain.
 #define FILTER1_TYPE_BYPASS 0
 #define FILTER1_TYPE_SALLEN_KEY_LOWPASS_12 1
 #define FILTER1_TYPE_SALLEN_KEY_HIGHPASS_6 2

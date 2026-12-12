@@ -1,7 +1,14 @@
 #pragma once
-// Slim property block for the seven Orbit effects.
+// Slim property block for the seven XFX Chain effects.
 // Value curves match Expanse/VK-2 motherboard_def.lua and the generated data_t::tick().
 #include "dsp.h"
+
+// play_pos counts 15360 units per beat (beat = play_pos / 4 / 240 / 16).
+// The wrap is the least common multiple of every synced division's period in
+// beats (phaser, chorus, delay, and the LFOs). 256 is not a whole number of
+// cycles of 12/4, 7/4, 3/2, 5/4, 3/4, 3/8, 3/16, or 3/32, so those LFOs jumped.
+static const double kPlayPosUnitsPerBeat = 15360.0;
+static const double kPlayPosWrapBeats = 3360.0;
 
 #define FX_DIST_MODE_1_SATURATE 0
 #define FX_DIST_MODE_1_SOFT_CLIP 1

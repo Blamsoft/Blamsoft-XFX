@@ -3,4 +3,4 @@ dist/*
 *.dylib
 *.dll
 *.so
-tests/orbit_test
+tests/chain_test
