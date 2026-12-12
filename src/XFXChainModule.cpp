@@ -520,7 +520,8 @@ struct XFXChainModule : Module {
 		float v = params[id].getValue();
 		for (int i = 0; i < 3; i++) {
 			if (cvAssign[i] == id && inputs[CV1_INPUT + i].isConnected())
-				v += params[CV_ATTEN1 + i].getValue() * 0.1f * cvSum[i];
+				// Stepped params store the step index, so ±5 V covers the span. Continuous knobs stay 0..1.
+				v += params[CV_ATTEN1 + i].getValue() * 0.1f * cvSum[i] * (integer ? (maxV - minV) : 1.f);
 		}
 		v = clamp(v, minV, maxV);
 		if (integer) v = std::round(v);
@@ -1624,6 +1625,31 @@ int chainCheckRateCv() {
 
 	delete m;
 	if (!fails) std::printf("rate cv ok\n");
+	return fails;
+}
+
+// Stepped params store a step index. ±5 V at full trim must cross more than one step.
+int chainCheckSteppedCv() {
+	int fails = 0;
+	XFXChainModule* m = new XFXChainModule;
+	m->params[XFXChainModule::PHASER_STAGES].setValue(3.f);
+	m->cvAssign[0] = XFXChainModule::PHASER_STAGES;
+	m->params[XFXChainModule::CV_ATTEN1].setValue(1.f);
+	m->inputs[XFXChainModule::CV1_INPUT].channels = 1;
+	m->inputs[XFXChainModule::CV1_INPUT].setVoltage(5.f);
+	m->pullParams();
+	int up = m->props.fx_phaser_num_stages;
+	fails += chainWidgetFail(up > 4, "plus 5 V moves Phaser Stages by more than one step");
+
+	m->params[XFXChainModule::PHASER_STAGES].setValue(3.f);
+	m->inputs[XFXChainModule::CV1_INPUT].setVoltage(-5.f);
+	m->pullParams();
+	int down = m->props.fx_phaser_num_stages;
+	fails += chainWidgetFail(down < 3, "minus 5 V moves Phaser Stages down");
+
+	delete m;
+	if (!fails) std::printf("stepped cv ok (%d up, %d down from 3)\n", up, down);
+	else std::printf("stepped cv stages up %d down %d\n", up, down);
 	return fails;
 }
 
