@@ -1,7 +1,7 @@
 # Blamsoft-XFXOrbit
 Blamsoft XFX Orbit
 
-XFX Orbit 2.0.0 is an alpha build of a 20 HP tabbed multi-effect for VCV Rack 2. Seven effects — compressor, EQ, chorus, phaser, distortion, delay and reverb — share one panel. The tab row shows one effect's knobs at a time. The CHAIN display bypasses an effect on click and reorders the chain on drag. Sidechain, clock sync and three assignable CV inputs stay on the panel.
+XFX Orbit 2.0.0 is a 21 HP tabbed multi-effect for VCV Rack 2. Seven effects — compressor, EQ, chorus, phaser, distortion, delay and reverb — share one panel. The tab row shows one effect's knobs at a time. The CHAIN display bypasses an effect on click and reorders the chain on drag. Sidechain, clock sync and three assignable CV inputs stay on the panel.
 
 The effect code is Blamsoft's own, brought over from Expanse (compressor, EQ, phaser, distortion, delay, reverb), VK-2 (chorus) and Zero (delay width). It is adapted to Rack's sample rate and to ±5 V audio.
 
@@ -15,4 +15,12 @@ A headless audio check lives in `tests/harness.cpp`. It links the effect sources
 
 Released under the [MIT License](LICENSE). Copyright (c) 2026 Blamsoft, Inc.
 
-Panel lettering uses [Barlow](res/fonts/OFL-barlow.txt) and [Lexend Exa](res/fonts/OFL-lexendexa.txt), both under the SIL Open Font License. The text is outlined in the panel SVGs. The chain display uses Segment14, as in the other XFX modules.
+## Third-party code
+
+Panel lettering is outlined from these fonts in the panel SVGs. The chain display uses Segment14, as in the other XFX modules.
+
+- **Barlow** (`res/fonts/Barlow-ExtraBold.ttf`, [OFL](res/fonts/OFL-barlow.txt)) — Copyright 2017 The Barlow Project Authors, SIL Open Font License 1.1.
+- **Lexend Exa** (`res/fonts/LexendExa-ExtraBold.ttf`, [OFL](res/fonts/OFL-lexendexa.txt)) — Copyright 2018 The Lexend Project Authors, with Reserved Font Name “RevReading Lexend”, SIL Open Font License 1.1.
+- **Segment14** (`res/Segment14.ttf`) — Copyright (c) 2009 Paul Flo Williams (paul@frixxon.co.uk), with Reserved Font Name Segment14, SIL Open Font License 1.1. The license text is embedded in the font file.
+
+These components keep their own licenses.

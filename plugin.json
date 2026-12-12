@@ -7,7 +7,8 @@
 	"author": "Blamsoft",
 	"authorEmail": "info@blamsoft.com",
 	"authorUrl": "https://blamsoft.com",
-	"pluginUrl": "https://blamsoft.com",
+	"pluginUrl": "https://blamsoft.com/vcv-rack/xfx-orbit",
+	"manualUrl": "https://blamsoft.com/vcv-rack/xfx-orbit/manual",
 	"sourceUrl": "https://github.com/Blamsoft/Blamsoft-XFXOrbit",
 	"donateUrl": "",
 	"modules": [
