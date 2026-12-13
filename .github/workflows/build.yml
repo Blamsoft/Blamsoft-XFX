@@ -92,7 +92,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y build-essential unzip jq zstd
+      - run: sudo apt-get update && sudo apt-get install -y build-essential unzip jq zstd libjack-jackd2-dev libpulse-dev
       - name: Download Rack SDK lin-x64
         run: |
           curl -fL -o rack-sdk.zip "https://vcvrack.com/downloads/Rack-SDK-${RACK_SDK_VERSION}-lin-x64.zip"
