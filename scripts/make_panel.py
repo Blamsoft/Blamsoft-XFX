@@ -199,6 +199,7 @@ def build(tab_idx, artwork=True, enabled=None):
                 e.append(place(TRIM, trim, 273))
     # Audio jacks sit a little lower so the gap under the CV row stays even.
     e.append(text('IN', 70, 306)); e.append(text('OUT', 245, 306))
+    e.append(text('ENABLE', 157.5, 306))
     for lab, x in (('I', 47.5), ('II', 92.5), ('I', 222.5), ('II', 267.5)):
         if artwork:
             e.append(place(PORT, x, 322))
@@ -206,9 +207,20 @@ def build(tab_idx, artwork=True, enabled=None):
     e.append('</svg>')
     return '\n'.join(e)
 
+def write_switches():
+    """XFX Reverb's ENABLE rocker, with the lit bars recolored to Chain gold."""
+    os.makedirs(OUT, exist_ok=True)
+    for i in (0, 1):
+        src = open(REV + f'XFXReverbSwitch{i}.svg').read()
+        src = src.replace('XFXReverbSwitch', 'XFXChainSwitch')
+        src = src.replace('fill: red', 'fill: #f2b705')
+        open(os.path.join(OUT, f'XFXChainSwitch{i}.svg'), 'w').write(src)
+        print(os.path.join(OUT, f'XFXChainSwitch{i}.svg'))
+
 if __name__ == '__main__':
     import cairosvg, os
     os.makedirs(OUT, exist_ok=True)
+    write_switches()
     shot = os.environ.get('CHAIN_SHOTS', '/tmp')
     os.makedirs(shot, exist_ok=True)
     for i, t in enumerate(TABS):
@@ -218,6 +230,17 @@ if __name__ == '__main__':
         png = f'{shot}/chain-tab-{i + 1}-{FILES[i]}.png'
         cairosvg.svg2png(bytestring=full.encode(), write_to=png, scale=2)
         print(png)
+    def with_switch(svg, on):
+        rocker = place(os.path.join(OUT, f'XFXChainSwitch{1 if on else 0}.svg'), 157.5, 323.12)
+        return svg.replace('</svg>', rocker + '</svg>')
+    art = os.environ.get('CHAIN_ARTIFACTS', '')
+    if art:
+        os.makedirs(art, exist_ok=True)
+        base = build(6, artwork=True)
+        for on, name in ((1, 'chain-enable-on.png'), (0, 'chain-enable-off.png')):
+            png = os.path.join(art, name)
+            cairosvg.svg2png(bytestring=with_switch(base, on).encode(), write_to=png, scale=2)
+            print(png)
     # REV tab with a mix of enabled and bypassed slots, so the chain fit is visible in both colours.
     mix = build(6, artwork=True, enabled={'COMP', 'CHOR', 'DIST', 'REV'})
     mix_png = f'{shot}/chain-rev-mix.png'
