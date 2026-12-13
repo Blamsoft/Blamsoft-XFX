@@ -32,10 +32,10 @@ W, H = HP * 15, 380          # 24 HP = 121.92 mm x 128.5 mm
 DX = (W - 315) / 2           # shift of the centred XFX logo relative to the 21 HP Chain panel
 SUB = os.environ.get('SUB', 'SAMPLER')
 
-LOGO_DY = 3.0   # blamsoft wordmark moved down 3 px (pt380u follow-up), using part of its ~15 px bottom margin
+LOGO_DY = 0   # frame bottom at 358.8 and the wordmark unshifted, matching XFX Chain
 
 def header_footer():
-    """Header and footer art; the bottom blamsoft wordmark is shifted down by LOGO_DY."""
+    """Header and footer art. LOGO_DY shifts the bottom wordmark; 0 matches XFX Chain."""
     from svgpathtools import parse_path
     import re as _re
     out = []
@@ -46,7 +46,7 @@ def header_footer():
                 n = [float(v) for v in _re.findall(r'-?\d+\.?\d*', m.group(2))]; y0 = min(n[1::2])
             else:
                 y0 = parse_path(m.group(2)).bbox()[2]
-            if y0 > 345:
+            if y0 > 345 and LOGO_DY:
                 ln = ln.replace('translate(', f'translate(0,{LOGO_DY}) translate(', 1)
         out.append(ln)
     return '\n'.join(out)
