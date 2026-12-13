@@ -81,6 +81,13 @@ FUNC_B = FUNC_Y + 26
 DIV2 = 247.00
 CV_LBL, CV_Y = 261.60, 279.30
 AUD_LBL, AUD_Y, AUD_NUM = 307.00, 324.70, 349.60
+# IN I/II and OUT I/II stay put so the bottom roman numerals do not move.
+# MONITOR, SYNC, REC, and TRIG share one edge gap in the span between those pairs.
+AUD_IN_I, AUD_IN_II = 38.00, 78.00
+AUD_MON = 115.70
+AUD_SYNC, AUD_REC, AUD_TRIG = 153.40, 196.26, 239.13
+AUD_OUT_I, AUD_OUT_II = W - 78.00, W - 38.00
+SWITCH = os.path.join(ROOT, 'res', 'XFXChainSwitch0.svg')
 
 def build(tab_idx, artwork=True, lit=('PLAY',)):
     tab = TABS[tab_idx]
@@ -129,14 +136,17 @@ def build(tab_idx, artwork=True, lit=('PLAY',)):
             if trim is not None:
                 e.append(place(TRIM, trim, CV_Y))
     e.append(text('IN', 58, AUD_LBL)); e.append(text('OUT', W - 58, AUD_LBL))
-    for lab, x in (('I', 38), ('II', 78), ('I', W - 78), ('II', W - 38)):
+    e.append(text('MONITOR', AUD_MON, AUD_LBL))
+    for lab, x in (('I', AUD_IN_I), ('II', AUD_IN_II), ('I', AUD_OUT_I), ('II', AUD_OUT_II)):
         if artwork:
             e.append(place(PORT, x, AUD_Y))
         e.append(text(lab, x, AUD_NUM))
-    for lab, x in (('SYNC', 140), ('REC', 180), ('TRIG', 220)):
+    for lab, x in (('SYNC', AUD_SYNC), ('REC', AUD_REC), ('TRIG', AUD_TRIG)):
         e.append(text(lab, x, AUD_LBL))
         if artwork:
             e.append(place(PORT, x, AUD_Y))
+    if artwork:
+        e.append(place(SWITCH, AUD_MON, AUD_Y))
     e.append('</svg>')
     return '\n'.join(e)
 
@@ -188,13 +198,16 @@ def spacing_problems(tab_idx):
         jack_box(lab, x, CV_Y)
         if trim is not None:
             add('trim ' + lab, (trim - tw / 2, CV_Y - th / 2, trim + tw / 2, CV_Y + th / 2))
+    sw, sh = inner_svg(SWITCH, 0, 0)[1:]
     label_box('IN', 58, AUD_LBL)
     label_box('OUT', W - 58, AUD_LBL)
-    for lab, x in (('IN I', 38), ('IN II', 78), ('SYNC', 140), ('REC', 180), ('TRIG', 220), ('OUT I', W - 78), ('OUT II', W - 38)):
+    label_box('MONITOR', AUD_MON, AUD_LBL)
+    add('switch MONITOR', (AUD_MON - sw / 2, AUD_Y - sh / 2, AUD_MON + sw / 2, AUD_Y + sh / 2))
+    for lab, x in (('IN I', AUD_IN_I), ('IN II', AUD_IN_II), ('SYNC', AUD_SYNC), ('REC', AUD_REC), ('TRIG', AUD_TRIG), ('OUT I', AUD_OUT_I), ('OUT II', AUD_OUT_II)):
         jack_box(lab, x, AUD_Y)
-    for lab, x in (('I', 38), ('II', 78), ('I-out', W - 78), ('II-out', W - 38)):
+    for lab, x in (('I', AUD_IN_I), ('II', AUD_IN_II), ('I-out', AUD_OUT_I), ('II-out', AUD_OUT_II)):
         label_box(lab, x, AUD_NUM)
-    for lab, x in (('SYNC', 140), ('REC', 180), ('TRIG', 220)):
+    for lab, x in (('SYNC', AUD_SYNC), ('REC', AUD_REC), ('TRIG', AUD_TRIG)):
         label_box(lab, x, AUD_LBL)
     problems = ['knob pitch is not 64 on ' + t for t in problems_pitch]
     for a, b in itertools.combinations(boxes, 2):
@@ -240,6 +253,25 @@ if __name__ == '__main__':
     print('jack-to-own-trim edges %s px' % own)
     print('CV pair edges %s px; performance-to-CV edge %.2f px' % (pairs, group))
     print('left margin %.2f px; right margin %.2f px; play row 2 pitch 64 px' % (left_m, right_m))
+    sw = inner_svg(SWITCH, 0, 0)[1]
+    def body_edge(a_c, a_w, b_c, b_w):
+        return round((b_c - b_w / 2) - (a_c + a_w / 2), 2)
+    audio = [
+        ('IN I', AUD_IN_I, pw), ('IN II', AUD_IN_II, pw), ('MONITOR', AUD_MON, sw),
+        ('SYNC', AUD_SYNC, pw), ('REC', AUD_REC, pw), ('TRIG', AUD_TRIG, pw),
+        ('OUT I', AUD_OUT_I, pw), ('OUT II', AUD_OUT_II, pw),
+    ]
+    audio_edges = [body_edge(audio[i][1], audio[i][2], audio[i + 1][1], audio[i + 1][2]) for i in range(len(audio) - 1)]
+    names = ['%s|%s' % (audio[i][0], audio[i + 1][0]) for i in range(len(audio) - 1)]
+    for name, gap in zip(names, audio_edges):
+        print('audio edge %s %.2f px' % (name, gap))
+    middle = audio_edges[1:6]
+    if max(middle) - min(middle) > 0.05:
+        print('audio row middle gaps are uneven')
+        bad += 1
+    if audio_edges[0] != audio_edges[-1]:
+        print('IN pair and OUT pair gaps differ')
+        bad += 1
     if perf[0] != perf[1] or min(pairs) < 8 or group < min(pairs) + 10 or abs(left_m - right_m) > 0.2:
         print('group spacing is uneven')
         bad += 1
