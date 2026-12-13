@@ -81,11 +81,11 @@ FUNC_B = FUNC_Y + 26
 DIV2 = 247.00
 CV_LBL, CV_Y = 261.60, 279.30
 AUD_LBL, AUD_Y, AUD_NUM = 307.00, 324.70, 349.60
-# IN I/II and OUT I/II stay put so the bottom roman numerals do not move.
-# The five edge gaps from IN II through OUT I are equal.
+# IN I/II, LISTEN, and OUT I/II stay put. SYNC, REC, and TRIG are one group
+# at the same 8 px edge gap as V/OCT, GATE, and VEL, centered between LISTEN and OUT I.
 AUD_IN_I, AUD_IN_II = 38.00, 78.00
 AUD_MON = 115.70
-AUD_SYNC, AUD_REC, AUD_TRIG = 153.40, 196.26, 239.13
+AUD_SYNC, AUD_REC, AUD_TRIG = 163.835, 196.265, 228.695
 AUD_OUT_I, AUD_OUT_II = W - 78.00, W - 38.00
 SWITCH = os.path.join(ROOT, 'res', 'XFXChainSwitch0.svg')
 
@@ -277,9 +277,12 @@ if __name__ == '__main__':
     if min(label_gaps) < 6.0:
         print('a label gap is under 6 px')
         bad += 1
-    equal = audio_edges[1:6]
-    if max(equal) - min(equal) > 0.05:
-        print('the five gaps from IN II to OUT I are not equal')
+    # audio_edges: 0 IN pair, 1 IN II|LISTEN, 2 LISTEN|SYNC, 3 SYNC|REC, 4 REC|TRIG, 5 TRIG|OUT I, 6 OUT pair
+    if abs(audio_edges[3] - audio_edges[4]) > 0.05 or abs(audio_edges[3] - 8.0) > 0.05:
+        print('SYNC, REC, and TRIG are not grouped at 8 px')
+        bad += 1
+    if abs(audio_edges[2] - audio_edges[5]) > 0.05:
+        print('LISTEN|SYNC and TRIG|OUT I gaps differ')
         bad += 1
     if min(audio_edges) < 1.0:
         print('a jack or rocker gap touches')
