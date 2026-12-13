@@ -193,6 +193,9 @@ public:
         M = 0.0;
         delay = new circular_buffer_t();
     }
+    ~ff_comb_t() { delete delay; }
+    ff_comb_t(const ff_comb_t&) = delete;
+    ff_comb_t& operator=(const ff_comb_t&) = delete;
     void reset(void) {
         g = 0.0;
         M = 0.0;
@@ -219,6 +222,9 @@ public:
         M = 0.0;
         delay = new circular_buffer_t();
     }
+    ~fb_comb_plus_t() { delete delay; }
+    fb_comb_plus_t(const fb_comb_plus_t&) = delete;
+    fb_comb_plus_t& operator=(const fb_comb_plus_t&) = delete;
     void reset(void) {
         g = 0.0;
         M = 0.0;
@@ -246,6 +252,9 @@ public:
         M = 0.0;
         delay = new circular_buffer_t();
     }
+    ~fb_comb_minus_t() { delete delay; }
+    fb_comb_minus_t(const fb_comb_minus_t&) = delete;
+    fb_comb_minus_t& operator=(const fb_comb_minus_t&) = delete;
     void reset(void) {
         g = 0.0;
         M = 0.0;
@@ -377,6 +386,9 @@ private:
     float4x32 g_vec;
 public:
 	vcf_t(void);
+	~vcf_t();
+	vcf_t(const vcf_t&) = delete;
+	vcf_t& operator=(const vcf_t&) = delete;
     float4x32 lp_1(int system_sample_rate, TJBox_Float32 freq, float4x32 input);
     float4x32 hp_1(int system_sample_rate, TJBox_Float32 freq, float4x32 input);
     float4x32 peaking(int system_sample_rate, TJBox_Float32 freq, TJBox_Float32 res, float4x32 input);

@@ -1,4 +1,5 @@
 #include "XFXChain.hpp"
+#include <memory>
 #include "types.h"
 #include "dsp.h"
 #include "properties.h"
@@ -126,7 +127,7 @@ struct XFXChainModule : Module {
 
 	data_t props;
 	routing_t routing;
-	effects_t* effects;
+	std::unique_ptr<effects_t> effects;
 	int tab;
 	int order[7];
 	int enabled[7];
@@ -401,10 +402,8 @@ struct XFXChainModule : Module {
 		INTERNAL_SAMPLE_RATE = 48000;
 		applyChain();
 		props.prime();
-		effects = new effects_t(&props, &routing);
+		effects.reset(new effects_t(&props, &routing));
 	}
-
-	~XFXChainModule() override { delete effects; }
 
 	bool syncClocked() { return inputs[SYNC_INPUT].isConnected(); }
 
@@ -1250,7 +1249,7 @@ struct XFXChainWidget : ModuleWidget {
 	}
 };
 
-Model* modelXFXChain = createModel<XFXChainModule, XFXChainWidget>("XFXChain");
+Model* modelXFXChain = createModel<XFXChainModule, XFXChainWidget>("Chain");
 
 // Harness only. The plugin build leaves this unset so GCC 16 never compiles chainCheckChain.
 #ifdef CHAIN_SELF_TEST
@@ -1777,6 +1776,7 @@ int chainCheckWidgets(const char* pluginDir) {
 	pluginInstance = plugin;
 
 	int fails = 0;
+	fails += chainWidgetFail(modelXFXChain->slug == "Chain", "module slug is Chain");
 	XFXChainWidget* preview = new XFXChainWidget(nullptr);
 	fails += chainCheckOneWidget(preview, true);
 
@@ -1890,6 +1890,30 @@ int chainCheckPlayPos() {
 	if (!fails) std::printf("play_pos ok (%.6f beats, wrap at %.0f)\n", beats, kPlayPosWrapBeats);
 	else std::printf("play_pos beats %.6f wraps %d pos %.6f\n", beats, wraps, prev);
 	return fails;
+}
+
+// Create, process, save, load, and destroy. LeakSanitizer and valgrind run this in a loop.
+int chainCheckLeaks() {
+	Module::ProcessArgs args;
+	args.sampleRate = 48000.f;
+	args.sampleTime = 1.f / 48000.f;
+	for (int n = 0; n < 8; n++) {
+		XFXChainModule* m = new XFXChainModule;
+		for (int i = 0; i < 7; i++) m->enabled[i] = 1;
+		m->publishChain();
+		m->inputs[XFXChainModule::IN_L_INPUT].channels = 1;
+		m->inputs[XFXChainModule::IN_R_INPUT].channels = 1;
+		m->inputs[XFXChainModule::IN_L_INPUT].setVoltage(0.2f, 0);
+		m->inputs[XFXChainModule::IN_R_INPUT].setVoltage(0.1f, 0);
+		for (int i = 0; i < 128; i++) m->process(args);
+		json_t* saved = m->dataToJson();
+		m->dataFromJson(saved);
+		json_decref(saved);
+		for (int i = 0; i < 128; i++) m->process(args);
+		delete m;
+	}
+	std::printf("module construct/destruct ok\n");
+	return 0;
 }
 
 #endif // CHAIN_SELF_TEST

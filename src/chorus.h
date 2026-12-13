@@ -27,6 +27,9 @@ public:
 	int voice;
 	// Public Interface
 	chorus_t(data_t const *const properties_init);
+	~chorus_t();
+	chorus_t(const chorus_t&) = delete;
+	chorus_t& operator=(const chorus_t&) = delete;
 	float4x32 tick(int enable, float4x32 input);
 	void reset(void);
 };

@@ -16,6 +16,10 @@
 #include "circular_mono.h"
 #include "phaser.h"
 
+phaser_lfo_t::~phaser_lfo_t() {
+    delete my_rand;
+}
+
 phaser_t::phaser_t(data_t const *const properties_init, routing_t *const routing_init) : properties(properties_init), routing(routing_init) {
     my_counter = 0;
     lfo_sample_left = 0.0;
@@ -53,6 +57,17 @@ phaser_t::phaser_t(data_t const *const properties_init, routing_t *const routing
     delay_line_l = new circular_buffer_mono_t(false);
     delay_line_r = new circular_buffer_mono_t(false);
     vcf = new vcf_t();
+}
+
+phaser_t::~phaser_t() {
+    for (int i = 0; i < 6; i++) {
+        delete apfs_l[i];
+        delete apfs_r[i];
+    }
+    delete lfo;
+    delete delay_line_l;
+    delete delay_line_r;
+    delete vcf;
 }
 
 float4x32 phaser_t::tick(int enable, float4x32 input) {

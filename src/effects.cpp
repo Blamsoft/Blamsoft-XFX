@@ -28,21 +28,21 @@ effects_t::effects_t(data_t const *const properties_init, routing_t *const routi
     }
     silence_counter = INTERNAL_SAMPLE_RATE;
     // effects 1
-    distortion_1 = new distortion_t(properties_init, routing_init);
-    compressor_1 = new compressor_t(properties_init, routing_init);
-    eq_1 = new eq_t(properties_init, routing_init);
-    phaser_1 = new phaser_t(properties_init, routing_init);
-    delay_1 = new delay_t(properties_init, routing_init);
-    reverb_1 = new reverb_t(properties_init, routing_init);
-    chorus_1 = new chorus_t(properties_init);
+    distortion_1.reset(new distortion_t(properties_init, routing_init));
+    compressor_1.reset(new compressor_t(properties_init, routing_init));
+    eq_1.reset(new eq_t(properties_init, routing_init));
+    phaser_1.reset(new phaser_t(properties_init, routing_init));
+    delay_1.reset(new delay_t(properties_init, routing_init));
+    reverb_1.reset(new reverb_t(properties_init, routing_init));
+    chorus_1.reset(new chorus_t(properties_init));
     // effects 2
-    distortion_2 = new distortion_t(properties_init, routing_init);
-    compressor_2 = new compressor_t(properties_init, routing_init);
-    eq_2 = new eq_t(properties_init, routing_init);
-    phaser_2 = new phaser_t(properties_init, routing_init);
-    delay_2 = new delay_t(properties_init, routing_init);
-    reverb_2 = new reverb_t(properties_init, routing_init);
-    chorus_2 = new chorus_t(properties_init);
+    distortion_2.reset(new distortion_t(properties_init, routing_init));
+    compressor_2.reset(new compressor_t(properties_init, routing_init));
+    eq_2.reset(new eq_t(properties_init, routing_init));
+    phaser_2.reset(new phaser_t(properties_init, routing_init));
+    delay_2.reset(new delay_t(properties_init, routing_init));
+    reverb_2.reset(new reverb_t(properties_init, routing_init));
+    chorus_2.reset(new chorus_t(properties_init));
     cur_effects_1 = true;
     crossfade_counter = INTERNAL_SAMPLE_RATE/10;
     // slots prev
@@ -62,6 +62,8 @@ effects_t::effects_t(data_t const *const properties_init, routing_t *const routi
     fx_reverb_enable_prev = properties->fx_reverb_enable;
     fx_chorus_enable_prev = properties->fx_chorus_enable;
 }
+
+effects_t::~effects_t() = default;
 
 void effects_t::reset(void) {
     delay_1->reset();
@@ -134,7 +136,7 @@ float4x32 effects_t::tick(float4x32 input, float4x32 sidechain, bool sidechain_c
                 reverb_2->reset();
             }
             // The incoming Distortion copy is cold. Reset it whenever the new config uses it.
-            distortion_t* dist_new = cur_effects_1 ? distortion_1 : distortion_2;
+            distortion_t* dist_new = cur_effects_1 ? distortion_1.get() : distortion_2.get();
             if (properties->fx_dist_enable) dist_new->reset();
 
             // prev is the config the main path runs, and it changes only when a fade starts.

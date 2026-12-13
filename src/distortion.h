@@ -32,6 +32,9 @@ private:
 public:
     // Public Interface
     distortion_t(data_t const *const properties_init, routing_t *const routing_init);
+    ~distortion_t();
+    distortion_t(const distortion_t&) = delete;
+    distortion_t& operator=(const distortion_t&) = delete;
     float4x32 tick(int enable, float4x32 input);
     void reset(void);
 };

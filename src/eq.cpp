@@ -20,6 +20,10 @@ eq_t::eq_t(data_t const *const properties_init, routing_t *const routing_init) :
     eq = new parametric_eq_t();
 }
 
+eq_t::~eq_t() {
+    delete eq;
+}
+
 float4x32 eq_t::tick(int enable, float4x32 input) {
     float4x32 output = input;
     if (enable) {

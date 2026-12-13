@@ -7,6 +7,9 @@ class circular_buffer_t;
 class resample_t {
 public:
     resample_t(void);
+    ~resample_t();
+    resample_t(const resample_t&) = delete;
+    resample_t& operator=(const resample_t&) = delete;
     int ccrma(circular_buffer_t *input,  
               circular_buffer_t *output, 
               double rho);

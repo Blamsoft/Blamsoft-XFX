@@ -56,6 +56,15 @@ delay_t::delay_t(data_t const *const properties_init, routing_t *const routing_i
     rev_time_match = false;
 }
 
+delay_t::~delay_t() {
+	delete delay_line_l;
+	delete delay_line_r;
+	delete vcf_hp;
+	delete vcf_hp2;
+	delete vcf_lp;
+	delete vcf_lp2;
+}
+
 void delay_t::reset(void) {
 	delay_line_l->clear();
 	delay_line_r->clear();
