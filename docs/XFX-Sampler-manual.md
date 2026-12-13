@@ -1,6 +1,6 @@
 # XFX Sampler
 
-XFX Sampler is a 24 HP looper and performance sampler in the Blamsoft XFX plugin. One shared recorder fills two stereo buffers, A and B. Up to 16 voices play the active buffer.
+XFX Sampler is a 24 HP looper and performance sampler in the Blamsoft XFX plugin. The module slug is Sampler. One shared recorder fills two stereo buffers, A and B. Up to 16 voices play the active buffer.
 
 The panel is 360 by 380 pixels. LOOP, PLAY, and GRAIN are the three tabs. The function strip is REC, PLAY, ODUB, MULT, INS, REV, UNDO, and SWAP. A function fires on mouse release. Shift-click MULT to divide. Right-click UNDO to redo.
 

@@ -1,6 +1,9 @@
 #!/bin/sh
 # Builds and runs the headless checks (tests/harness.cpp plus the module self-tests). Linux x64 only.
 # RACK_DIR is an unpacked Rack SDK for lin-x64 (CI downloads it; locally use any 2.6.x SDK).
+# LEAK_ONLY=1 creates, processes, saves, loads, and destroys Chain and Sampler.
+# SANITIZE=address turns on AddressSanitizer and LeakSanitizer.
+# VALGRIND=1 runs the same binary under valgrind (do not combine with SANITIZE).
 set -eu
 cd "$(dirname "$0")/.."
 RACK_DIR="$(cd "${RACK_DIR:-Rack-SDK}" && pwd)"
@@ -20,4 +23,15 @@ g++ -std=c++11 -O1 -pthread -march=nehalem $MATH_FLAGS -fno-strict-aliasing \
   -DCHAIN_SELF_TEST -DSAMPLER_SELF_TEST \
   -I src -I "$RACK_DIR/include" -I "$RACK_DIR/dep/include" \
   tests/harness.cpp src/*.cpp -L"$RACK_DIR" -lRack -Wl,-rpath,"$RACK_DIR" -o "$OUT/harness"
-CHAIN_PLUGIN_DIR="$PWD" SAMPLER_PLUGIN_DIR="$PWD" "$OUT/harness"
+export CHAIN_PLUGIN_DIR="$PWD"
+export SAMPLER_PLUGIN_DIR="$PWD"
+if [ -n "${VALGRIND:-}" ]; then
+	exec valgrind --leak-check=full --show-leak-kinds=definite \
+		--errors-for-leak-kinds=definite --error-exitcode=1 \
+		"$OUT/harness"
+fi
+if [ "${SANITIZE:-}" = "address" ]; then
+	export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=1:halt_on_error=1}"
+	export LSAN_OPTIONS="${LSAN_OPTIONS:-exitcode=1}"
+fi
+"$OUT/harness"

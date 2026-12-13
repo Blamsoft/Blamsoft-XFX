@@ -75,6 +75,29 @@ vcf_t::vcf_t(void) : g(0.0), k(0.0), alpha(0.0), alpha_4(0.0), mult_0(0.0), mult
     sin_x = 0.0;
 }
 
+vcf_t::~vcf_t() {
+	delete lp_pole_simd_1;
+	delete lp_pole_simd_2;
+	delete lp_pole_simd_3;
+	delete lp_pole_simd_4;
+	delete hp_pole_simd_1;
+	delete hp_pole_simd_2;
+	delete sv_pole_simd_1;
+	delete sv_pole_simd_2;
+	delete sv_pole_simd_3;
+	delete sv_pole_simd_4;
+	delete fb_comb_plus;
+	delete fb_comb_minus;
+	delete resonator_1;
+	delete resonator_2;
+	delete in_samples;
+	delete up_samples;
+	delete filt_samples;
+	delete out_samples;
+	delete oversampler;
+	delete resampler;
+}
+
 float4x32 vcf_t::tick_simd(int system_sample_rate, TJBox_Float32 freq, TJBox_Float32 res, int mode, int oversample_factor, float4x32 input_in) {
     if (mode != mode_prev) {
         reset();

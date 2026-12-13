@@ -31,6 +31,10 @@ reverb_t::reverb_t(data_t const *const properties_init, routing_t *const routing
 	system_sample_rate_prev = 0;
 }
 
+reverb_t::~reverb_t() {
+	delete zita_rev1_stereo;
+}
+
 void reverb_t::reset(void) {
 	zita_rev1_stereo->init(INTERNAL_SAMPLE_RATE);
 }

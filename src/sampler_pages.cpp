@@ -7,6 +7,7 @@
 #include <new>
 
 static void destroyTake(SamplerTake* take);
+static void retireTake(SamplerStore* store, SamplerTake* take);
 static void releaseTable(SamplerStore* store, SamplerTable& table);
 
 static void zeroPage(SamplerPage* page) {
@@ -164,6 +165,33 @@ void SamplerStore::stopWorker() {
 SamplerStore::~SamplerStore() {
 	stopWorker();
 	unregisterStore(this);
+	// Release every table while the pages are still alive. A pending save
+	// snapshot shares those pages; freeing the pool first is a use-after-free.
+	for (int b = 0; b < 2; b++) {
+		releaseTable(this, buf[b]);
+		for (int i = 0; i < undoCount[b]; i++)
+			releaseTable(this, undoStack[b][i]);
+		for (int i = 0; i < redoCount[b]; i++)
+			releaseTable(this, redoStack[b][i]);
+	}
+	SamplerSnapshot* save = saveInbox.exchange(0);
+	if (save)
+		releaseTable(this, save->table);
+	save = saveRelease.exchange(0);
+	if (save)
+		releaseTable(this, save->table);
+	for (;;) {
+		unsigned head = discardHead.load();
+		unsigned tail = discardTail.load();
+		if (head == tail)
+			break;
+		SamplerTake* take = discardSlots[head & 255];
+		discardHead.store(head + 1);
+		retireTake(this, take);
+	}
+	destroyTake(loadSlot[0].exchange(0));
+	destroyTake(loadSlot[1].exchange(0));
+	destroyTake(flattenInbox.exchange(0));
 	int n = poolFill.load();
 	for (int i = 0; i < n; i++) {
 		if (!pool[i])
@@ -181,15 +209,6 @@ SamplerStore::~SamplerStore() {
 		delete extraOwned[i];
 		extraOwned[i] = 0;
 	}
-	destroyTake(loadSlot[0].exchange(0));
-	destroyTake(loadSlot[1].exchange(0));
-	destroyTake(flattenInbox.exchange(0));
-	SamplerSnapshot* save = saveInbox.exchange(0);
-	if (save)
-		releaseTable(this, save->table);
-	save = saveRelease.exchange(0);
-	if (save)
-		releaseTable(this, save->table);
 }
 
 void SamplerStore::workerMain() {
@@ -201,7 +220,7 @@ void SamplerStore::workerMain() {
 				break;
 			SamplerTake* take = discardSlots[head & 255];
 			discardHead.store(head + 1);
-			destroyTake(take);
+			retireTake(this, take);
 		}
 		for (;;) {
 			SamplerPage* page = popGarbage();
@@ -417,7 +436,7 @@ void SamplerStore::queueDiscard(SamplerTake* take) {
 	unsigned tail = discardTail.load();
 	unsigned head = discardHead.load();
 	if (tail - head >= 255) {
-		destroyTake(take);
+		retireTake(this, take);
 		return;
 	}
 	discardSlots[tail & 255] = take;
@@ -593,6 +612,15 @@ static void adoptTakePages(SamplerStore* store, SamplerTake* take) {
 	take->ownedCount = 0;
 }
 
+// The worker owns extraOwned growth. The audio thread only sets keep and queues the take.
+static void retireTake(SamplerStore* store, SamplerTake* take) {
+	if (!take)
+		return;
+	if (take->keep)
+		adoptTakePages(store, take);
+	destroyTake(take);
+}
+
 void SamplerStore::installTake(SamplerTake* take) {
 	if (!take)
 		return;
@@ -606,7 +634,7 @@ void SamplerStore::installTake(SamplerTake* take) {
 	buf[buffer] = take->table;
 	origin[buffer] = 0;
 	insertMap[buffer] = SamplerInsert();
-	adoptTakePages(this, take);
+	take->keep = 1;
 	queueDiscard(take);
 	status[0] = 0;
 	dirty[buffer].store(1);
@@ -625,7 +653,7 @@ void SamplerStore::installFlatten(SamplerTake* take) {
 	buf[buffer] = take->table;
 	origin[buffer] = 0;
 	insertMap[buffer] = SamplerInsert();
-	adoptTakePages(this, take);
+	take->keep = 1;
 	queueDiscard(take);
 	status[0] = 0;
 	bump(buffer);

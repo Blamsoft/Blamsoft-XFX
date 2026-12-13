@@ -8,6 +8,9 @@ private:
 	int tail;
 public:
 	circular_buffer_mono_t(bool large);
+	~circular_buffer_mono_t();
+	circular_buffer_mono_t(const circular_buffer_mono_t&) = delete;
+	circular_buffer_mono_t& operator=(const circular_buffer_mono_t&) = delete;
 	inline void pushSample(TJBox_Float32 sample);
 	inline TJBox_Float32 popSample();
 	inline TJBox_Float32 readSample(int i);

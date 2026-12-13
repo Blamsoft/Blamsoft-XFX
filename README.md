@@ -12,7 +12,7 @@ Poly cables on IN L, IN R, SIDE, and the CV inputs are summed to one channel; th
 
 ## XFX Sampler
 
-XFX Sampler is the second module in Blamsoft XFX, a 24 HP looper and performance sampler. It records into paged stereo buffers A and B, up to 120 seconds, and plays that loop on up to 16 voices. Tape, Stretch, Grain, and BLUR are per voice. The looper has overdub, multiply, divide, insert, reverse, replace, dynamic record, sync, and 8 levels of undo. Load and save are WAV files.
+XFX Sampler is the second module in Blamsoft XFX. The module slug is `Sampler` and the display name stays XFX Sampler. It is a 24 HP looper and performance sampler. It records into paged stereo buffers A and B, up to 120 seconds, and plays that loop on up to 16 voices. Tape, Stretch, Grain, and BLUR are per voice. The looper has overdub, multiply, divide, insert, reverse, replace, dynamic record, sync, and 8 levels of undo. Load and save are WAV files.
 
 Playback follows the same polyphony as XFX Wave and XFX F-35. The channel count is the wider of the V/OCT input and the PLAY gate, at least 1, and at most 16. Each channel has its own voice, allocated up front. V/OCT uses `60 + 12 * volts`, so 0 V is unity pitch. A per-channel cable uses that channel, and a shorter cable falls back to channel 0, as XFX F-35 does for its frequency CV. The right-click menu can sum the voices to one stereo pair. XFX Wave and XFX F-35 do not have that switch.
 
@@ -55,11 +55,15 @@ The plugin is Blamsoft XFX and the module is XFX Chain, formerly XFX Orbit (beta
 
 Delay Tone is a 2-pole filter, and the high-pass end sits lower, so the extremes still speak in the screaming-feedback range.
 
+### Library review
+
+The module slug is `Chain`. The display name stays XFX Chain, and the plugin slug stays `Blamsoft-XFX`. Deleting the module frees the effect buffers.
+
 ## Building
 
 This is a [VCV Rack](https://vcvrack.com) plugin. It is built with the Rack plugin Makefile framework: set `RACK_DIR` to the Rack SDK (it defaults to `../..`, i.e. this folder is placed two levels below the Rack SDK, such as in `plugins/`) and run `make`. `make dist` packages the plugin.
 
-A headless audio check lives in `tests/harness.cpp`. It links the effect sources without the Rack SDK.
+A headless audio check lives in `tests/harness.cpp` and is built by `tests/run_harness.sh` against the Rack SDK. `LEAK_ONLY=1` creates, processes, saves, loads, and destroys the module. AddressSanitizer and valgrind run that path.
 
 ## License
 

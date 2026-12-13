@@ -29,6 +29,12 @@ chorus_t::chorus_t(data_t const *const properties_init) : properties(properties_
 	values_filtered = zeros;
 }
 
+chorus_t::~chorus_t() {
+	delete delay_line_l;
+	delete delay_line_r;
+	delete vcf;
+}
+
 inline TJBox_Float32 chorus_t::triangle_sample(TJBox_Float32 x) {
 	TJBox_Float32 waveform = 0.0;
 	if (x < 0.25) {

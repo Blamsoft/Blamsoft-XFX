@@ -51,8 +51,9 @@ struct SamplerTake {
 	int buffer;
 	int pooled;
 	int flatten;
+	int keep;
 	unsigned gen;
-	SamplerTake() : ownedCount(0), buffer(0), pooled(0), flatten(0), gen(0) {
+	SamplerTake() : ownedCount(0), buffer(0), pooled(0), flatten(0), keep(0), gen(0) {
 		for (int i = 0; i < kMaxPages; i++)
 			owned[i] = 0;
 	}

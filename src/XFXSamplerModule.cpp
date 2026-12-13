@@ -1888,7 +1888,7 @@ struct XFXSamplerWidget : ModuleWidget {
 	}
 };
 
-Model* modelXFXSampler = createModel<XFXSamplerModule, XFXSamplerWidget>("XFXSampler");
+Model* modelXFXSampler = createModel<XFXSamplerModule, XFXSamplerWidget>("Sampler");
 
 // Harness only. The plugin build leaves this unset, same as CHAIN_SELF_TEST.
 #ifdef SAMPLER_SELF_TEST
@@ -1911,6 +1911,7 @@ int samplerCheckAll(const char* pluginDir) {
 
 	XFXSamplerModule* m = new XFXSamplerModule;
 	m->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+	fails += samplerFail(modelXFXSampler->slug == "Sampler", "module slug is Sampler");
 	fails += samplerFail(XFXSamplerModule::NUM_PARAMS == 38, "param count");
 	auto* mix = m->paramQuantities[XFXSamplerModule::LOOP_MIX];
 	mix->setDisplayValue(25.f);
@@ -2708,6 +2709,29 @@ int samplerCheckAll(const char* pluginDir) {
 	if (!fails)
 		std::printf("sampler buffers, looper, and engines ok\n");
 	return fails;
+}
+
+int samplerCheckLeaks() {
+	Module::ProcessArgs args;
+	args.sampleRate = 48000.f;
+	args.sampleTime = 1.f / 48000.f;
+	for (int n = 0; n < 4; n++) {
+		XFXSamplerModule* m = new XFXSamplerModule;
+		m->params[XFXSamplerModule::FN_REC].setValue(1.f);
+		m->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+		for (int i = 0; i < 64; i++) {
+			m->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(0.2f, 0);
+			m->process(args);
+		}
+		m->params[XFXSamplerModule::FN_REC].setValue(0.f);
+		json_t* saved = m->dataToJson();
+		m->dataFromJson(saved);
+		json_decref(saved);
+		m->store.publishSave(0, 48000, "/tmp/xfx-sampler-leak.wav");
+		delete m;
+	}
+	std::printf("sampler construct/destruct ok\n");
+	return 0;
 }
 
 #endif

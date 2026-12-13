@@ -853,6 +853,13 @@ static void test_sampler_zones() {
 }
 
 int main() {
+	extern int chainCheckLeaks();
+	extern int samplerCheckLeaks();
+	if (std::getenv("LEAK_ONLY")) {
+		int fails = chainCheckLeaks();
+		fails += samplerCheckLeaks();
+		return fails ? 1 : 0;
+	}
 	if (std::getenv("SAMPLER_ONLY")) {
 		extern int samplerCheckAll(const char* pluginDir);
 		const char* pluginDir = std::getenv("CHAIN_PLUGIN_DIR");
@@ -968,6 +975,10 @@ int main() {
 		std::printf("%d sampler failure(s)\n", samplerFails);
 		return 1;
 	}
+	extern int chainCheckLeaks();
+	if (chainCheckLeaks()) return 1;
+	extern int samplerCheckLeaks();
+	if (samplerCheckLeaks()) return 1;
 	std::printf("all checks passed\n");
 	return 0;
 }
