@@ -116,10 +116,10 @@ def build(tab_idx, artwork=True, lit=('PLAY',)):
         e.append(f'<rect x="{x:.2f}" y="{ab_y:.2f}" width="{ab_w:.2f}" height="{ab_h:.2f}" rx="3" style="fill: {ACCENT if on else DISP};stroke: {CREAM};stroke-miterlimit: 10"/>')
         e.append(text(lab, x + ab_w / 2, ab_y + ab_h / 2 + 3.2, fill=BG if on else CREAM, size=9))
     line = f'fill: none;stroke: {CREAM};stroke-miterlimit: 10'
-    # Two groups at a 52 px jack pitch. VEL's trim matches the CV trims (28 px).
-    # The gap after that trim, before CV 1, is wider than the gap inside either group.
-    jacks = [('V/OCT', 28.79, None), ('GATE', 80.79, None), ('VEL', 132.79, 160.79),
-             ('CV 1', 204.17, 232.17), ('CV 2', 256.17, 284.17), ('CV 3', 308.17, 336.17)]
+    # Performance jacks share one edge gap. Each CV jack and its trim is a unit,
+    # with a wider gap between those units, and a still wider gap before CV 1.
+    jacks = [('V/OCT', 34.73, None), ('GATE', 67.16, None), ('VEL', 99.59, 127.59),
+             ('CV 1', 177.81, 205.81), ('CV 2', 240.03, 268.03), ('CV 3', 302.24, 330.24)]
     for lab, x, trim in jacks:
         if trim is not None:
             e.append(f'<line x1="{x + 8:.2f}" y1="{CV_Y}" x2="{trim - 4:.2f}" y2="{CV_Y}" style="{line}"/>')
@@ -178,8 +178,8 @@ def spacing_problems(tab_idx):
     for i, lab in enumerate(('A', 'B')):
         x = ab_x0 + i * (22.0 + 4.0)
         add('bank ' + lab, (x, 35.0, x + 22.0, 50.0))
-    upper = [('V/OCT', 28.79, None), ('GATE', 80.79, None), ('VEL', 132.79, 160.79),
-             ('CV 1', 204.17, 232.17), ('CV 2', 256.17, 284.17), ('CV 3', 308.17, 336.17)]
+    upper = [('V/OCT', 34.73, None), ('GATE', 67.16, None), ('VEL', 99.59, 127.59),
+             ('CV 1', 177.81, 205.81), ('CV 2', 240.03, 268.03), ('CV 3', 302.24, 330.24)]
     # Frame stroke, so labels and trims keep a 1 px gap from the border.
     add('frame left', (12.33, 24.8, 12.83, 358.8))
     add('frame right', (347.17, 19.8, 347.67, 358.8))
@@ -222,17 +222,26 @@ if __name__ == '__main__':
         print(fn, 'problems', len(problems))
         for p in problems:
             print('  ', p)
-    left = [28.79, 80.79, 132.79]
-    right = [204.17, 256.17, 308.17]
-    lp = [round(b - a, 2) for a, b in zip(left, left[1:])]
-    rp = [round(b - a, 2) for a, b in zip(right, right[1:])]
     pw, tw = 24.43, 20.0
-    group_edge = (204.17 - pw / 2) - (160.79 + tw / 2)
-    jack_edge = 52.00 - pw
-    center_gap = 204.17 - 132.79
-    print('jack pitch left %s right %s (52 px); jack edge gap %.2f px; VEL-to-CV1 center gap %.2f px; group edge gap %.2f px; play row 2 pitch 64 px' % (lp, rp, jack_edge, center_gap, group_edge))
-    if lp != [52.0, 52.0] or rp != [52.0, 52.0] or center_gap < 68:
-        print('group spacing is not clearly wider')
+    def edge(a_right, b_left):
+        return round(b_left - a_right, 2)
+    voct, gate, vel = 34.73, 67.16, 99.59
+    vel_t, cv = 127.59, [(177.81, 205.81), (240.03, 268.03), (302.24, 330.24)]
+    perf = [edge(voct + pw / 2, gate - pw / 2), edge(gate + pw / 2, vel - pw / 2)]
+    vel_trim = edge(vel + pw / 2, vel_t - tw / 2)
+    group = edge(vel_t + tw / 2, cv[0][0] - pw / 2)
+    pairs = [edge(cv[i][1] + tw / 2, cv[i + 1][0] - pw / 2) for i in range(2)]
+    own = [edge(j + pw / 2, t - tw / 2) for j, t in [(vel, vel_t)] + cv]
+    label_left = round(voct - text_width('V/OCT') / 2, 2)
+    trim_right = round(cv[-1][1] + tw / 2, 2)
+    left_m = round(label_left - 12.83, 2)
+    right_m = round(347.17 - trim_right, 2)
+    print('V/OCT|GATE edge %.2f px; GATE|VEL edge %.2f px' % tuple(perf))
+    print('jack-to-own-trim edges %s px' % own)
+    print('CV pair edges %s px; performance-to-CV edge %.2f px' % (pairs, group))
+    print('left margin %.2f px; right margin %.2f px; play row 2 pitch 64 px' % (left_m, right_m))
+    if perf[0] != perf[1] or min(pairs) < 8 or group < min(pairs) + 10 or abs(left_m - right_m) > 0.2:
+        print('group spacing is uneven')
         bad += 1
     if bad:
         raise SystemExit(1)

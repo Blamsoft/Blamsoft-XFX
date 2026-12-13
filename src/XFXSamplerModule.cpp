@@ -2219,16 +2219,16 @@ struct XFXSamplerWidget : ModuleWidget {
 		auto addOut = [&](float cx, float cy, int id) {
 			addOutput(createOutputCentered<XFXSamplerPort>(Vec(cx, cy), module, id));
 		};
-		addIn(28.79f, 279.3f, XFXSamplerModule::VOCT_INPUT);
-		addIn(80.79f, 279.3f, XFXSamplerModule::GATE_INPUT);
-		addIn(132.79f, 279.3f, XFXSamplerModule::VEL_INPUT);
-		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(160.79f, 279.3f), module, XFXSamplerModule::SAMPLE_VEL));
-		addIn(204.17f, 279.3f, XFXSamplerModule::CV1_INPUT);
-		addIn(256.17f, 279.3f, XFXSamplerModule::CV2_INPUT);
-		addIn(308.17f, 279.3f, XFXSamplerModule::CV3_INPUT);
-		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(232.17f, 279.3f), module, XFXSamplerModule::CV_ATTEN1));
-		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(284.17f, 279.3f), module, XFXSamplerModule::CV_ATTEN2));
-		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(336.17f, 279.3f), module, XFXSamplerModule::CV_ATTEN3));
+		addIn(34.73f, 279.3f, XFXSamplerModule::VOCT_INPUT);
+		addIn(67.16f, 279.3f, XFXSamplerModule::GATE_INPUT);
+		addIn(99.59f, 279.3f, XFXSamplerModule::VEL_INPUT);
+		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(127.59f, 279.3f), module, XFXSamplerModule::SAMPLE_VEL));
+		addIn(177.81f, 279.3f, XFXSamplerModule::CV1_INPUT);
+		addIn(240.03f, 279.3f, XFXSamplerModule::CV2_INPUT);
+		addIn(302.24f, 279.3f, XFXSamplerModule::CV3_INPUT);
+		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(205.81f, 279.3f), module, XFXSamplerModule::CV_ATTEN1));
+		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(268.03f, 279.3f), module, XFXSamplerModule::CV_ATTEN2));
+		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(330.24f, 279.3f), module, XFXSamplerModule::CV_ATTEN3));
 		addIn(38.f, 324.7f, XFXSamplerModule::IN_L_INPUT);
 		addIn(78.f, 324.7f, XFXSamplerModule::IN_R_INPUT);
 		addIn(140.f, 324.7f, XFXSamplerModule::SYNC_INPUT);
