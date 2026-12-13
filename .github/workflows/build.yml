@@ -70,8 +70,33 @@ jobs:
           fi
           ls -lh dist/*.vcvplugin
 
+      - name: Read plugin version
+        run: echo "VER=$(jq -r .version plugin.json)" >> "$GITHUB_ENV"
+
+      - name: Package contents
+        run: |
+          set -eu
+          list() { zstd -dc dist/*.vcvplugin | tar -t; }
+          for f in res/XFXSamplerPanel0.svg res/XFXSamplerPanel1.svg res/XFXSamplerPanel2.svg plugin.json res/XFXChainPanel0.svg; do
+            list | grep -q "$f"
+          done
+
       - uses: actions/upload-artifact@v4
         with:
-          name: Blamsoft-XFX-2.0.0-${{ matrix.arch }}
+          name: Blamsoft-XFX-${{ env.VER }}-${{ matrix.arch }}
           path: dist/*.vcvplugin
           if-no-files-found: error
+
+  harness:
+    name: harness (lin-x64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y build-essential unzip jq zstd
+      - name: Download Rack SDK lin-x64
+        run: |
+          curl -fL -o rack-sdk.zip "https://vcvrack.com/downloads/Rack-SDK-${RACK_SDK_VERSION}-lin-x64.zip"
+          unzip -q rack-sdk.zip
+          test -f Rack-SDK/plugin.mk
+      - name: Build and run the headless checks
+        run: RACK_DIR="$PWD/Rack-SDK" sh tests/run_harness.sh

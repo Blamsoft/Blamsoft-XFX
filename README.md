@@ -10,6 +10,22 @@ The effect code is Blamsoft's own, brought over from Expanse (compressor, EQ, ph
 
 Poly cables on IN L, IN R, SIDE, and the CV inputs are summed to one channel; the module is not polyphonic.
 
+## XFX Sampler
+
+XFX Sampler is the second module in Blamsoft XFX, a 24 HP looper and performance sampler. This branch is an alpha of the Tape engine. It records and plays a shared stereo loop, and it plays that loop on up to 16 voices.
+
+Playback follows the same polyphony as XFX Wave and XFX F-35. The channel count is the wider of the V/OCT input and the PLAY gate, at least 1, and at most 16. Each channel has its own voice, allocated up front. V/OCT uses `60 + 12 * volts`, so 0 V is unity pitch. A per-channel cable uses that channel, and a shorter cable falls back to channel 0, as XFX F-35 does for its frequency CV. The right-click menu can sum the voices to one stereo pair. XFX Wave and XFX F-35 do not have that switch.
+
+Key zones, edited from the right-click menu and stored in the patch, map a key range and a velocity range onto a slice of the loop. Velocity comes from a CV input assigned to Velocity, 0 to 10 V. Pitch tracking is per zone, relative to a root note. The recorder itself stays mono, and polyphonic audio inputs are summed into it.
+
+Product manual: [docs/XFX-Sampler-manual.md](docs/XFX-Sampler-manual.md).
+
+Headless checks, including the Chain checks:
+
+```
+RACK_DIR=/path/to/Rack-SDK sh tests/run_harness.sh
+```
+
 ## Changelog
 
 ### Beta 3
