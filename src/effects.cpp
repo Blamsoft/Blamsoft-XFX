@@ -65,15 +65,6 @@ effects_t::effects_t(data_t const *const properties_init, routing_t *const routi
 
 effects_t::~effects_t() = default;
 
-template <typename Fx>
-static float4x32 guardEffect(float4x32 y, Fx* fx) {
-    if (!xfxFinite(y[0]) || !xfxFinite(y[1])) {
-        fx->reset();
-        return zeros;
-    }
-    return y;
-}
-
 void effects_t::reset(void) {
     delay_1->reset();
     reverb_1->reset();
@@ -92,7 +83,7 @@ void effects_t::reset(void) {
 }
 
 float4x32 effects_t::tick(float4x32 input, float4x32 sidechain, bool sidechain_connected) {
-    if (!xfxFinite(input[0]) || !xfxFinite(input[1]) || my_fabs(input[0]) > 2e-8 || my_fabs(input[1]) > 2e-8) {
+    if (my_fabs(input[0]) > 2e-8 || my_fabs(input[1]) > 2e-8) {
         silence_counter = 0;
     }
     float4x32 output = input;
@@ -171,50 +162,50 @@ float4x32 effects_t::tick(float4x32 input, float4x32 sidechain, bool sidechain_c
         if (cur_effects_1 == true) {
             for (int slot = 0; slot < 7; slot++) {
                 if (fx_dist_slot_prev == slot) {
-                    output = guardEffect(distortion_1->tick(fx_dist_enable_prev, output), distortion_1.get());
+                    output = distortion_1->tick(fx_dist_enable_prev, output);
                 }
                 if (fx_phaser_slot_prev == slot) {
-                    output = guardEffect(phaser_1->tick(fx_phaser_enable_prev, output), phaser_1.get());
+                    output = phaser_1->tick(fx_phaser_enable_prev, output);
                 }
                 if (fx_delay_slot_prev == slot) {
-                    output = guardEffect(delay_1->tick(fx_delay_enable_prev, output), delay_1.get());
+                    output = delay_1->tick(fx_delay_enable_prev, output);
                 }
                 if (fx_eq_slot_prev == slot) {
-                    output = guardEffect(eq_1->tick(fx_eq_enable_prev, output), eq_1.get());
+                    output = eq_1->tick(fx_eq_enable_prev, output);
                 }
                 if (fx_comp_slot_prev == slot) {
-                    output = guardEffect(compressor_1->tick(fx_comp_enable_prev, output, sidechain, sidechain_connected), compressor_1.get());
+                    output = compressor_1->tick(fx_comp_enable_prev, output, sidechain, sidechain_connected);
                 }
                 if (fx_reverb_slot_prev == slot) {
-                    output = guardEffect(reverb_1->tick(fx_reverb_enable_prev, output), reverb_1.get());
+                    output = reverb_1->tick(fx_reverb_enable_prev, output);
                 }
                     if (fx_chorus_slot_prev == slot) {
-                        output = guardEffect(chorus_1->tick(fx_chorus_enable_prev, output), chorus_1.get());
+                        output = chorus_1->tick(fx_chorus_enable_prev, output);
                     }
             }
         }
         else {
            for (int slot = 0; slot < 7; slot++) {
                 if (fx_dist_slot_prev == slot) {
-                    output = guardEffect(distortion_2->tick(fx_dist_enable_prev, output), distortion_2.get());
+                    output = distortion_2->tick(fx_dist_enable_prev, output);
                 }
                 if (fx_phaser_slot_prev == slot) {
-                    output = guardEffect(phaser_2->tick(fx_phaser_enable_prev, output), phaser_2.get());
+                    output = phaser_2->tick(fx_phaser_enable_prev, output);
                 }
                 if (fx_delay_slot_prev == slot) {
-                    output = guardEffect(delay_2->tick(fx_delay_enable_prev, output), delay_2.get());
+                    output = delay_2->tick(fx_delay_enable_prev, output);
                 }
                 if (fx_eq_slot_prev == slot) {
-                    output = guardEffect(eq_2->tick(fx_eq_enable_prev, output), eq_2.get());
+                    output = eq_2->tick(fx_eq_enable_prev, output);
                 }
                 if (fx_comp_slot_prev == slot) {
-                    output = guardEffect(compressor_2->tick(fx_comp_enable_prev, output, sidechain, sidechain_connected), compressor_2.get());
+                    output = compressor_2->tick(fx_comp_enable_prev, output, sidechain, sidechain_connected);
                 }
                 if (fx_reverb_slot_prev == slot) {
-                    output = guardEffect(reverb_2->tick(fx_reverb_enable_prev, output), reverb_2.get());
+                    output = reverb_2->tick(fx_reverb_enable_prev, output);
                 }
                     if (fx_chorus_slot_prev == slot) {
-                        output = guardEffect(chorus_2->tick(fx_chorus_enable_prev, output), chorus_2.get());
+                        output = chorus_2->tick(fx_chorus_enable_prev, output);
                     }
             }
         }
@@ -225,50 +216,50 @@ float4x32 effects_t::tick(float4x32 input, float4x32 sidechain, bool sidechain_c
             if (cur_effects_1 == false) {
                 for (int slot = 0; slot < 7; slot++) {
                     if (fx_dist_slot_fade == slot) {
-                        output_fade = guardEffect(distortion_1->tick(fx_dist_enable_fade, output_fade), distortion_1.get());
+                        output_fade = distortion_1->tick(fx_dist_enable_fade, output_fade);
                     }
                     if (fx_phaser_slot_fade == slot) {
-                        output_fade = guardEffect(phaser_1->tick(fx_phaser_enable_fade, output_fade), phaser_1.get());
+                        output_fade = phaser_1->tick(fx_phaser_enable_fade, output_fade);
                     }
                     if (fx_delay_slot_fade == slot) {
-                        output_fade = guardEffect(delay_1->tick(fx_delay_enable_fade, output_fade), delay_1.get());
+                        output_fade = delay_1->tick(fx_delay_enable_fade, output_fade);
                     }
                     if (fx_eq_slot_fade == slot) {
-                        output_fade = guardEffect(eq_1->tick(fx_eq_enable_fade, output_fade), eq_1.get());
+                        output_fade = eq_1->tick(fx_eq_enable_fade, output_fade);
                     }
                     if (fx_comp_slot_fade == slot) {
-                        output_fade = guardEffect(compressor_1->tick(fx_comp_enable_fade, output_fade, sidechain, sidechain_connected), compressor_1.get());
+                        output_fade = compressor_1->tick(fx_comp_enable_fade, output_fade, sidechain, sidechain_connected);
                     }
                     if (fx_reverb_slot_fade == slot) {
-                        output_fade = guardEffect(reverb_1->tick(fx_reverb_enable_fade, output_fade), reverb_1.get());
+                        output_fade = reverb_1->tick(fx_reverb_enable_fade, output_fade);
                     }
                         if (fx_chorus_slot_fade == slot) {
-                            output_fade = guardEffect(chorus_1->tick(fx_chorus_enable_fade, output_fade), chorus_1.get());
+                            output_fade = chorus_1->tick(fx_chorus_enable_fade, output_fade);
                         }
                 }
             }
             else {
                 for (int slot = 0; slot < 7; slot++) {
                     if (fx_dist_slot_fade == slot) {
-                        output_fade = guardEffect(distortion_2->tick(fx_dist_enable_fade, output_fade), distortion_2.get());
+                        output_fade = distortion_2->tick(fx_dist_enable_fade, output_fade);
                     }
                     if (fx_phaser_slot_fade == slot) {
-                        output_fade = guardEffect(phaser_2->tick(fx_phaser_enable_fade, output_fade), phaser_2.get());
+                        output_fade = phaser_2->tick(fx_phaser_enable_fade, output_fade);
                     }
                     if (fx_delay_slot_fade == slot) {
-                        output_fade = guardEffect(delay_2->tick(fx_delay_enable_fade, output_fade), delay_2.get());
+                        output_fade = delay_2->tick(fx_delay_enable_fade, output_fade);
                     }
                     if (fx_eq_slot_fade == slot) {
-                        output_fade = guardEffect(eq_2->tick(fx_eq_enable_fade, output_fade), eq_2.get());
+                        output_fade = eq_2->tick(fx_eq_enable_fade, output_fade);
                     }
                     if (fx_comp_slot_fade  == slot) {
-                        output_fade = guardEffect(compressor_2->tick(fx_comp_enable_fade, output_fade, sidechain, sidechain_connected), compressor_2.get());
+                        output_fade = compressor_2->tick(fx_comp_enable_fade, output_fade, sidechain, sidechain_connected);
                     }
                     if (fx_reverb_slot_fade == slot) {
-                        output_fade = guardEffect(reverb_2->tick(fx_reverb_enable_fade, output_fade), reverb_2.get());
+                        output_fade = reverb_2->tick(fx_reverb_enable_fade, output_fade);
                     }
                         if (fx_chorus_slot_fade == slot) {
-                            output_fade = guardEffect(chorus_2->tick(fx_chorus_enable_fade, output_fade), chorus_2.get());
+                            output_fade = chorus_2->tick(fx_chorus_enable_fade, output_fade);
                         }
                 }
             }
@@ -285,9 +276,5 @@ float4x32 effects_t::tick(float4x32 input, float4x32 sidechain, bool sidechain_c
     }
     if (output[0] != 0.f && my_fabs(output[0]) < 1e-15f) output[0] = 0.f;
     if (output[1] != 0.f && my_fabs(output[1]) < 1e-15f) output[1] = 0.f;
-    if (!xfxFinite(output[0]) || !xfxFinite(output[1])) {
-        reset();
-        output = zeros;
-    }
     return output;
 }

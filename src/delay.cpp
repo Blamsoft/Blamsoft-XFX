@@ -180,9 +180,12 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
 				delay_mix_value = 1.0f;
 			}
 
-			iir_new = 0.01f/(properties->oversampling+1);
+			{
+				float os = (float)(properties->oversampling + 1);
+				iir_new = xfxSmooth(100.f * os, (float)INTERNAL_SAMPLE_RATE);
+				iir_new_time = xfxSmooth(1000.f * os, (float)INTERNAL_SAMPLE_RATE);
+			}
 			iir_old = 1.0f - iir_new;
-			iir_new_time = 0.001f/(properties->oversampling+1);
 			iir_old_time = 1.0f - iir_new_time;
 		}
 		else {
@@ -208,13 +211,13 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
             properties->fx_delay_mode == FX_DELAY_MODE_REVERSE_50PERCENT_SPREAD ||
             properties->fx_delay_mode == FX_DELAY_MODE_REVERSE_75PERCENT_SPREAD ||
             properties->fx_delay_mode == FX_DELAY_MODE_REVERSE_100PERCENT_SPREAD) {
-            if (l_rev_crossfade_counter == 0.0 && r_rev_delay_offset > 2*DELAY_REV_CROSSFADE_SAMPLES) {
+            if (l_rev_crossfade_counter == 0.0 && r_rev_delay_offset > 2*delayRevFadeSamples()) {
                 bool equal = my_fabs(*(int*)&l_delay_time_filtered - *(int*)&r_delay_time_filtered) < 1000;
                 if (equal && rev_time_match == false) {
                     l_delay_time_filtered = r_delay_time_filtered;
                     l_rev_delay_offset_cf = l_rev_delay_offset;
                     l_rev_delay_offset = r_rev_delay_offset;
-                    l_rev_crossfade_counter = DELAY_REV_CROSSFADE_SAMPLES;
+                    l_rev_crossfade_counter = delayRevFadeSamples();
                     rev_time_match = true;
                 }
                 else if (equal) {
@@ -226,7 +229,7 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
                     l_delay_time_filtered = r_delay_time_filtered;
                     l_rev_delay_offset_cf = l_rev_delay_offset;
                     l_rev_delay_offset = r_rev_delay_offset;
-                    l_rev_crossfade_counter = DELAY_REV_CROSSFADE_SAMPLES;
+                    l_rev_crossfade_counter = delayRevFadeSamples();
                 }
                 delay_mod_amt_with_mod_filtered_prev = properties->fx_delay_mod_amt_with_mod_filtered;
             }
@@ -304,15 +307,15 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
             if (l_rev_delay_offset < 0.0) {
                 l_rev_delay_offset_cf = l_rev_delay_offset;
                 l_rev_delay_offset += delay_l;
-                l_rev_crossfade_counter = DELAY_REV_CROSSFADE_SAMPLES;
+                l_rev_crossfade_counter = delayRevFadeSamples();
             }
             if (r_rev_delay_offset < 0.0) {
                 r_rev_delay_offset_cf = r_rev_delay_offset;
                 r_rev_delay_offset += delay_r;
-                r_rev_crossfade_counter = DELAY_REV_CROSSFADE_SAMPLES;
+                r_rev_crossfade_counter = delayRevFadeSamples();
             }
             if (l_rev_crossfade_counter > 0) {
-                TJBox_Float32 cross_fader = l_rev_crossfade_counter/DELAY_REV_CROSSFADE_SAMPLES;
+                TJBox_Float32 cross_fader = l_rev_crossfade_counter/delayRevFadeSamples();
                 l_delayed = (1.0f - cross_fader)*delay_line_l->delayed(delay_l-l_rev_delay_offset) + cross_fader*delay_line_l->delayed(delay_l-l_rev_delay_offset_cf);
                 l_rev_crossfade_counter -= 1.0f;
             }
@@ -320,7 +323,7 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
                 l_delayed = delay_line_l->delayed(delay_l-l_rev_delay_offset);
             }
             if (r_rev_crossfade_counter > 0) {
-                TJBox_Float32 cross_fader = r_rev_crossfade_counter/DELAY_REV_CROSSFADE_SAMPLES;
+                TJBox_Float32 cross_fader = r_rev_crossfade_counter/delayRevFadeSamples();
                 r_delayed = (1.0f - cross_fader)*delay_line_r->delayed(delay_r-r_rev_delay_offset) + cross_fader*delay_line_r->delayed(delay_r-r_rev_delay_offset_cf);
                 r_rev_crossfade_counter -= 1.0f;
             }

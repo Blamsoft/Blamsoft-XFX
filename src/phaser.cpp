@@ -20,6 +20,29 @@ phaser_lfo_t::~phaser_lfo_t() {
     delete my_rand;
 }
 
+static float phaserMidiHz(float hz) {
+    if (!(hz > 1.f)) hz = 1.f;
+    return 69.0f + 12.0f*log10f(hz/440.0f)/0.30102999566398119521373889472449f;
+}
+
+// Stage tops were chosen for 48 kHz (up to 16 kHz, and stage 6 at Nyquist).
+// At 24 kHz those sit past the tan pole. Keep each sweep inside 0.45*fs.
+static void phaserApfRange(float fs, float* mn, float* mx) {
+    if (!(fs > 1.f)) fs = 48000.f;
+    float cap = 0.45f * fs;
+    static const float kMin[6] = {16.f, 33.f, 48.f, 98.f, 160.f, 260.f};
+    static const float kMax[6] = {1600.f, 3300.f, 4800.f, 9800.f, 16000.f, 1.0e9f};
+    for (int i = 0; i < 6; i++) {
+        float lo = kMin[i];
+        float hi = kMax[i];
+        if (lo > cap) lo = cap;
+        if (hi > cap) hi = cap;
+        if (hi < lo) hi = lo;
+        mn[i] = phaserMidiHz(lo);
+        mx[i] = phaserMidiHz(hi);
+    }
+}
+
 phaser_t::phaser_t(data_t const *const properties_init, routing_t *const routing_init) : properties(properties_init), routing(routing_init) {
     my_counter = 0;
     lfo_sample_left = 0.0;
@@ -36,20 +59,7 @@ phaser_t::phaser_t(data_t const *const properties_init, routing_t *const routing
     }
     lfo = new phaser_lfo_t();
     feedback_sample = zeros;
-    // minimum cutoff midi_nums
-    apf_midi_nums_min[0] = 69.0f + 12.0f*log10f(16 /440.0f)/0.30102999566398119521373889472449f;
-    apf_midi_nums_min[1] = 69.0f + 12.0f*log10f(33 /440.0f)/0.30102999566398119521373889472449f;
-    apf_midi_nums_min[2] = 69.0f + 12.0f*log10f(48 /440.0f)/0.30102999566398119521373889472449f;
-    apf_midi_nums_min[3] = 69.0f + 12.0f*log10f(98 /440.0f)/0.30102999566398119521373889472449f;
-    apf_midi_nums_min[4] = 69.0f + 12.0f*log10f(160/440.0f)/0.30102999566398119521373889472449f;
-    apf_midi_nums_min[5] = 69.0f + 12.0f*log10f(260/440.0f)/0.30102999566398119521373889472449f;
-    // maximum cutoff midi_nums
-    apf_midi_nums_max[0] = 69.0f + 12.0f*log10f(1600 /440.0f)/0.30102999566398119521373889472449f;
-    apf_midi_nums_max[1] = 69.0f + 12.0f*log10f(3300 /440.0f)/0.30102999566398119521373889472449f;
-    apf_midi_nums_max[2] = 69.0f + 12.0f*log10f(4800 /440.0f)/0.30102999566398119521373889472449f;
-    apf_midi_nums_max[3] = 69.0f + 12.0f*log10f(9800 /440.0f)/0.30102999566398119521373889472449f;
-    apf_midi_nums_max[4] = 69.0f + 12.0f*log10f(16000/440.0f)/0.30102999566398119521373889472449f;
-    apf_midi_nums_max[5] = 69.0f + 12.0f*log10f(0.5f*INTERNAL_SAMPLE_RATE/440.0f)/0.30102999566398119521373889472449f;
+    phaserApfRange((float)INTERNAL_SAMPLE_RATE, apf_midi_nums_min, apf_midi_nums_max);
     // Oversampling
     //in_samples = new circular_buffer_t();
     //up_samples = new circular_buffer_t();
@@ -98,23 +108,17 @@ float4x32 phaser_t::tick(int enable, float4x32 input) {
     float4x32 output = input;
     if (enable) {
         // A non-finite input or feedback sample latches in the allpasses. Drop it and clear.
-        if (!xfxFinite(input[0]) || !xfxFinite(input[1])
-            || !xfxFinite(feedback_sample[0]) || !xfxFinite(feedback_sample[1])) {
-            reset();
-            input = zeros;
-            output = zeros;
-        }
         //int oversample_factor = 1;
         if (my_counter % PHASER_UPDATE_DIVIDER == 0) {
             my_counter = 0;
-            apf_midi_nums_max[5] = 69.0f + 12.0f*log10f(0.5f*INTERNAL_SAMPLE_RATE/440.0f)/0.30102999566398119521373889472449f;
+            phaserApfRange((float)INTERNAL_SAMPLE_RATE, apf_midi_nums_min, apf_midi_nums_max);
             TJBox_Float32 lfo_freq;
             if (properties->fx_phaser_free) {
                 lfo_freq = properties->fx_phaser_rate_hz;
             }
             else {
             float tempo = properties->tempo;
-            if (!xfxFinite(tempo) || !(tempo > 1e-3f)) tempo = 1e-3f;
+            if (!(tempo > 1e-3f)) tempo = 1e-3f;
             lfo_freq = tempo/60.f/4.f;
             switch (properties->fx_phaser_rate) {
                 case FX_PHASER_RATE_32_4 :
@@ -186,7 +190,7 @@ float4x32 phaser_t::tick(int enable, float4x32 input) {
             }
             }
             lfo_freq *= fastpow2((127.0f/24)*routing->destination_phaser_rate_value(routing->cur_voice));
-            if (!xfxFinite(lfo_freq) || !(lfo_freq > 1e-4f)) lfo_freq = 1e-4f;
+            if (!(lfo_freq > 1e-4f)) lfo_freq = 1e-4f;
             // Glide between division (or free) rates. A hard jump clicks the sweep.
             if (!(lfo_freq_smooth > 0.f))
                 lfo_freq_smooth = lfo_freq;
@@ -197,13 +201,13 @@ float4x32 phaser_t::tick(int enable, float4x32 input) {
             bool gliding = fabsf(lfo_freq_smooth - lfo_freq) > 0.02f * lfo_freq;
             TJBox_Float32 beat = properties->play_pos/4/240/16;
             float tempoPhase = properties->tempo;
-            if (!xfxFinite(tempoPhase) || !(tempoPhase > 1e-3f)) tempoPhase = 1e-3f;
+            if (!(tempoPhase > 1e-3f)) tempoPhase = 1e-3f;
             float lfoPhase = lfo_freq;
-            if (!xfxFinite(lfoPhase) || !(lfoPhase > 1e-4f)) lfoPhase = 1e-4f;
+            if (!(lfoPhase > 1e-4f)) lfoPhase = 1e-4f;
             TJBox_Float32 divider = tempoPhase/60.f/lfoPhase;
-            if (!xfxFinite(divider) || !(divider > 1e-6f)) divider = 1.f;
+            if (!(divider > 1e-6f)) divider = 1.f;
             TJBox_Float32 x = fmodf(beat, divider)/divider;
-            if (!xfxFinite(x)) x = 0.f;
+            if (!(x >= 0.f) || !(x <= 1.f)) x = 0.f;
             if (properties->fx_phaser_free || gliding || routing->destination_phaser_rate_connected() || properties->fx_phaser_num_stages_value > 6) {
                 lfo->tick(INTERNAL_SAMPLE_RATE, PHASER_UPDATE_DIVIDER*lfo_freq_smooth);
             }
@@ -451,10 +455,6 @@ float4x32 phaser_t::tick(int enable, float4x32 input) {
             float4x32 mix_vec = {0.01f*properties->fx_phaser_mix_with_mod_value, 0.01f*properties->fx_phaser_mix_with_mod_value, 0.0, 0.0};
             output = (ones - mix_vec)*input + mix_vec*wet;
         }
-    }
-    if (!xfxFinite(output[0]) || !xfxFinite(output[1])) {
-        reset();
-        output = zeros;
     }
     return output;
 }

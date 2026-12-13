@@ -107,8 +107,12 @@ float4x32 compressor_t::tick(int enable, float4x32 input, float4x32 sidechain, b
             if (m_fAttackTimeParam < 1e-12f) {
                 m_fAttackTimeParam = 1e-12f;
             }
-            m_fAttackAmount = expf(log(0.368f)/(m_fAttackTimeParam*INTERNAL_SAMPLE_RATE));
-            m_fRMS_Attack_a1Coeff = expf(-1.0f/(m_fAttackTimeParam*INTERNAL_SAMPLE_RATE));
+            {
+                float sr = (float)INTERNAL_SAMPLE_RATE;
+                if (!(sr > 1.f)) sr = 48000.f;
+                m_fAttackAmount = expf(log(0.368f)/(m_fAttackTimeParam*sr));
+                m_fRMS_Attack_a1Coeff = expf(-1.0f/(m_fAttackTimeParam*sr));
+            }
             fx_comp_attack_value_prev = properties->fx_comp_attack_with_mod_value;
         }
 
@@ -118,8 +122,12 @@ float4x32 compressor_t::tick(int enable, float4x32 input, float4x32 sidechain, b
             if (m_fReleaseTimeParam < 1e-12f) {
                 m_fReleaseTimeParam = 1e-12f;
             }
-            m_fReleaseAmount = expf(log(0.01f)/(m_fReleaseTimeParam*INTERNAL_SAMPLE_RATE));
-            m_fRMS_Release_a1Coeff = expf(-1.0f/(m_fReleaseTimeParam*INTERNAL_SAMPLE_RATE));
+            {
+                float sr = (float)INTERNAL_SAMPLE_RATE;
+                if (!(sr > 1.f)) sr = 48000.f;
+                m_fReleaseAmount = expf(log(0.01f)/(m_fReleaseTimeParam*sr));
+                m_fRMS_Release_a1Coeff = expf(-1.0f/(m_fReleaseTimeParam*sr));
+            }
             fx_comp_release_value_prev = properties->fx_comp_release_with_mod_value;
         }
         

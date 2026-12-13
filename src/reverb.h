@@ -233,11 +233,13 @@ class mydsp {
 		for (int i=0; i<3; i++) fRec7[i] = 0;
 	}
 	inline void init(int samplingFreq) {
+		if (samplingFreq < 1) samplingFreq = 48000;
 		//classInit(samplingFreq);
 		instanceInit(samplingFreq);
 	}
 	inline void compute (int count, FAUSTFLOAT** input, FAUSTFLOAT** output) {
-		float 	fSlow0 = (1.0f / tan_lookup((fConst1 * float(fslider0))));
+		float 	xoverHz = xfxCutoffHz(float(fslider0), (float)(iConst0 > 0 ? iConst0 : 48000));
+		float 	fSlow0 = (1.0f / tan_lookup((fConst1 * xoverHz)));
 		float 	fSlow1 = (1 + fSlow0);
 		float 	fSlow2 = (1.0f / fSlow1);
 		float 	fSlow3 = (0 - ((1 - fSlow0) / fSlow1));
@@ -247,7 +249,8 @@ class mydsp {
 		float 	fSlow7 = ((expf((fConst3 / fSlow6)) / fSlow5) - 1);
 		float 	fSlow8 = faustpower<2>(fSlow5);
 		float 	fSlow9 = (1.0f - fSlow8);
-		float 	fSlow10 = cosf((fConst4 * float(fslider3)));
+		float 	dampHz = xfxCutoffHz(float(fslider3), (float)(iConst0 > 0 ? iConst0 : 48000));
+		float 	fSlow10 = cosf((fConst4 * dampHz));
 		float 	fSlow11 = (1.0f - (fSlow10 * fSlow8));
 		float 	fSlow12 = (fSlow11 / fSlow9);
 		float 	fSlow13 = sqrtf(max((float)0, ((faustpower<2>(fSlow11) / faustpower<2>(fSlow9)) - 1.0f)));

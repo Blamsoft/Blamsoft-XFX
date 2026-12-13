@@ -78,7 +78,10 @@ float4x32 reverb_t::tick(int enable, float4x32 samples) {
 	if ((enable && !reverb_enable_prev) || (INTERNAL_SAMPLE_RATE != system_sample_rate_prev)) {
 		zita_rev1_stereo->init(INTERNAL_SAMPLE_RATE);
 		wetLpL = wetLpR = 0.f;
-		wetLpA = 1.f - expf(-2.f * 3.14159265f * 10000.f / (float)INTERNAL_SAMPLE_RATE);
+		{
+			float lpHz = xfxCutoffHz(10000.f, (float)INTERNAL_SAMPLE_RATE);
+			wetLpA = 1.f - expf(-2.f * 3.14159265f * lpHz / (float)INTERNAL_SAMPLE_RATE);
+		}
 	}
 	reverb_enable_prev = enable != 0;
 	system_sample_rate_prev = INTERNAL_SAMPLE_RATE;
@@ -126,7 +129,7 @@ float4x32 reverb_t::tick(int enable, float4x32 samples) {
                 reverb_mix_value = 1.0f;
             }
 
-            iir_new = 0.01f/(properties->oversampling+1);
+            iir_new = xfxSmooth(100.f * (float)(properties->oversampling + 1), (float)INTERNAL_SAMPLE_RATE);
             iir_old = 1.0f - iir_new;
 
         }

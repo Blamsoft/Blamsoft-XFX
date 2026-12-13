@@ -130,6 +130,10 @@ public:
                        TJBox_Float32 mid_gain, TJBox_Float32 mid_freq,
                        TJBox_Float32 mid_q) {
         int fs = system_sample_rate;
+        if (fs < 1) fs = 48000;
+        high_freq = xfxCutoffHz(high_freq, (float)fs);
+        low_freq = xfxCutoffHz(low_freq, (float)fs);
+        mid_freq = xfxCutoffHz(mid_freq, (float)fs);
         TJBox_Float32 pi = PI;
         float4x32 hi_shelf_output;
         float4x32 lo_shelf_output;
