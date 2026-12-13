@@ -57,7 +57,7 @@ def frame():
     r = f'<path d="M{220.41 + DX:.2f},19.8H{W - 12.33:.2f}a5,5,0,0,1,5,5v{329 + LOGO_DY:.2f}a5,5,0,0,1-5,5H{215.73 + DX:.2f}" style="{st}"/>'
     return l + r
 
-TABS = ['LOOP', 'PLAY', 'GRAIN']
+TABS = ['PLAY', 'LOOP', 'GRAIN']
 KNOBS = {
     'LOOP':  [['INPUT', 'FEEDBACK', 'FADE', 'THRESHOLD', 'MIX'], ['QUANTIZE', 'BARS', 'REC MODE']],
     'PLAY':  [['MODE', 'START', 'LENGTH', 'ROOT', 'PITCH'], ['ATTACK', 'RELEASE', 'VEL', 'SPEED', 'GLIDE']],

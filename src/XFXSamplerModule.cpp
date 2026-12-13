@@ -315,7 +315,7 @@ struct XFXSamplerModule : Module {
 		configOutput(OUT_R_OUTPUT, "Right");
 		configOutput(TRIG_OUTPUT, "Trigger");
 
-		tab = 1;
+		tab = 0;
 		shownTab = -1;
 		sumMono = false;
 		zoneCount = 0;
@@ -422,7 +422,7 @@ struct XFXSamplerModule : Module {
 	void onReset(const ResetEvent& e) override {
 		if (APP && APP->engine)
 			Module::onReset(e);
-		tab = 1;
+		tab = 0;
 		sumMono = false;
 		zoneCount = 0;
 		gateStopsAtEnd = false;
@@ -1707,8 +1707,8 @@ struct XFXSamplerPort : SvgPort {
 };
 
 static const char* kTabTips[] = {
-	"Loop",
 	"Play",
+	"Loop",
 	"Grain"
 };
 
@@ -1952,24 +1952,24 @@ struct WaveDisplay : Widget {
 
 struct KnobSpot { int param; int tab; float cx, cy; };
 static const KnobSpot kSamplerKnobs[] = {
-	{XFXSamplerModule::LOOP_INPUT, 0, 52.f, 131.06f},
-	{XFXSamplerModule::LOOP_FEEDBACK, 0, 116.f, 131.06f},
-	{XFXSamplerModule::LOOP_FADE, 0, 180.f, 131.06f},
-	{XFXSamplerModule::LOOP_THRESHOLD, 0, 244.f, 131.06f},
-	{XFXSamplerModule::LOOP_MIX, 0, 308.f, 131.06f},
-	{XFXSamplerModule::LOOP_QUANTIZE, 0, 116.f, 175.26f},
-	{XFXSamplerModule::LOOP_BARS, 0, 180.f, 175.26f},
-	{XFXSamplerModule::LOOP_REC_MODE, 0, 244.f, 175.26f},
-	{XFXSamplerModule::PLAY_MODE, 1, 52.f, 131.06f},
-	{XFXSamplerModule::PLAY_START, 1, 116.f, 131.06f},
-	{XFXSamplerModule::PLAY_LENGTH, 1, 180.f, 131.06f},
-	{XFXSamplerModule::PLAY_ROOT, 1, 244.f, 131.06f},
-	{XFXSamplerModule::PLAY_PITCH, 1, 308.f, 131.06f},
-	{XFXSamplerModule::SAMPLE_ATTACK, 1, 52.f, 175.26f},
-	{XFXSamplerModule::SAMPLE_RELEASE, 1, 116.f, 175.26f},
-	{XFXSamplerModule::SAMPLE_VEL, 1, 180.f, 175.26f},
-	{XFXSamplerModule::PLAY_SPEED, 1, 244.f, 175.26f},
-	{XFXSamplerModule::PLAY_GLIDE, 1, 308.f, 175.26f},
+	{XFXSamplerModule::PLAY_MODE, 0, 52.f, 131.06f},
+	{XFXSamplerModule::PLAY_START, 0, 116.f, 131.06f},
+	{XFXSamplerModule::PLAY_LENGTH, 0, 180.f, 131.06f},
+	{XFXSamplerModule::PLAY_ROOT, 0, 244.f, 131.06f},
+	{XFXSamplerModule::PLAY_PITCH, 0, 308.f, 131.06f},
+	{XFXSamplerModule::SAMPLE_ATTACK, 0, 52.f, 175.26f},
+	{XFXSamplerModule::SAMPLE_RELEASE, 0, 116.f, 175.26f},
+	{XFXSamplerModule::SAMPLE_VEL, 0, 180.f, 175.26f},
+	{XFXSamplerModule::PLAY_SPEED, 0, 244.f, 175.26f},
+	{XFXSamplerModule::PLAY_GLIDE, 0, 308.f, 175.26f},
+	{XFXSamplerModule::LOOP_INPUT, 1, 52.f, 131.06f},
+	{XFXSamplerModule::LOOP_FEEDBACK, 1, 116.f, 131.06f},
+	{XFXSamplerModule::LOOP_FADE, 1, 180.f, 131.06f},
+	{XFXSamplerModule::LOOP_THRESHOLD, 1, 244.f, 131.06f},
+	{XFXSamplerModule::LOOP_MIX, 1, 308.f, 131.06f},
+	{XFXSamplerModule::LOOP_QUANTIZE, 1, 116.f, 175.26f},
+	{XFXSamplerModule::LOOP_BARS, 1, 180.f, 175.26f},
+	{XFXSamplerModule::LOOP_REC_MODE, 1, 244.f, 175.26f},
 	{XFXSamplerModule::PLAY_SLICES, -1, 0.f, 0.f},
 	{XFXSamplerModule::PLAY_SLICE, -1, 0.f, 0.f},
 	{XFXSamplerModule::PLAY_DIRECTION, -1, 0.f, 0.f},
@@ -3051,6 +3051,7 @@ int samplerCheckAll(const char* pluginDir) {
 
 	{
 		XFXSamplerModule* fresh = new XFXSamplerModule;
+		fails += samplerFail(fresh->tab == 0, "new module opens on the PLAY tab");
 		fails += samplerFail(fresh->params[XFXSamplerModule::PLAY_MODE].getValue() > 1.5f, "new module defaults to one-shot");
 		fails += samplerFail(fresh->cvAssign[0] == kTargetVelocity, "new module assigns CV1 to velocity");
 		fails += samplerFail(XFXSamplerModule::GATE_INPUT == 0 && XFXSamplerModule::VOCT_INPUT == 1, "gate and v/oct lead the input ids");

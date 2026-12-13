@@ -2,7 +2,7 @@
 
 XFX Sampler is a 24 HP sampler in the Blamsoft XFX plugin. The module slug is Sampler. It plays one-shot and gated notes from a keyboard, and it can still loop. One shared recorder fills two stereo buffers, A and B. Up to 16 voices play the active buffer.
 
-The panel is 360 by 380 pixels. LOOP, PLAY, and GRAIN are the three tabs. The function strip is REC, PLAY, ODUB, LOAD, CROP, REV, UNDO, and SWAP. A function fires on mouse press. Right-click UNDO to redo. LOAD opens a WAV into the active buffer, and dropping a WAV on the module does the same. CROP commits the Start to End window as the buffer, then resets Start to 0 percent and Length to 100 percent.
+The panel is 360 by 380 pixels. PLAY, LOOP, and GRAIN are the three tabs, top to bottom. The function strip is REC, PLAY, ODUB, LOAD, CROP, REV, UNDO, and SWAP. A function fires on mouse press. Right-click UNDO to redo. LOAD opens a WAV into the active buffer, and dropping a WAV on the module does the same. CROP commits the Start to End window as the buffer, then resets Start to 0 percent and Length to 100 percent.
 
 The PLAY tab is MODE, START, LENGTH, ROOT, and PITCH, then ATTACK, RELEASE, VEL, SPEED, and GLIDE. ENGINE sits on the GRAIN tab. Slices, Slice, Direction, Multiply, and Divide are on the right-click Playback menu. Insert stays a CV target. A new module opens on PLAY, in ONE-SHOT, with CV 1 assigned to Velocity. This alpha does not load cables or play mode from an older Sampler patch.
 
