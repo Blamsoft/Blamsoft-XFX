@@ -994,6 +994,87 @@ static void test_spread_dc() {
 	if (std::fabs(distMean) > 0.02) fail("distortion DC");
 }
 
+static void poisonOne(const char* name, int which, bool phaserTempoZero) {
+	INTERNAL_SAMPLE_RATE = 48000;
+	Run r;
+	r.silence_all();
+	r.props.fx_comp_slot = r.props.fx_eq_slot = r.props.fx_chorus_slot = -1;
+	r.props.fx_phaser_slot = r.props.fx_dist_slot = r.props.fx_delay_slot = r.props.fx_reverb_slot = -1;
+	r.props.fx_comp_mix_with_mod = 1.f;
+	r.props.fx_eq_mix_with_mod = 1.f;
+	r.props.fx_chorus_mix = 1.f;
+	r.props.fx_phaser_mix_with_mod = 1.f;
+	r.props.fx_dist_mix_with_mod = 1.f;
+	r.props.fx_delay_mix_with_mod = 0.6f;
+	r.props.fx_reverb_mix_with_mod = 0.7f;
+	r.props.fx_dist_amount_1_with_mod = 0.8f;
+	r.props.fx_dist_balance_with_mod = 0.f;
+	r.props.fx_comp_threshold_with_mod = 0.25f;
+	r.props.fx_comp_ratio_with_mod = 0.7f;
+	r.props.fx_delay_feedback_with_mod = 0.45f;
+	r.props.fx_delay_free = 1;
+	r.props.fx_delay_left_free = 0.08f;
+	r.props.fx_delay_right_free = 0.11f;
+	r.props.fx_phaser_feedback_with_mod = 0.8f;
+	r.props.fx_chorus_depth = 0.6f;
+	r.props.fx_eq_mid_gain_with_mod = 0.8f;
+	switch (which) {
+		case 0: r.props.fx_comp_enable = 1; r.props.fx_comp_slot = 0; break;
+		case 1: r.props.fx_eq_enable = 1; r.props.fx_eq_slot = 0; break;
+		case 2: r.props.fx_chorus_enable = 1; r.props.fx_chorus_slot = 0; break;
+		case 3: r.props.fx_phaser_enable = 1; r.props.fx_phaser_slot = 0; break;
+		case 4: r.props.fx_dist_enable = 1; r.props.fx_dist_slot = 0; break;
+		case 5: r.props.fx_delay_enable = 1; r.props.fx_delay_slot = 0; break;
+		case 6: r.props.fx_reverb_enable = 1; r.props.fx_reverb_slot = 0; break;
+	}
+	if (phaserTempoZero) {
+		r.props.fx_phaser_free = 0;
+		r.props.tempo = 0.f;
+	}
+	r.build();
+	int before = g_fails;
+	float4x32 sc = {0.f, 0.f, 0.f, 0.f};
+	for (int i = 0; i < 8; i++) {
+		r.props.tick(64);
+		float4x32 in = {0.2f, -0.15f, 0.f, 0.f};
+		float4x32 o = r.fx->tick(in, sc, false);
+		if (bad(o[0]) || bad(o[1])) {
+			fail("poison wake");
+			break;
+		}
+	}
+	float poisons[4] = {
+		std::numeric_limits<float>::quiet_NaN(),
+		std::numeric_limits<float>::infinity(),
+		-std::numeric_limits<float>::infinity(),
+		1e-40f
+	};
+	const char* tags[4] = {"nan", "+inf", "-inf", "denormal"};
+	for (int p = 0; p < 4; p++) {
+		r.props.tick(64);
+		float4x32 in = {poisons[p], -poisons[p], 0.f, 0.f};
+		float4x32 o = r.fx->tick(in, in, false);
+		if (bad(o[0]) || bad(o[1])) {
+			char buf[96];
+			std::snprintf(buf, sizeof buf, "%s %s output", name, tags[p]);
+			fail(buf);
+		}
+		for (int i = 0; i < 64; i++) {
+			r.props.tick(64);
+			float s = 0.2f * std::sin(2.f * 3.14159265f * 220.f * i / 48000.f);
+			float4x32 clean = {s, 0.7f * s, 0.f, 0.f};
+			o = r.fx->tick(clean, sc, false);
+			if (bad(o[0]) || bad(o[1])) {
+				char buf[96];
+				std::snprintf(buf, sizeof buf, "%s latched after %s", name, tags[p]);
+				fail(buf);
+				break;
+			}
+		}
+	}
+	if (g_fails == before) std::printf("%s poison ok\n", name);
+}
+
 int main() {
 	extern int chainCheckLeaks();
 	if (std::getenv("LEAK_ONLY")) {
@@ -1029,6 +1110,14 @@ int main() {
 		if (bad(o[0]) || bad(o[1])) fail("denormal escaped the chain");
 		else std::printf("denormal flush ok (%.3g)\n", o[0]);
 	}
+	poisonOne("comp", 0, false);
+	poisonOne("eq", 1, false);
+	poisonOne("chorus", 2, false);
+	poisonOne("phaser", 3, false);
+	poisonOne("phaser-tempo0", 3, true);
+	poisonOne("dist", 4, false);
+	poisonOne("delay", 5, false);
+	poisonOne("reverb", 6, false);
 	if (g_fails) {
 		std::printf("%d failure(s)\n", g_fails);
 		return 1;
@@ -1102,8 +1191,10 @@ int main() {
 	extern int chainCheckLeaks();
 	extern int chainCheckBypass();
 	extern int chainCheckEnable();
+	extern int chainCheckFinite();
 	if (chainCheckBypass()) return 1;
 	if (chainCheckEnable()) return 1;
+	if (chainCheckFinite()) return 1;
 	if (chainCheckLeaks()) return 1;
 	std::printf("all checks passed\n");
 	return 0;

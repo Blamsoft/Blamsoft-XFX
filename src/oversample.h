@@ -65,13 +65,17 @@ private:
     float4x32 sinc_table_8x_d[8*NUM_SYNC_POINTS];
 public:
    
-    oversample_t(void) {
+    void reset(void) {
         for (int i = 0; i < HALF_NUM_SYNC_POINTS+1; i++) {
             for (int j = 0; j < HALF_NUM_SYNC_POINTS+1; j++) {
                 upsample_cache[i][j] = zeros;
                 downsample_cache[i][j] = zeros;
             }
         }
+    }
+
+    oversample_t(void) {
+        reset();
         for (int i = 0; i < NUM_SYNC_POINTS; i++) {
             TJBox_Float32 val;
             TJBox_Float32 x;

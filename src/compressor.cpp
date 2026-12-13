@@ -40,11 +40,28 @@ compressor_t::compressor_t(data_t const *const properties_init, routing_t *const
     low_knee_limit = 0.4f;
     high_knee_limit = 0.6f;
     m_fRMSState = 1.0;
+    m_fAttackTimeParam = 0.01f;
+    m_fThresholdParam = 1.f;
+    m_fAttackAmount = 0.f;
+    m_fReleaseTimeParam = 0.1f;
+    m_fReleaseAmount = 0.f;
+    m_fCompRatio = 1.f;
+    low_knee_limit_param = 1.f;
+    m_fRMS_Attack_a1Coeff = 0.f;
+    m_fRMS_Release_a1Coeff = 0.f;
 }
 
 void compressor_t::reset(void) {
     fx_comp_attack_value_prev = -999.0;
     fx_comp_release_value_prev = -999.0;
+    fx_comp_input_gain_value_prev = -999.0;
+    fx_comp_output_gain_value_prev = -999.0;
+    fx_comp_threshold_value_prev = -999.0;
+    fx_comp_knee_value_prev = -999.0;
+    m_fFiltstate = 1.f;
+    m_fRMSState = 1.f;
+    input_gain_mult_vec = zeros;
+    output_gain_mult_vec = zeros;
 }
 
 float4x32 compressor_t::tick(int enable, float4x32 input, float4x32 sidechain, bool sidechain_connected) {

@@ -27,6 +27,8 @@ chorus_t::chorus_t(data_t const *const properties_init) : properties(properties_
 	chorus_rate_value = 0.0;
 	values = zeros;
 	values_filtered = zeros;
+	iir_new_vec = zeros;
+	iir_old_vec = ones;
 	dcFbX[0] = dcFbX[1] = dcFbY[0] = dcFbY[1] = 0.f;
 	dcOutX[0] = dcOutX[1] = dcOutY[0] = dcOutY[1] = 0.f;
 	spreadGain = 1.f;
@@ -72,6 +74,14 @@ void chorus_t::reset(void) {
 	dcOutX[0] = dcOutX[1] = dcOutY[0] = dcOutY[1] = 0.f;
 	spreadGain = 1.f;
 	delayHoldInit = false;
+	lfo_x = 0.f;
+	values = zeros;
+	values_filtered = zeros;
+	iir_new_vec = zeros;
+	iir_old_vec = ones;
+	update_counter = 0;
+	chorus_rate_value = 0.f;
+	vcf->reset();
 }
 
 // Dimension-D Style Chorus
@@ -131,8 +141,7 @@ float4x32 chorus_t::tick(int enable, float4x32 samples) {
 			values_filtered = iir_old_vec*values_filtered + iir_new_vec*values;
 			// effect
 			TJBox_Float32 lfo_sample = triangle_sample(lfo_x);
-			lfo_x += chorus_rate_value/INTERNAL_SAMPLE_RATE;
-			lfo_x -= (int)lfo_x;
+			lfo_x = xfxAdvancePhase(lfo_x, chorus_rate_value, (float)INTERNAL_SAMPLE_RATE);
 			TJBox_Float32 base_delay_samples = values_filtered[DELAY_VALUE]*0.001f*INTERNAL_SAMPLE_RATE;
 			TJBox_Float32 samples_mod = 0.5f*values_filtered[DEPTH_VALUE]*lfo_sample*base_delay_samples;
 			TJBox_Float32 delay_l = base_delay_samples + samples_mod;
