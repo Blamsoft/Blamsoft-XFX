@@ -1932,8 +1932,8 @@ struct XFXSamplerPort : SvgPort {
 
 struct XFXSamplerSwitch : SvgSwitch {
 	XFXSamplerSwitch() {
-		addFrame(loadResSvg("res/XFXChainSwitch0.svg"));
-		addFrame(loadResSvg("res/XFXChainSwitch1.svg"));
+		addFrame(loadResSvg("res/XFXSamplerSwitch0.svg"));
+		addFrame(loadResSvg("res/XFXSamplerSwitch1.svg"));
 		shadow->box.size = Vec();
 	}
 };
