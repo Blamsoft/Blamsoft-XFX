@@ -110,6 +110,19 @@ public:
         mid_neg_a1_vec = zeros;
         mid_neg_a0_vec = zeros;
     }
+
+    void reset(void) {
+        hi_x_n_1 = hi_x_n_2 = hi_y_n_1 = hi_y_n_2 = zeros;
+        lo_x_n_1 = lo_x_n_2 = lo_y_n_1 = lo_y_n_2 = zeros;
+        mid_x_n_1 = mid_x_n_2 = mid_y_n_1 = mid_y_n_2 = zeros;
+        high_gain_prev = 0.f;
+        high_freq_prev = -1.f;
+        mid_gain_prev = 0.f;
+        mid_freq_prev = -1.f;
+        mid_q_prev = -1.f;
+        low_gain_prev = 0.f;
+        low_freq_prev = -1.f;
+    }
     
     float4x32 tick(int system_sample_rate, float4x32 input,
                        TJBox_Float32 high_gain, TJBox_Float32 high_freq,
@@ -285,4 +298,5 @@ public:
     eq_t(const eq_t&) = delete;
     eq_t& operator=(const eq_t&) = delete;
     float4x32 tick(int enable, float4x32 input);
+    void reset(void);
 };

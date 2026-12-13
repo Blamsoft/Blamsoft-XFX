@@ -24,6 +24,10 @@ eq_t::~eq_t() {
     delete eq;
 }
 
+void eq_t::reset(void) {
+    eq->reset();
+}
+
 float4x32 eq_t::tick(int enable, float4x32 input) {
     float4x32 output = input;
     if (enable) {

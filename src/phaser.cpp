@@ -73,9 +73,37 @@ phaser_t::~phaser_t() {
     delete vcf;
 }
 
+void phaser_t::reset(void) {
+    lfo->reset();
+    for (int i = 0; i < 6; i++) {
+        apfs_l[i]->reset();
+        apfs_r[i]->reset();
+    }
+    delay_line_l->clear();
+    delay_line_r->clear();
+    vcf->reset();
+    my_counter = 0;
+    lfo_sample_left = 0.f;
+    lfo_sample_right = 0.f;
+    lfo_sample_left_filtered = 0.f;
+    lfo_sample_right_filtered = 0.f;
+    lfo_freq_smooth = 0.f;
+    dcFbX[0] = dcFbX[1] = dcFbY[0] = dcFbY[1] = 0.f;
+    dcOutX[0] = dcOutX[1] = dcOutY[0] = dcOutY[1] = 0.f;
+    spreadGain = 1.f;
+    feedback_sample = zeros;
+}
+
 float4x32 phaser_t::tick(int enable, float4x32 input) {
     float4x32 output = input;
     if (enable) {
+        // A non-finite input or feedback sample latches in the allpasses. Drop it and clear.
+        if (!xfxFinite(input[0]) || !xfxFinite(input[1])
+            || !xfxFinite(feedback_sample[0]) || !xfxFinite(feedback_sample[1])) {
+            reset();
+            input = zeros;
+            output = zeros;
+        }
         //int oversample_factor = 1;
         if (my_counter % PHASER_UPDATE_DIVIDER == 0) {
             my_counter = 0;
@@ -85,7 +113,9 @@ float4x32 phaser_t::tick(int enable, float4x32 input) {
                 lfo_freq = properties->fx_phaser_rate_hz;
             }
             else {
-            lfo_freq = properties->tempo/60/4;
+            float tempo = properties->tempo;
+            if (!xfxFinite(tempo) || !(tempo > 1e-3f)) tempo = 1e-3f;
+            lfo_freq = tempo/60.f/4.f;
             switch (properties->fx_phaser_rate) {
                 case FX_PHASER_RATE_32_4 :
                     lfo_freq /= 32.0f/4;
@@ -156,6 +186,7 @@ float4x32 phaser_t::tick(int enable, float4x32 input) {
             }
             }
             lfo_freq *= fastpow2((127.0f/24)*routing->destination_phaser_rate_value(routing->cur_voice));
+            if (!xfxFinite(lfo_freq) || !(lfo_freq > 1e-4f)) lfo_freq = 1e-4f;
             // Glide between division (or free) rates. A hard jump clicks the sweep.
             if (!(lfo_freq_smooth > 0.f))
                 lfo_freq_smooth = lfo_freq;
@@ -165,8 +196,14 @@ float4x32 phaser_t::tick(int enable, float4x32 input) {
             }
             bool gliding = fabsf(lfo_freq_smooth - lfo_freq) > 0.02f * lfo_freq;
             TJBox_Float32 beat = properties->play_pos/4/240/16;
-            TJBox_Float32 divider = properties->tempo/60/lfo_freq;
+            float tempoPhase = properties->tempo;
+            if (!xfxFinite(tempoPhase) || !(tempoPhase > 1e-3f)) tempoPhase = 1e-3f;
+            float lfoPhase = lfo_freq;
+            if (!xfxFinite(lfoPhase) || !(lfoPhase > 1e-4f)) lfoPhase = 1e-4f;
+            TJBox_Float32 divider = tempoPhase/60.f/lfoPhase;
+            if (!xfxFinite(divider) || !(divider > 1e-6f)) divider = 1.f;
             TJBox_Float32 x = fmodf(beat, divider)/divider;
+            if (!xfxFinite(x)) x = 0.f;
             if (properties->fx_phaser_free || gliding || routing->destination_phaser_rate_connected() || properties->fx_phaser_num_stages_value > 6) {
                 lfo->tick(INTERNAL_SAMPLE_RATE, PHASER_UPDATE_DIVIDER*lfo_freq_smooth);
             }
@@ -414,6 +451,10 @@ float4x32 phaser_t::tick(int enable, float4x32 input) {
             float4x32 mix_vec = {0.01f*properties->fx_phaser_mix_with_mod_value, 0.01f*properties->fx_phaser_mix_with_mod_value, 0.0, 0.0};
             output = (ones - mix_vec)*input + mix_vec*wet;
         }
+    }
+    if (!xfxFinite(output[0]) || !xfxFinite(output[1])) {
+        reset();
+        output = zeros;
     }
     return output;
 }

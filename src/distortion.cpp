@@ -36,6 +36,8 @@ distortion_t::distortion_t(data_t const *const properties_init, routing_t *const
     dec_output_2 = zeros;
     fx_dist_tone_1_value_prev = -999;
     fx_dist_tone_2_value_prev = -999;
+    tone_frequency_1 = 1000.f;
+    tone_frequency_2 = 1000.f;
     dcX[0] = dcX[1] = dcY[0] = dcY[1] = 0.f;
 }
 
@@ -60,6 +62,7 @@ void distortion_t::reset(void) {
     vcf_hp_2->reset();
     vcf_lp_1->reset();
     vcf_lp_2->reset();
+    oversampler->reset();
     dec_counter_1 = 0.f;
     dec_counter_2 = 0.f;
     dec_output_1 = zeros;
@@ -68,11 +71,13 @@ void distortion_t::reset(void) {
     amount_2 = 0.f;
     fx_dist_tone_1_value_prev = -999;
     fx_dist_tone_2_value_prev = -999;
+    tone_frequency_1 = 1000.f;
+    tone_frequency_2 = 1000.f;
     dcX[0] = dcX[1] = dcY[0] = dcY[1] = 0.f;
 }
 
 static float distortionFinite(float x) {
-    return std::isfinite(x) ? x : 0.f;
+    return xfxFinite(x) ? x : 0.f;
 }
 
 float4x32 distortion_t::tick(int enable, float4x32 input) {

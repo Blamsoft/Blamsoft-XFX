@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
+#include <limits>
 #if defined(__SSE__)
 #include <xmmintrin.h>
 #include <pmmintrin.h>
@@ -671,6 +672,10 @@ struct XFXChainModule : Module {
 		float4x32 in = {inL, inR, 0.f, 0.f};
 		float4x32 sc = {side, side, 0.f, 0.f};
 		float4x32 o = effects->tick(in, sc, inputs[SIDE_INPUT].isConnected());
+		if (!xfxFinite(o[0]) || !xfxFinite(o[1])) {
+			effects->reset();
+			o = zeros;
+		}
 		outL = o[0];
 		outR = o[1];
 	}
@@ -748,10 +753,17 @@ struct XFXChainModule : Module {
 		float wetL = oL * 5.f;
 		float wetR = oR * 5.f;
 		float g = enableMix;
+		float outL = g * wetL + (1.f - g) * dryL;
+		float outR = g * wetR + (1.f - g) * dryR;
+		if (!xfxFinite(outL) || !xfxFinite(outR)) {
+			effects->reset();
+			outL = 0.f;
+			outR = 0.f;
+		}
 		outputs[OUT_L_OUTPUT].setChannels(1);
 		outputs[OUT_R_OUTPUT].setChannels(1);
-		outputs[OUT_L_OUTPUT].setVoltage(g * wetL + (1.f - g) * dryL);
-		outputs[OUT_R_OUTPUT].setVoltage(g * wetR + (1.f - g) * dryR);
+		outputs[OUT_L_OUTPUT].setVoltage(outL);
+		outputs[OUT_R_OUTPUT].setVoltage(outR);
 	}
 
 	void processBypass(const ProcessArgs& args) override {
@@ -769,6 +781,8 @@ struct XFXChainModule : Module {
 			float R = inR ? inputs[IN_R_INPUT].getVoltage(c) : 0.f;
 			if (inL && !inR) R = L;
 			if (inR && !inL) L = R;
+			if (!xfxFinite(L)) L = 0.f;
+			if (!xfxFinite(R)) R = 0.f;
 			outputs[OUT_L_OUTPUT].setVoltage(L, c);
 			outputs[OUT_R_OUTPUT].setVoltage(R, c);
 		}
@@ -2077,6 +2091,51 @@ int chainCheckEnable() {
 	fails += chainWidgetFail(untilDry > 200 && untilDry < 800, "enable crossfade lasts about 15 ms");
 	delete m;
 	if (!fails) std::printf("enable crossfade ok\n");
+	return fails;
+}
+
+int chainCheckFinite() {
+	XFXChainModule* m = new XFXChainModule;
+	Module::ProcessArgs args;
+	args.sampleRate = 48000.f;
+	args.sampleTime = 1.f / 48000.f;
+	int fails = 0;
+	for (int i = 0; i < 7; i++) m->enabled[i] = 1;
+	m->publishChain();
+	m->params[XFXChainModule::ENABLE_PARAM].setValue(1.f);
+	m->enableMix = 1.f;
+	m->inputs[XFXChainModule::IN_L_INPUT].channels = 1;
+	m->inputs[XFXChainModule::IN_R_INPUT].channels = 1;
+	m->inputs[XFXChainModule::IN_L_INPUT].setVoltage(0.4f, 0);
+	m->inputs[XFXChainModule::IN_R_INPUT].setVoltage(-0.2f, 0);
+	for (int i = 0; i < 16; i++) m->process(args);
+	float poisons[4] = {
+		std::numeric_limits<float>::quiet_NaN(),
+		std::numeric_limits<float>::infinity(),
+		-std::numeric_limits<float>::infinity(),
+		1e-40f
+	};
+	for (int p = 0; p < 4; p++) {
+		m->inputs[XFXChainModule::IN_L_INPUT].setVoltage(poisons[p], 0);
+		m->inputs[XFXChainModule::IN_R_INPUT].setVoltage(-poisons[p], 0);
+		m->process(args);
+		float y = m->outputs[XFXChainModule::OUT_L_OUTPUT].getVoltage();
+		float yr = m->outputs[XFXChainModule::OUT_R_OUTPUT].getVoltage();
+		fails += chainWidgetFail(std::isfinite(y) && std::isfinite(yr), "chain output stayed finite");
+		for (int i = 0; i < 32; i++) {
+			m->inputs[XFXChainModule::IN_L_INPUT].setVoltage(0.25f * std::sin(0.05f * i), 0);
+			m->inputs[XFXChainModule::IN_R_INPUT].setVoltage(-0.1f, 0);
+			m->process(args);
+			y = m->outputs[XFXChainModule::OUT_L_OUTPUT].getVoltage();
+			yr = m->outputs[XFXChainModule::OUT_R_OUTPUT].getVoltage();
+			if (!std::isfinite(y) || !std::isfinite(yr)) {
+				fails += chainWidgetFail(false, "chain latched a non-finite sample");
+				break;
+			}
+		}
+	}
+	delete m;
+	if (!fails) std::printf("chain finite output ok\n");
 	return fails;
 }
 

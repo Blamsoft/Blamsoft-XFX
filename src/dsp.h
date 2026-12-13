@@ -1,6 +1,7 @@
 #pragma once
 #include "types.h"
 #include <math.h>
+#include <cstdint>
 
 #define BATCH_SIZE 64
 #define NUM_VOICES 1
@@ -113,8 +114,30 @@ static inline float fastpow2(float p) {
 	return v.f;
 }
 
+// Bit test, not std::isfinite. Rack compiles with -funsafe-math-optimizations.
+// -ffinite-math-only is not on, and the Makefile adds -fno-finite-math-only so a
+// later flag cannot delete this. The volatile store keeps the bits intact.
+inline bool xfxFinite(float x) {
+	volatile float v = x;
+	union { float f; uint32_t u; } bits;
+	bits.f = v;
+	return (bits.u & 0x7f800000u) != 0x7f800000u;
+}
+
+// Wrap a phase accumulator. A zero or non-finite rate or sample rate cannot poison it.
+inline float xfxAdvancePhase(float phase, float freq, float sampleRate) {
+	if (!xfxFinite(freq)) freq = 0.f;
+	if (!(sampleRate > 1.f) || !xfxFinite(sampleRate)) sampleRate = 1.f;
+	phase += freq / sampleRate;
+	if (!xfxFinite(phase)) return 0.f;
+	phase -= floorf(phase);
+	if (!xfxFinite(phase)) return 0.f;
+	return phase;
+}
+
 // Expanse delay_time(). `tempo` is BPM. The return value is seconds.
 inline TJBox_Float32 delay_time(TJBox_Float32 tempo, int setting) {
+	if (!xfxFinite(tempo) || !(tempo > 1e-3f)) tempo = 1e-3f;
 	TJBox_Float32 freq = tempo / 60.f / 4.f;
 	switch (setting) {
 		case 0: freq /= 4.0f / 4; break;
@@ -137,5 +160,6 @@ inline TJBox_Float32 delay_time(TJBox_Float32 tempo, int setting) {
 		case 17: freq = 1.0f / 0.0064f; break;
 		default: break;
 	}
+	if (!xfxFinite(freq) || !(freq > 1e-6f)) freq = 1e-6f;
 	return 1.0f / freq;
 }

@@ -28,6 +28,11 @@ DISTRIBUTABLES += $(wildcard presets)
 include $(RACK_DIR)/plugin.mk
 
 FLAGS += -fno-strict-aliasing
+# Rack's compile.mk passes -funsafe-math-optimizations, which does not include
+# -ffinite-math-only or -ffast-math. Pin the finite-math switch off so
+# comparisons used by the NaN guards cannot be deleted if a toolchain spec
+# turns finite-math on. The guards themselves use a bit test (xfxFinite).
+FLAGS += -fno-finite-math-only
 ifdef ARCH_LIN
 FLAGS += -I./src -include force_link_glibc_2.23.h
 endif

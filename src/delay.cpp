@@ -54,6 +54,13 @@ delay_t::delay_t(data_t const *const properties_init, routing_t *const routing_i
     l_rev_crossfade_counter = 0.0;
     r_rev_crossfade_counter = 0.0;
     rev_time_match = false;
+    iir_new = iir_old = iir_new_time = iir_old_time = 0.f;
+    new_l_delay_time = new_r_delay_time = 0.f;
+    delay_feedback_value = 0.f;
+    delay_width_value = 0.f;
+    delay_fb_tone_value = 0.f;
+    delay_fb_pan_value = 0.f;
+    delay_mix_value = 0.f;
     dcFbX[0] = dcFbX[1] = dcFbY[0] = dcFbY[1] = 0.f;
     dcOutX[0] = dcOutX[1] = dcOutY[0] = dcOutY[1] = 0.f;
 }
@@ -82,6 +89,9 @@ void delay_t::reset(void) {
     r_rev_crossfade_counter = 0.0;
     dcFbX[0] = dcFbX[1] = dcFbY[0] = dcFbY[1] = 0.f;
     dcOutX[0] = dcOutX[1] = dcOutY[0] = dcOutY[1] = 0.f;
+    lfo_x = 0.f;
+    l_delay_time_filtered = -1.f;
+    r_delay_time_filtered = -1.f;
 }
 
 inline TJBox_Float32 triangle_sample(TJBox_Float32 x) {
@@ -229,8 +239,7 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
 		TJBox_Float32 delay_r;
 		if (properties->fx_delay_mod_amt_with_mod_filtered > 0 && properties->fx_delay_left_time > FX_DELAY_LEFT_TIME_1_128 && properties->fx_delay_right_time > FX_DELAY_RIGHT_TIME_1_128) {
             TJBox_Float32 samples_mod = 0.64f*0.01f*properties->fx_delay_mod_amt_with_mod_filtered*INTERNAL_SAMPLE_RATE;
-            lfo_x += properties->fx_delay_mod_rate_with_mod_value/INTERNAL_SAMPLE_RATE;
-            lfo_x -= (int)lfo_x;
+            lfo_x = xfxAdvancePhase(lfo_x, properties->fx_delay_mod_rate_with_mod_value, (float)INTERNAL_SAMPLE_RATE);
             delay_l = l_delay_samples + triangle_sample(lfo_x)*samples_mod;
             TJBox_Float32 lfo_r_x = lfo_x + 0.5f;
             lfo_r_x -= (int)lfo_r_x;
@@ -238,8 +247,7 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
 		}
         else if (properties->fx_delay_mod_amt_with_mod_filtered > 0) {
             TJBox_Float32 samples_mod = 0.75f*0.01f*properties->fx_delay_mod_amt_with_mod_filtered*INTERNAL_SAMPLE_RATE;
-            lfo_x += properties->fx_delay_mod_rate_with_mod_value/INTERNAL_SAMPLE_RATE;
-            lfo_x -= (int)lfo_x;
+            lfo_x = xfxAdvancePhase(lfo_x, properties->fx_delay_mod_rate_with_mod_value, (float)INTERNAL_SAMPLE_RATE);
             delay_l = l_delay_samples + sin_lookup(lfo_x)*samples_mod;
             TJBox_Float32 lfo_r_x = lfo_x + 0.25f;
             lfo_r_x -= (int)lfo_r_x;
