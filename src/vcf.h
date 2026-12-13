@@ -1,9 +1,12 @@
 #include "debug.h"
+#include "dsp.h"
 #include "tan.h"
 #include "tanh.h"
 #include <cmath>
 
+#ifndef PI
 #define PI 3.14159265358979323846f
+#endif
 #define fabs(x) ((x) > 0 ? (x) : -(x))
 
 inline float4x32 pow(float4x32 x, TJBox_Float32 y) {
@@ -290,7 +293,7 @@ public:
         if (system_sample_rate < 1) system_sample_rate = 48000;
         if (!(freq >= 20.f)) freq = 20.f;
         {
-            float cap = 0.45f * (float)system_sample_rate;
+            float cap = kMaxCutoffRatio * (float)system_sample_rate;
             if (cap > 20000.f) cap = 20000.f;
             if (freq > cap) freq = cap;
         }
