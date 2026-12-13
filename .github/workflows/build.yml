@@ -72,7 +72,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Blamsoft-XFX-2.0.1-${{ matrix.arch }}
+          name: Blamsoft-XFX-2.0.2-${{ matrix.arch }}
           path: dist/*.vcvplugin
           if-no-files-found: error
 

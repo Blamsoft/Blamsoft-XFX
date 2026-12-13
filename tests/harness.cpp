@@ -1101,7 +1101,9 @@ int main() {
 	}
 	extern int chainCheckLeaks();
 	extern int chainCheckBypass();
+	extern int chainCheckEnable();
 	if (chainCheckBypass()) return 1;
+	if (chainCheckEnable()) return 1;
 	if (chainCheckLeaks()) return 1;
 	std::printf("all checks passed\n");
 	return 0;

@@ -119,6 +119,7 @@ struct XFXChainModule : Module {
 		DEL_MODE, DEL_LEFT, DEL_RIGHT, DEL_FEEDBACK, DEL_MOD_AMT, DEL_TONE, DEL_WIDTH, DEL_MOD_RATE, DEL_MIX,
 		REV_MID, REV_LOW, REV_CROSS, REV_DAMP, REV_PRE, REV_MOD_AMT, REV_MOD_RATE, REV_MIX,
 		CV_ATTEN1, CV_ATTEN2, CV_ATTEN3,
+		ENABLE_PARAM,
 		NUM_PARAMS
 	};
 	enum InputIds { SIDE_INPUT, SYNC_INPUT, CV1_INPUT, CV2_INPUT, CV3_INPUT, IN_L_INPUT, IN_R_INPUT, NUM_INPUTS };
@@ -143,6 +144,8 @@ struct XFXChainModule : Module {
 	float syncTime;
 	float resampPhase;
 	float holdL, holdR;
+	// 1 = the chain is heard, 0 = the bypass copy. Moves over kEnableFadeSeconds.
+	float enableMix = 1.f;
 	float cvSum[3];
 	int hostRate;
 	int dspRate;
@@ -370,6 +373,8 @@ struct XFXChainModule : Module {
 		((ChainQuantity*)paramQuantities[REV_MOD_RATE])->b = -1.f;
 		((ChainQuantity*)paramQuantities[REV_MOD_RATE])->c = 1.602059991327963f;
 		lin(REV_MIX, 0.25f, "Reverb - Mix", "%", 0.f, 100.f);
+
+		configSwitch(ENABLE_PARAM, 0.f, 1.f, 1.f, "Enable", {"Bypassed", "Enabled"});
 
 		configParam(CV_ATTEN1, -1.f, 1.f, 0.f, "CV 1 - Trim", "%", 0.f, 100.f, 0.f);
 		configParam(CV_ATTEN2, -1.f, 1.f, 0.f, "CV 2 - Trim", "%", 0.f, 100.f, 0.f);
@@ -670,6 +675,17 @@ struct XFXChainModule : Module {
 		outR = o[1];
 	}
 
+	// 15 ms. Long enough that a toggle is not a click, short enough that bypass still feels immediate.
+	// Linear, because the dry copy and the wet chain are the same signal plus processing:
+	// a constant-power law would bump the level while they still agree.
+	static constexpr float kEnableFadeSeconds = 0.015f;
+
+	void advancePlayPos() {
+		props.play_pos += kPlayPosUnitsPerBeat * ((double)props.tempo / 60.0) / (double)INTERNAL_SAMPLE_RATE;
+		if (props.play_pos > kPlayPosUnitsPerBeat * kPlayPosWrapBeats)
+			props.play_pos -= kPlayPosUnitsPerBeat * kPlayPosWrapBeats;
+	}
+
 	void process(const ProcessArgs& args) override {
 		int host = (int)args.sampleRate;
 		int dsp = host > 48000 ? 48000 : host;
@@ -684,13 +700,36 @@ struct XFXChainModule : Module {
 
 		bool inLCon = inputs[IN_L_INPUT].isConnected();
 		bool inRCon = inputs[IN_R_INPUT].isConnected();
-		float L = inLCon ? inputs[IN_L_INPUT].getVoltageSum() : 0.f;
-		float R = inRCon ? inputs[IN_R_INPUT].getVoltageSum() : 0.f;
-		if (inLCon && !inRCon) R = L;
-		if (inRCon && !inLCon) L = R;
+		float dryL = inLCon ? inputs[IN_L_INPUT].getVoltageSum() : 0.f;
+		float dryR = inRCon ? inputs[IN_R_INPUT].getVoltageSum() : 0.f;
+		if (inLCon && !inRCon) dryR = dryL;
+		if (inRCon && !inLCon) dryL = dryR;
+
+		float target = params[ENABLE_PARAM].getValue() > 0.5f ? 1.f : 0.f;
+		// Re-enable flushes delay, reverb, and chorus memory. A stale tail would
+		// otherwise arrive as a burst. The fade then brings the fresh processing
+		// in from silence. Turning the switch off keeps the DSP running for the
+		// fade, so the tail that is already playing dies out instead of being cut.
+		if (enableMix <= 0.f && target > 0.f)
+			effects->reset();
+		float denom = kEnableFadeSeconds * args.sampleRate;
+		float step = denom > 1.f ? 1.f / denom : 1.f;
+		if (enableMix < target)
+			enableMix = std::min(target, enableMix + step);
+		else if (enableMix > target)
+			enableMix = std::max(target, enableMix - step);
+
+		if (enableMix <= 0.f) {
+			advancePlayPos();
+			processBypass(args);
+			return;
+		}
+
 		float side = inputs[SIDE_INPUT].isConnected() ? inputs[SIDE_INPUT].getVoltageSum() : 0.f;
 		// ±5 V is full scale inside the effect code (±1).
-		L *= 0.2f; R *= 0.2f; side *= 0.2f;
+		float L = dryL * 0.2f;
+		float R = dryR * 0.2f;
+		side *= 0.2f;
 
 		float oL, oR;
 		if (host == dsp) {
@@ -706,8 +745,13 @@ struct XFXChainModule : Module {
 			oL = holdL;
 			oR = holdR;
 		}
-		outputs[OUT_L_OUTPUT].setVoltage(oL * 5.f);
-		outputs[OUT_R_OUTPUT].setVoltage(oR * 5.f);
+		float wetL = oL * 5.f;
+		float wetR = oR * 5.f;
+		float g = enableMix;
+		outputs[OUT_L_OUTPUT].setChannels(1);
+		outputs[OUT_R_OUTPUT].setChannels(1);
+		outputs[OUT_L_OUTPUT].setVoltage(g * wetL + (1.f - g) * dryL);
+		outputs[OUT_R_OUTPUT].setVoltage(g * wetR + (1.f - g) * dryR);
 	}
 
 	void processBypass(const ProcessArgs& args) override {
@@ -931,6 +975,15 @@ struct XFXChainTrimKnob : SvgKnob {
 struct XFXChainPort : SvgPort {
 	XFXChainPort() {
 		setSvg(loadResSvg("res/XFXChainPort.svg"));
+	}
+};
+
+struct XFXChainSwitch : SvgSwitch {
+	XFXChainSwitch() {
+		addFrame(loadResSvg("res/XFXChainSwitch0.svg"));
+		addFrame(loadResSvg("res/XFXChainSwitch1.svg"));
+		// The stock shadow hangs below the rocker and would meet the wordmark.
+		shadow->box.size = Vec();
 	}
 };
 
@@ -1194,6 +1247,7 @@ struct XFXChainWidget : ModuleWidget {
 		addIn(92.5f, 322, XFXChainModule::IN_R_INPUT);
 		addOut(222.5f, 322, XFXChainModule::OUT_L_OUTPUT);
 		addOut(267.5f, 322, XFXChainModule::OUT_R_OUTPUT);
+		addParam(createParamCentered<XFXChainSwitch>(Vec(157.5f, 323.12f), module, XFXChainModule::ENABLE_PARAM));
 
 		ChainDisplay* chain = new ChainDisplay();
 		chain->module = module;
@@ -1955,6 +2009,74 @@ int chainCheckBypass() {
 	fails += chainWidgetFail(std::fabs(m->outputs[XFXChainModule::OUT_R_OUTPUT].getVoltage() + 0.5f) < 1e-5f, "bypass stereo keeps right");
 	delete m;
 	if (!fails) std::printf("bypass mono copy ok\n");
+	return fails;
+}
+
+int chainCheckEnable() {
+	XFXChainModule* m = new XFXChainModule;
+	Module::ProcessArgs args;
+	args.sampleRate = 48000.f;
+	args.sampleTime = 1.f / 48000.f;
+	int fails = 0;
+	fails += chainWidgetFail(m->params[XFXChainModule::ENABLE_PARAM].getValue() > 0.5f, "enable defaults on");
+	fails += chainWidgetFail(m->paramQuantities[XFXChainModule::ENABLE_PARAM]->name == "Enable", "enable name");
+
+	m->params[XFXChainModule::ENABLE_PARAM].setValue(0.f);
+	m->enableMix = 0.f;
+	m->inputs[XFXChainModule::IN_L_INPUT].channels = 1;
+	m->inputs[XFXChainModule::IN_L_INPUT].setVoltage(0.8f, 0);
+	m->inputs[XFXChainModule::IN_R_INPUT].channels = 0;
+	m->process(args);
+	fails += chainWidgetFail(std::fabs(m->outputs[XFXChainModule::OUT_L_OUTPUT].getVoltage() - 0.8f) < 1e-4f, "enable bypass equals the input");
+	fails += chainWidgetFail(std::fabs(m->outputs[XFXChainModule::OUT_R_OUTPUT].getVoltage() - 0.8f) < 1e-4f, "enable bypass copies mono to both outputs");
+	m->inputs[XFXChainModule::IN_R_INPUT].channels = 1;
+	m->inputs[XFXChainModule::IN_R_INPUT].setVoltage(-0.35f, 0);
+	m->process(args);
+	fails += chainWidgetFail(std::fabs(m->outputs[XFXChainModule::OUT_L_OUTPUT].getVoltage() - 0.8f) < 1e-4f, "enable bypass keeps left");
+	fails += chainWidgetFail(std::fabs(m->outputs[XFXChainModule::OUT_R_OUTPUT].getVoltage() + 0.35f) < 1e-4f, "enable bypass keeps right");
+
+	for (int i = 0; i < 7; i++) m->enabled[i] = 0;
+	m->enabled[4] = 1;
+	m->publishChain();
+	m->params[XFXChainModule::DIST_MODE1].setValue(2.f);
+	m->params[XFXChainModule::DIST_AMOUNT1].setValue(1.f);
+	m->params[XFXChainModule::DIST_MIX].setValue(1.f);
+	m->params[XFXChainModule::ENABLE_PARAM].setValue(1.f);
+	m->enableMix = 1.f;
+	m->inputs[XFXChainModule::IN_R_INPUT].channels = 0;
+	const float twopi = 6.28318530718f;
+	auto sine = [&](int i) {
+		m->inputs[XFXChainModule::IN_L_INPUT].setVoltage(std::sin(twopi * 220.f * i / 48000.f), 0);
+	};
+	float prev = 0.f;
+	float steady = 0.f;
+	for (int i = 0; i < 4000; i++) {
+		sine(i);
+		m->process(args);
+		float y = m->outputs[XFXChainModule::OUT_L_OUTPUT].getVoltage();
+		if (i > 2000)
+			steady = std::max(steady, std::fabs(y - prev));
+		prev = y;
+	}
+	m->params[XFXChainModule::ENABLE_PARAM].setValue(0.f);
+	float fadeStep = 0.f;
+	int untilDry = -1;
+	for (int i = 0; i < 2000; i++) {
+		sine(4000 + i);
+		float in = m->inputs[XFXChainModule::IN_L_INPUT].getVoltage();
+		m->process(args);
+		float y = m->outputs[XFXChainModule::OUT_L_OUTPUT].getVoltage();
+		float yr = m->outputs[XFXChainModule::OUT_R_OUTPUT].getVoltage();
+		fadeStep = std::max(fadeStep, std::fabs(y - prev));
+		prev = y;
+		if (untilDry < 0 && std::fabs(y - in) < 1e-3f && std::fabs(yr - in) < 1e-3f)
+			untilDry = i;
+	}
+	std::printf("enable fade step %.4f steady %.4f dry at %d samples\n", fadeStep, steady, untilDry);
+	fails += chainWidgetFail(fadeStep < steady + 0.05f, "enable crossfade has no click");
+	fails += chainWidgetFail(untilDry > 200 && untilDry < 800, "enable crossfade lasts about 15 ms");
+	delete m;
+	if (!fails) std::printf("enable crossfade ok\n");
 	return fails;
 }
 
