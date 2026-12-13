@@ -2,6 +2,7 @@
 #include <atomic>
 #include <stdint.h>
 #include <thread>
+#include <vector>
 
 // Paged stereo buffers. A page is 16384 frames. The page table addresses
 // 120 seconds at 96 kHz. The constructor primes a spare pool, and a worker
@@ -31,6 +32,41 @@ struct SamplerTable {
 	}
 };
 
+// Logical view of an insert: head, then the inserted audio, then the tail.
+// The worker flattens this into a contiguous table. Playback uses it immediately.
+struct SamplerInsert {
+	int on;
+	int head;
+	int added;
+	int src;
+	int base;
+	SamplerInsert() : on(0), head(0), added(0), src(0), base(0) {}
+};
+
+// A finished buffer handed to the audio thread. Pages are private unless pooled.
+struct SamplerTake {
+	SamplerTable table;
+	SamplerPage* owned[kMaxPages];
+	int ownedCount;
+	int buffer;
+	int pooled;
+	SamplerTake() : ownedCount(0), buffer(0), pooled(0) {
+		for (int i = 0; i < kMaxPages; i++)
+			owned[i] = 0;
+	}
+};
+
+// Retained page table for a background WAV save. The audio thread releases it.
+struct SamplerSnapshot {
+	SamplerTable table;
+	int origin;
+	SamplerInsert map;
+	int frames;
+	int sampleRate;
+	char path[512];
+	SamplerSnapshot() : origin(0), frames(0), sampleRate(48000) { path[0] = 0; }
+};
+
 struct SamplerStore {
 	SamplerTable buf[2];
 	int active;
@@ -50,6 +86,18 @@ struct SamplerStore {
 	std::atomic<int> allocsInProcess;
 	std::thread worker;
 	char status[32];
+	int origin[2];
+	SamplerInsert insertMap[2];
+	int undoOrigin[2][kUndoLevels];
+	int redoOrigin[2][kUndoLevels];
+	SamplerInsert undoMap[2][kUndoLevels];
+	SamplerInsert redoMap[2][kUndoLevels];
+	std::atomic<SamplerTake*> loadSlot[2];
+	std::atomic<SamplerTake*> flattenInbox;
+	std::atomic<int> flattenRequest;
+	std::atomic<SamplerSnapshot*> saveInbox;
+	std::atomic<SamplerSnapshot*> saveRelease;
+	std::vector<SamplerPage*> extraOwned;
 
 	SamplerStore();
 	~SamplerStore();
@@ -61,6 +109,13 @@ struct SamplerStore {
 	void read(int buffer, int frame, float& l, float& r) const;
 	bool write(int buffer, int frame, float l, float r);
 	void setLength(int buffer, int frames);
+	void setOrigin(int buffer, int value);
+	void armInsert(int buffer, int head, int added, int src, int base);
+	void clearInsert(int buffer);
+	int physical(int buffer, int logical) const;
+	void installTake(SamplerTake* take);
+	void serviceHandoff();
+	void publishSave(int buffer, int sampleRate, const char* path);
 	void pushUndo(int buffer);
 	bool undo(int buffer);
 	bool redo(int buffer);
@@ -77,4 +132,7 @@ private:
 	SamplerPage* popGarbage();
 	SamplerPage* createPage();
 	void setStatus(const char* text);
+	void releaseUnused(int buffer);
+	void readPhysical(const SamplerTable& table, int frame, float& l, float& r) const;
+	SamplerTake* buildFlatten(int buffer);
 };

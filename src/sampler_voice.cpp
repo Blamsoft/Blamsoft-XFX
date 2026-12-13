@@ -21,7 +21,15 @@ static float unitRand(uint32_t& state) {
 	return (xorshift32(state) & 0xffff) / 65535.f;
 }
 
-static void readWrapped(SamplerStore& store, int buffer, int origin, int length, double pos, float& l, float& r) {
+static void readAt(SamplerStore& store, int buffer, int origin, int length, int index, float& l, float& r) {
+	while (index < 0)
+		index += length;
+	while (index >= length)
+		index -= length;
+	store.read(buffer, origin + index, l, r);
+}
+
+static void readWrapped(SamplerStore& store, int buffer, int origin, int length, double pos, int interp, float& l, float& r) {
 	if (length < 1) {
 		l = 0.f;
 		r = 0.f;
@@ -32,15 +40,27 @@ static void readWrapped(SamplerStore& store, int buffer, int origin, int length,
 	while (pos < 0.0)
 		pos += (double)length;
 	int i0 = (int)pos;
-	int i1 = i0 + 1;
-	if (i1 >= length)
-		i1 = 0;
 	float frac = (float)(pos - (double)i0);
-	float l0, r0, l1, r1;
-	store.read(buffer, origin + i0, l0, r0);
-	store.read(buffer, origin + i1, l1, r1);
-	l = l0 + (l1 - l0) * frac;
-	r = r0 + (r1 - r0) * frac;
+	if (interp == 0 || length < 4) {
+		float l0, r0, l1, r1;
+		readAt(store, buffer, origin, length, i0, l0, r0);
+		readAt(store, buffer, origin, length, i0 + 1, l1, r1);
+		l = l0 + (l1 - l0) * frac;
+		r = r0 + (r1 - r0) * frac;
+		return;
+	}
+	float lsm[4], rsm[4];
+	for (int k = 0; k < 4; k++)
+		readAt(store, buffer, origin, length, i0 - 1 + k, lsm[k], rsm[k]);
+	float t = frac;
+	float t2 = t * t;
+	float t3 = t2 * t;
+	float h0 = -0.5f * t3 + t2 - 0.5f * t;
+	float h1 = 1.5f * t3 - 2.5f * t2 + 1.f;
+	float h2 = -1.5f * t3 + 2.f * t2 + 0.5f * t;
+	float h3 = 0.5f * t3 - 0.5f * t2;
+	l = h0 * lsm[0] + h1 * lsm[1] + h2 * lsm[2] + h3 * lsm[3];
+	r = h0 * rsm[0] + h1 * rsm[1] + h2 * rsm[2] + h3 * rsm[3];
 }
 
 static void renderTape(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR) {
@@ -65,7 +85,7 @@ static void renderTape(SamplerVoice& voice, SamplerStore& store, int buffer, int
 	while (voice.phase < 0.0)
 		voice.phase += len;
 	float l, r;
-	readWrapped(store, buffer, origin, length, voice.phase, l, r);
+	readWrapped(store, buffer, origin, length, voice.phase, render.interp, l, r);
 	out[0] = l * voice.level;
 	out[1] = r * voice.level;
 	outL = out[0];
@@ -88,7 +108,7 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 			pitch = 0.001f;
 		for (int i = 0; i < kStretchFrame; i++) {
 			float l, r;
-			readWrapped(store, buffer, origin, length, voice.analysis + (double)i * (double)pitch, l, r);
+			readWrapped(store, buffer, origin, length, voice.analysis + (double)i * (double)pitch, render.interp, l, r);
 			voice.stretchL[i] = l;
 			voice.stretchR[i] = r;
 		}
@@ -127,19 +147,26 @@ static void renderGrain(SamplerVoice& voice, SamplerStore& store, int buffer, in
 		density = 0.f;
 	if (density > 1.f)
 		density = 1.f;
-	int interval = 4 + (int)((1.f - density) * 48.f);
+	float hostRate = render.sampleRate > 1000.f ? render.sampleRate : 48000.f;
+	float sizeNow = render.grainSize;
+	if (sizeNow < 0.f)
+		sizeNow = 0.f;
+	if (sizeNow > 1.f)
+		sizeNow = 1.f;
+	int grainSamples = (int)(5.f * powf(100.f, sizeNow) * hostRate / 1000.f + 0.5f);
+	if (grainSamples < 2)
+		grainSamples = 2;
+	float overlap = 1.f + density * (float)(kSamplerGrains - 1);
+	int interval = (int)((float)grainSamples / overlap);
+	if (interval < 1)
+		interval = 1;
 	voice.grainTimer++;
 	if (voice.grainTimer >= interval) {
 		voice.grainTimer = 0;
 		for (int g = 0; g < kSamplerGrains; g++) {
 			if (voice.grainAge[g] > 0 && voice.grainAge[g] < voice.grainLen[g])
 				continue;
-			float size = render.grainSize;
-			if (size < 0.f)
-				size = 0.f;
-			if (size > 1.f)
-				size = 1.f;
-			int grainLen = 16 + (int)(size * 240.f);
+			int grainLen = grainSamples;
 			float pos = render.grainPosition;
 			if (pos < 0.f)
 				pos = 0.f;
@@ -166,7 +193,7 @@ static void renderGrain(SamplerVoice& voice, SamplerStore& store, int buffer, in
 		if (voice.grainLen[g] < 2 || voice.grainAge[g] >= voice.grainLen[g])
 			continue;
 		float l, r;
-		readWrapped(store, buffer, origin, length, voice.grainPos[g], l, r);
+		readWrapped(store, buffer, origin, length, voice.grainPos[g], render.interp, l, r);
 		float phase = (float)voice.grainAge[g] / (float)voice.grainLen[g];
 		float shape = render.grainShape;
 		if (shape < 0.f)
@@ -232,6 +259,10 @@ static void fftRadix(float* re, float* im, int n, int sign) {
 	}
 }
 
+static float hann512(int i) {
+	return 0.5f - 0.5f * cosf(2.f * kPi * (float)i / (float)(kBlurSize - 1));
+}
+
 static void applyBlur(SamplerVoice& voice, float blur, float inL, float inR, float& outL, float& outR) {
 	if (!(blur > 0.f)) {
 		outL = inL;
@@ -240,21 +271,28 @@ static void applyBlur(SamplerVoice& voice, float blur, float inL, float inR, flo
 	}
 	if (blur > 1.f)
 		blur = 1.f;
+	// 50 percent overlap-add. The output sample is the slot that has already
+	// collected both Hann windows, then that slot is cleared for the next hop.
+	float wetL = voice.blurMixL[voice.blurFill];
+	float wetR = voice.blurMixR[voice.blurFill];
+	voice.blurMixL[voice.blurFill] = 0.f;
+	voice.blurMixR[voice.blurFill] = 0.f;
 	voice.blurL[voice.blurFill] = inL;
 	voice.blurR[voice.blurFill] = inR;
 	voice.blurFill++;
 	if (voice.blurFill >= kBlurSize)
 		voice.blurFill = 0;
 	voice.blurHop++;
-	if (voice.blurHop >= (kBlurSize / 2)) {
+	if (voice.blurHop >= kBlurSize / 2) {
 		float reL[kBlurSize], imL[kBlurSize], reR[kBlurSize], imR[kBlurSize];
 		for (int i = 0; i < kBlurSize; i++) {
 			int index = voice.blurFill + i;
 			if (index >= kBlurSize)
 				index -= kBlurSize;
-			reL[i] = voice.blurL[index];
+			float window = hann512(i);
+			reL[i] = voice.blurL[index] * window;
 			imL[i] = 0.f;
-			reR[i] = voice.blurR[index];
+			reR[i] = voice.blurR[index] * window;
 			imR[i] = 0.f;
 		}
 		fftRadix(reL, imL, kBlurSize, -1);
@@ -278,13 +316,15 @@ static void applyBlur(SamplerVoice& voice, float blur, float inL, float inR, flo
 		fftRadix(reR, imR, kBlurSize, 1);
 		float norm = 1.f / (float)kBlurSize;
 		for (int i = 0; i < kBlurSize; i++) {
-			voice.blurMixL[i] = reL[i] * norm;
-			voice.blurMixR[i] = reR[i] * norm;
+			int index = voice.blurFill + i;
+			if (index >= kBlurSize)
+				index -= kBlurSize;
+			float window = hann512(i);
+			voice.blurMixL[index] += reL[i] * norm * window;
+			voice.blurMixR[index] += reR[i] * norm * window;
 		}
 		voice.blurHop = 0;
 	}
-	float wetL = voice.blurMixL[voice.blurFill];
-	float wetR = voice.blurMixR[voice.blurFill];
 	outL = inL * (1.f - blur) + wetL * blur;
 	outR = inR * (1.f - blur) + wetR * blur;
 }

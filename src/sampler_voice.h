@@ -11,10 +11,10 @@
 
 static const int kSamplerVoices = 16;
 static const int kSamplerZones = 16;
-static const int kSamplerGrains = 8;
+static const int kSamplerGrains = 16;
 static const int kStretchFrame = 1024;
 static const int kStretchHop = 512;
-static const int kBlurSize = 128;
+static const int kBlurSize = 512;
 static const int kTargetRedo = 64;
 static const int kTargetDivide = 65;
 static const int kTargetPhasor = 66;
@@ -111,6 +111,8 @@ struct SamplerRender {
 	float grainDetune;
 	float grainSpread;
 	int holdPhase;
+	int interp;
+	float sampleRate;
 };
 
 // XFX Wave uses the pitch-input channel count, and 1 when that input is empty.

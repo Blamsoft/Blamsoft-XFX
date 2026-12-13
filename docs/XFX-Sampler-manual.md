@@ -38,7 +38,7 @@ The screen draws the active buffer and a playhead. It is the loop overview, not 
 
 ## Looper
 
-REC captures the first loop into the active buffer. A second press, or a REC gate, closes it. The REC and PLAY gates are Schmitt triggers, low at 0.1 V and high at 2 V.
+REC captures the first loop into the active buffer. While that buffer is already playing, REC writes the other buffer instead, and the screen shows A READY or B READY until SWAP. A second press, or a REC gate, closes the recording. With Quantize set to Beat or Bar, the start, the overdub, and the end wait for the clock. Bars are counted from the loop start. The REC and PLAY gates are Schmitt triggers, low at 0.1 V and high at 2 V.
 
 Overdub mixes the input with the existing audio: new = old × Feedback + input. Feedback is 0 to 100 percent. The rising edge of ODUB pushes an undo point.
 
@@ -56,15 +56,15 @@ TRIG sends a 10 V pulse, 5 ms long, when the loop wraps. Phasor is a CV target: 
 
 The Engine knob selects Tape, Stretch, or Grain. BLUR is the Blur knob, and it is applied after the engine. At 0, BLUR is a straight copy of the engine output.
 
-Tape is a linear read. Stretch is an overlap-add of 1024-sample frames with a hop of 512, so time and pitch can move separately. Grain runs 8 grains per voice, with size, density, position, spray, scan, shape, detune, and spread. The grain positions come from an xorshift generator seeded per voice, not from Rack's random source. BLUR is a 128-point FFT whose magnitudes ease toward the previous frame as the knob rises.
+Tape is a linear read, or cubic from the right-click menu. Stretch is an overlap-add of 1024-sample frames with a hop of 512, so time and pitch can move separately. Grain runs 16 grains per voice. Size runs from 5 ms to 500 ms. The grain positions come from an xorshift generator seeded per voice, not from Rack's random source. BLUR is a 512-point FFT with a Hann window and 50 percent overlap. At 0 it is a straight copy of the engine output.
 
-These sizes are smaller than a 2048-point WSOLA or STFT, and there are 8 grains per voice rather than 32, so 16 voices stay inside a usable budget.
+On this machine, BLUR costs about 0.3 µs per sample for one voice and about 3.1 µs per sample for 16 voices. Grain costs about 0.4 µs and 5.0 µs for the same counts.
 
 ## CV, WAV, and sample rate
 
 Each of the four CV inputs can target any knob, any function cell, or Redo, Divide, Phasor, and Velocity. The trim is −100 to +100 percent. A bipolar Speed, Pitch, or Scan control uses its full span. Other continuous knobs move by the raw volts, scaled by the trim. Assignments are stored in the patch.
 
-Load WAV and Save WAV are on the right-click menu. Files are 32-bit float. A mono file is copied to both channels. If the file rate differs from the host, the buffer is resampled with an 8-point windowed sinc. The same resampler is used when you convert a buffer between sample rates. The patch stores the settings and the zones. The audio itself is saved as a WAV, not inside the patch JSON.
+Load WAV into A, Load WAV into B, Save A as WAV, and Save B as WAV are on the right-click menu. Files are 32-bit float. A mono file is copied to both channels, and extra channels keep the first two. If the file rate differs from the host, the buffer is resampled with an 8-point windowed sinc before the 120 second cap. The same resampler runs when the host sample rate changes, so pitch stays put. Saving the patch writes bufferA.wav and bufferB.wav next to the module, and opening the patch loads them back. One undo level is pushed when a file lands.
 
 ## What this build does not do yet
 
