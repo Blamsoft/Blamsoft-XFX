@@ -2,11 +2,11 @@
 
 XFX Sampler is a 24 HP sampler in the Blamsoft XFX plugin. The module slug is Sampler. It plays one-shot and gated notes from a keyboard, and it can still loop. One shared recorder fills two stereo buffers, A and B. Up to 16 voices play the active buffer.
 
-The panel is 360 by 380 pixels. PLAY, LOOP, and GRAIN are the three tabs, top to bottom. The function strip is REC, PLAY, ODUB, LOAD, CROP, REV, UNDO, and SWAP. A function fires on mouse press. Right-click UNDO to redo. LOAD opens a WAV into the active buffer, and dropping a WAV on the module does the same. CROP commits the Start to End window as the buffer, then resets Start to 0 percent and Length to 100 percent.
+The panel is 360 by 380 pixels. PLAY, LOOP, and GRAIN are the three tabs, top to bottom. The function strip is REC, PLAY, ODUB, LOAD, CROP, REV, UNDO, and SWAP. A function fires on mouse press. Right-click UNDO to redo. LOAD opens a WAV into the active buffer, and dropping a WAV on the module does the same. CROP trims leading and trailing silence below the crop threshold (default −60 dBFS), keeps a 5 ms fade, and can be undone. If Start or Length is off its default, CROP keeps that window instead. The cell flashes when pressed. Right-click sets the threshold.
 
-The PLAY tab is MODE, START, LENGTH, ROOT, and PITCH, then ATTACK, RELEASE, VEL, SPEED, and GLIDE. ENGINE sits on the GRAIN tab. Slices, Slice, Direction, Multiply, and Divide are on the right-click Playback menu. Insert stays a CV target. A new module opens on PLAY, in ONE-SHOT, with CV 1 assigned to Velocity. This alpha does not load cables or play mode from an older Sampler patch.
+The PLAY tab is MODE, START, LENGTH, ROOT, and PITCH, then ATTACK, RELEASE, VEL, SPEED, and GLIDE. ENGINE sits on the GRAIN tab. Slices, Slice, Direction, Multiply, and Divide are on the right-click Playback menu. Insert stays a CV target. A new module opens on PLAY, in ONE-SHOT. CV 1, CV 2, and CV 3 default to Speed, Start, and Length. This alpha does not load cables or play mode from an older Sampler patch.
 
-On the upper jack row, GATE is at x 30 and V/OCT is at x 64, then CV 1 through CV 4. On the audio row, REC is at x 180, between SYNC and TRIG. IN I, IN II, SYNC, TRIG, OUT I, OUT II, and the CV trims stay where they were. Input ids follow that order: GATE, V/OCT, CV 1 to CV 4, IN I, IN II, SYNC, and REC.
+A and B, above the display, select the two buffers. The highlighted tab follows the active buffer, and clicking the other one swaps with the same crossfade as SWAP. On the upper jack row, V/OCT, GATE, and VEL come first, then CV 1, CV 2, and CV 3. VEL is a polyphonic 0 to 10 V velocity input, sampled when the gate goes high. The VEL knob sets how much that voltage changes the note's volume. With VEL unpatched, notes play at full volume. On the audio row, REC stays between SYNC and TRIG.
 
 ## Polyphony
 
@@ -24,7 +24,7 @@ Playback follows XFX Wave and XFX F-35.
 
 Zones are edited from the right-click menu, under "Key zones", and they are stored in the patch. Each zone has a key range, a velocity range, a root note, and a pitch-tracking flag. A voice sounds only when its note and its velocity fall inside a zone. Pitch tracking plays that voice relative to the zone's root. Tracking off holds the root.
 
-Velocity is 0 to 10 V. Assign one of the four CV inputs to Velocity. A polyphonic velocity cable is read per channel, with the same channel-0 fallback as XFX F-35. If no velocity CV is assigned, every voice is treated as 10 V, so a zone's full velocity range matches.
+Velocity is 0 to 10 V on the VEL jack, one channel per voice, sampled when that voice's gate goes high. The VEL knob sets the amount. With the jack unpatched, every note is full volume. A CV input can still be assigned to Velocity. If no velocity source is connected, every voice is treated as 10 V, so a zone's full velocity range matches.
 
 An optional second velocity layer can lower the gain inside a narrower velocity range. It is off unless its low end is at or below its high end.
 
@@ -74,7 +74,7 @@ On this machine, BLUR costs about 0.3 µs per sample for one voice and about 3.1
 
 ## CV, WAV, and sample rate
 
-Each of the four CV inputs can target any knob, any function cell, or Redo, Divide, Phasor, and Velocity. The trim is −100 to +100 percent. A bipolar Speed, Pitch, or Scan control uses its full span. Other continuous knobs move by the raw volts, scaled by the trim. Assignments are stored in the patch.
+Each of the three CV inputs can target any knob, any function cell, or Redo, Divide, Phasor, and Velocity. The trim is −100 to +100 percent. A bipolar Speed, Pitch, or Scan control uses its full span. Other continuous knobs move by the raw volts, scaled by the trim. Assignments are stored in the patch.
 
 Load WAV into A, Load WAV into B, Save A as WAV, and Save B as WAV are on the right-click menu. Files are 32-bit float. A mono file is copied to both channels, and extra channels keep the first two. If the file rate differs from the host, the buffer is resampled with an 8-point windowed sinc before the 120 second cap. The same resampler runs when the host sample rate changes, so pitch stays put. Saving the patch writes bufferA.wav and bufferB.wav next to the module, and opening the patch loads them back. One undo level is pushed when a file lands.
 

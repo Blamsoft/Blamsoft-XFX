@@ -107,11 +107,17 @@ def build(tab_idx, artwork=True, lit=('PLAY',)):
     bx, by, bw, bh = 14, FUNC_Y, W - 28, 26
     e.append(f'<rect x="{bx}" y="{by}" width="{bw}" height="{bh}" rx="4" style="fill: {DISP};stroke: {CREAM};stroke-miterlimit: 10"/>')
     e.append(f'<line x1="16" y1="{DIV2}" x2="{W - 16}" y2="{DIV2}" style="fill: none;stroke: {DARKLINE};stroke-miterlimit: 10"/>')
+    # A and B sit above the display, left-aligned with it, clear of the logo and the SAMPLER subtitle.
+    ab_y, ab_h, ab_w, ab_gap = 35.0, 15.0, 22.0, 4.0
+    for i, lab in enumerate(('A', 'B')):
+        x = DISP_X + i * (ab_w + ab_gap)
+        on = i == 0
+        e.append(f'<rect x="{x:.2f}" y="{ab_y:.2f}" width="{ab_w:.2f}" height="{ab_h:.2f}" rx="3" style="fill: {ACCENT if on else DISP};stroke: {CREAM};stroke-miterlimit: 10"/>')
+        e.append(text(lab, x + ab_w / 2, ab_y + ab_h / 2 + 3.2, fill=BG if on else CREAM, size=9))
     line = f'fill: none;stroke: {CREAM};stroke-miterlimit: 10'
-    # GATE and V/OCT lead the CV row. REC sits on the audio row, in V/OCT's old place.
-    jacks = [('GATE', 30, None), ('V/OCT', 64, None)]
-    for k, x in enumerate([104, 168, 232, 296]):
-        jacks.append((f'CV {k + 1}', x, x + 29))
+    # V/OCT, GATE, VEL, then three CV jacks with trims. Pitch 56, trim 28 px to the right.
+    jacks = [('V/OCT', 27.11, None), ('GATE', 83.11, None), ('VEL', 139.11, None),
+             ('CV 1', 195.11, 223.11), ('CV 2', 251.11, 279.11), ('CV 3', 307.11, 335.11)]
     for lab, x, trim in jacks:
         if trim is not None:
             e.append(f'<line x1="{x + 8:.2f}" y1="{CV_Y}" x2="{trim - 4:.2f}" y2="{CV_Y}" style="{line}"/>')
@@ -161,10 +167,16 @@ def spacing_problems(tab_idx):
     cell_x = [16.0, 57.38, 98.75, 140.12, 181.50, 222.88, 264.25, 305.62]
     for i, lab in enumerate(LCD):
         add('cell ' + lab, (cell_x[i], FUNC_Y + 4, cell_x[i] + 38.38, FUNC_Y + 22))
-    # Upper row: GATE, V/OCT, then CV 1..4 and their trims. Audio row: REC takes V/OCT's old x.
-    upper = [('GATE', 30, None), ('V/OCT', 64, None)]
-    for k, x in enumerate([104, 168, 232, 296]):
-        upper.append(('CV %d' % (k + 1), x, x + 29))
+    # A/B above the display. Subtitle and logo stay clear of them.
+    sw = text_width('SAMPLER', TER, 2.6)
+    add('subtitle', (W / 2 - sw / 2, 43.35 - 7, W / 2 + sw / 2, 43.35))
+    add('logo', (20, 18, 340, 33))
+    add('display', (DISP_X, DISP_Y, DISP_X + 275.82, DISP_Y + DISP_H))
+    for i, lab in enumerate(('A', 'B')):
+        x = DISP_X + i * (22.0 + 4.0)
+        add('bank ' + lab, (x, 35.0, x + 22.0, 50.0))
+    upper = [('V/OCT', 27.11, None), ('GATE', 83.11, None), ('VEL', 139.11, None),
+             ('CV 1', 195.11, 223.11), ('CV 2', 251.11, 279.11), ('CV 3', 307.11, 335.11)]
     for lab, x, trim in upper:
         label_box(lab, x, CV_LBL)
         jack_box(lab, x, CV_Y)

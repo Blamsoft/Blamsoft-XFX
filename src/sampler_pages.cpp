@@ -1,5 +1,6 @@
 #include "sampler_pages.h"
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -133,7 +134,15 @@ SamplerStore::SamplerStore()
 		undoCount[b] = 0;
 		redoCount[b] = 0;
 		origin[b] = 0;
+		envPeak[b] = new float[kEnvBlocks];
+		std::memset(envPeak[b], 0, sizeof(float) * kEnvBlocks);
+		envBlocksN[b] = 0;
+		envSeq[b] = -1;
+		envLevel[b] = 0.f;
+		envDirty[b].store(0);
 	}
+	envRate = 48000.f;
+	envCoeffs();
 	status[0] = 0;
 	for (int i = 0; i < kPagePool; i++)
 		pool[i] = 0;
@@ -209,6 +218,10 @@ SamplerStore::~SamplerStore() {
 		delete extraOwned[i];
 		extraOwned[i] = 0;
 	}
+	delete[] envPeak[0];
+	delete[] envPeak[1];
+	envPeak[0] = 0;
+	envPeak[1] = 0;
 }
 
 void SamplerStore::workerMain() {
@@ -251,6 +264,10 @@ void SamplerStore::workerMain() {
 					destroyTake(take);
 				}
 			}
+		}
+		for (int b = 0; b < 2; b++) {
+			if (envDirty[b].load())
+				envRebuild(b);
 		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(10));
 	}
@@ -338,6 +355,7 @@ void SamplerStore::clear(int buffer) {
 	insertMap[buffer] = SamplerInsert();
 	dirty[buffer].store(1);
 	bump(buffer);
+	envReset(buffer);
 }
 
 int SamplerStore::physical(int buffer, int logical) const {
@@ -418,6 +436,7 @@ bool SamplerStore::write(int buffer, int frame, float l, float r) {
 	page->right[offset] = r;
 	if (frame >= buf[buffer].frames)
 		buf[buffer].frames = frame + 1;
+	envFeed(buffer, frame, l, r);
 	status[0] = 0;
 	dirty[buffer].store(1);
 	bump(buffer);
@@ -428,6 +447,126 @@ void SamplerStore::bump(int buffer) {
 	if (buffer < 0 || buffer > 1)
 		return;
 	gen[buffer].fetch_add(1);
+}
+
+void SamplerStore::envCoeffs() {
+	float sr = envRate;
+	if (sr < 1000.f)
+		sr = 48000.f;
+	envAtk = 1.f - std::exp(-1.f / (0.001f * sr));
+	envRel = 1.f - std::exp(-1.f / (0.030f * sr));
+}
+
+void SamplerStore::envSetRate(float sr) {
+	if (sr < 1000.f)
+		sr = 48000.f;
+	if (std::fabs(sr - envRate) < 0.5f)
+		return;
+	envRate = sr;
+	envCoeffs();
+	envInvalidate(0);
+	envInvalidate(1);
+}
+
+void SamplerStore::envReset(int buffer) {
+	if (buffer < 0 || buffer > 1)
+		return;
+	envSeq[buffer] = 0;
+	envLevel[buffer] = 0.f;
+	envBlocksN[buffer] = 0;
+	envDirty[buffer].store(0);
+}
+
+void SamplerStore::envInvalidate(int buffer) {
+	if (buffer < 0 || buffer > 1)
+		return;
+	envSeq[buffer] = -1;
+	envBlocksN[buffer] = 0;
+	envDirty[buffer].store(1);
+}
+
+void SamplerStore::envFeed(int buffer, int frame, float l, float r) {
+	if (buffer < 0 || buffer > 1 || !envPeak[buffer] || frame < 0)
+		return;
+	if (envDirty[buffer].load())
+		return;
+	if (envSeq[buffer] < 0) {
+		if (frame != 0) {
+			envDirty[buffer].store(1);
+			return;
+		}
+		envLevel[buffer] = 0.f;
+		envSeq[buffer] = 0;
+	}
+	if (frame != envSeq[buffer]) {
+		envSeq[buffer] = -1;
+		envDirty[buffer].store(1);
+		return;
+	}
+	float x = std::fabs(l) > std::fabs(r) ? std::fabs(l) : std::fabs(r);
+	float level = envLevel[buffer];
+	level += (x - level) * (x > level ? envAtk : envRel);
+	envLevel[buffer] = level;
+	int block = frame / kEnvBlock;
+	if (block >= 0 && block < kEnvBlocks) {
+		if ((frame % kEnvBlock) == 0 || level > envPeak[buffer][block])
+			envPeak[buffer][block] = level;
+		envBlocksN[buffer] = block + 1;
+	}
+	envSeq[buffer] = frame + 1;
+}
+
+void SamplerStore::envRebuild(int buffer) {
+	if (buffer < 0 || buffer > 1 || !envPeak[buffer])
+		return;
+	unsigned stamp = gen[buffer].load();
+	float level = 0.f;
+	int n = buf[buffer].frames;
+	int blocks = 0;
+	for (int i = 0; i < n; i++) {
+		float l = 0.f, r = 0.f;
+		read(buffer, i, l, r);
+		float x = std::fabs(l) > std::fabs(r) ? std::fabs(l) : std::fabs(r);
+		level += (x - level) * (x > level ? envAtk : envRel);
+		int block = i / kEnvBlock;
+		if (block < 0 || block >= kEnvBlocks)
+			break;
+		if ((i % kEnvBlock) == 0 || level > envPeak[buffer][block])
+			envPeak[buffer][block] = level;
+		blocks = block + 1;
+	}
+	envLevel[buffer] = level;
+	envBlocksN[buffer] = blocks;
+	if (gen[buffer].load() != stamp) {
+		envSeq[buffer] = -1;
+		envDirty[buffer].store(1);
+		return;
+	}
+	envSeq[buffer] = n;
+	envDirty[buffer].store(0);
+}
+
+float SamplerStore::envMax(int buffer, int frame0, int frame1) const {
+	if (buffer < 0 || buffer > 1 || !envPeak[buffer] || envBlocksN[buffer] <= 0)
+		return 0.f;
+	if (frame1 <= frame0)
+		frame1 = frame0 + 1;
+	if (frame0 < 0)
+		frame0 = 0;
+	int b0 = frame0 / kEnvBlock;
+	int b1 = (frame1 - 1) / kEnvBlock;
+	if (b0 < 0)
+		b0 = 0;
+	if (b1 >= envBlocksN[buffer])
+		b1 = envBlocksN[buffer] - 1;
+	if (b1 < b0)
+		return 0.f;
+	float m = 0.f;
+	for (int b = b0; b <= b1; b++) {
+		if (envPeak[buffer][b] > m)
+			m = envPeak[buffer][b];
+	}
+	return m;
 }
 
 void SamplerStore::queueDiscard(SamplerTake* take) {
@@ -478,6 +617,7 @@ void SamplerStore::setLength(int buffer, int frames) {
 		releaseUnused(buffer);
 	dirty[buffer].store(1);
 	bump(buffer);
+	envInvalidate(buffer);
 }
 
 void SamplerStore::setOrigin(int buffer, int value) {
@@ -489,6 +629,7 @@ void SamplerStore::setOrigin(int buffer, int value) {
 	releaseUnused(buffer);
 	dirty[buffer].store(1);
 	bump(buffer);
+	envInvalidate(buffer);
 }
 
 void SamplerStore::armInsert(int buffer, int head, int added, int src, int base) {
@@ -555,6 +696,7 @@ bool SamplerStore::undo(int buffer) {
 	releaseTable(this, previous);
 	dirty[buffer].store(1);
 	bump(buffer);
+	envInvalidate(buffer);
 	setStatus("");
 	return true;
 }
@@ -588,6 +730,7 @@ bool SamplerStore::redo(int buffer) {
 	releaseTable(this, previous);
 	dirty[buffer].store(1);
 	bump(buffer);
+	envInvalidate(buffer);
 	return true;
 }
 
@@ -639,6 +782,7 @@ void SamplerStore::installTake(SamplerTake* take) {
 	status[0] = 0;
 	dirty[buffer].store(1);
 	bump(buffer);
+	envInvalidate(buffer);
 }
 
 void SamplerStore::installFlatten(SamplerTake* take) {
@@ -657,6 +801,7 @@ void SamplerStore::installFlatten(SamplerTake* take) {
 	queueDiscard(take);
 	status[0] = 0;
 	bump(buffer);
+	envInvalidate(buffer);
 }
 
 void SamplerStore::clearHistory(int buffer) {

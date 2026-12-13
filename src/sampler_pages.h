@@ -15,6 +15,8 @@ static const int kPagePool = 2048;
 static const int kPageQueue = 4096;
 static const int kUndoLevels = 8;
 static const int kRecordCapFrames = 11520000;
+static const int kEnvBlock = 64;
+static const int kEnvBlocks = (kRecordCapFrames + kEnvBlock - 1) / kEnvBlock;
 
 struct SamplerPage {
 	float* left;
@@ -110,6 +112,14 @@ struct SamplerStore {
 	std::atomic<SamplerSnapshot*> saveInbox;
 	std::atomic<SamplerSnapshot*> saveRelease;
 	std::vector<SamplerPage*> extraOwned;
+	float* envPeak[2];
+	int envBlocksN[2];
+	int envSeq[2];
+	float envLevel[2];
+	float envAtk;
+	float envRel;
+	float envRate;
+	std::atomic<int> envDirty[2];
 
 	SamplerStore();
 	~SamplerStore();
@@ -137,6 +147,10 @@ struct SamplerStore {
 	bool redo(int buffer);
 	int spareCount() const;
 	void stopWorker();
+	void envSetRate(float sr);
+	void envInvalidate(int buffer);
+	// Max follower level over logical frames [frame0, frame1). A table lookup.
+	float envMax(int buffer, int frame0, int frame1) const;
 	void beginAudio();
 	void endAudio();
 	SamplerPage* popSpare();
@@ -145,6 +159,10 @@ struct SamplerStore {
 private:
 	void workerMain();
 	void pushSpare(SamplerPage* page);
+	void envCoeffs();
+	void envReset(int buffer);
+	void envFeed(int buffer, int frame, float l, float r);
+	void envRebuild(int buffer);
 	SamplerPage* popGarbage();
 	SamplerPage* createPage();
 	void setStatus(const char* text);

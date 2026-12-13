@@ -70,7 +70,7 @@ struct XFXSamplerModule : Module {
 		GRAIN_SIZE, GRAIN_DENSITY, GRAIN_POSITION, GRAIN_SPRAY, GRAIN_SCAN,
 		GRAIN_SHAPE, GRAIN_DETUNE, GRAIN_SPREAD, GRAIN_BLUR,
 		FN_REC, FN_PLAY, FN_ODUB, FN_MULT, FN_INS, FN_REV, FN_UNDO, FN_SWAP,
-		CV_ATTEN1, CV_ATTEN2, CV_ATTEN3, CV_ATTEN4,
+		CV_ATTEN1, CV_ATTEN2, CV_ATTEN3,
 		PLAY_MODE, PLAY_ROOT, SAMPLE_ATTACK, SAMPLE_RELEASE, SAMPLE_VEL,
 		FN_LOAD, FN_CROP,
 		NUM_PARAMS
@@ -78,16 +78,17 @@ struct XFXSamplerModule : Module {
 	// Ids follow the jacks, left to right. Upper row, then the audio row.
 	// The alpha does not load older cable maps.
 	enum InputIds {
-		GATE_INPUT, VOCT_INPUT,
-		CV1_INPUT, CV2_INPUT, CV3_INPUT, CV4_INPUT,
+		VOCT_INPUT, GATE_INPUT, VEL_INPUT,
+		CV1_INPUT, CV2_INPUT, CV3_INPUT,
 		IN_L_INPUT, IN_R_INPUT, SYNC_INPUT, REC_GATE_INPUT,
 		NUM_INPUTS
 	};
+	static const int kCvCount = 3;
 	enum OutputIds { OUT_L_OUTPUT, OUT_R_OUTPUT, TRIG_OUTPUT, NUM_OUTPUTS };
 
 	int tab;
 	int shownTab;
-	int cvAssign[4];
+	int cvAssign[3];
 	bool sumMono;
 	int zoneCount;
 	SamplerZone zones[kSamplerZones];
@@ -159,7 +160,9 @@ struct XFXSamplerModule : Module {
 	float preL[960];
 	float preR[960];
 	int prePos;
-	int cvHigh[4];
+	int cvHigh[3];
+	int cropFlash;
+	float cropThresholdDb;
 
 	struct SamplerQuantity : ParamQuantity {
 		enum Kind { LIN, POW50, ATTACK, RELEASE, NOTE } kind = LIN;
@@ -298,16 +301,17 @@ struct XFXSamplerModule : Module {
 		configButton(FN_LOAD, "Load");
 		configButton(FN_CROP, "Crop");
 
-		for (int i = 0; i < 4; i++)
+		for (int i = 0; i < kCvCount; i++)
 			configParam(CV_ATTEN1 + i, -1.f, 1.f, 0.f, string::f("CV %d - Trim", i + 1), "%", 0.f, 100.f, 0.f);
 
 		configInput(IN_L_INPUT, "Left");
 		configInput(IN_R_INPUT, "Right");
 		configInput(REC_GATE_INPUT, "REC gate");
 		configInput(GATE_INPUT, "GATE");
+		configInput(VEL_INPUT, "VEL");
 		configInput(SYNC_INPUT, "Sync clock");
 		configInput(VOCT_INPUT, "V/OCT");
-		for (int i = 0; i < 4; i++) {
+		for (int i = 0; i < kCvCount; i++) {
 			configInput(CV1_INPUT + i, string::f("CV %d", i + 1));
 			inputInfos[CV1_INPUT + i]->description = "Unassigned";
 		}
@@ -322,10 +326,11 @@ struct XFXSamplerModule : Module {
 		gateStopsAtEnd = false;
 		requestCrop = 0;
 		clearZones();
-		cvAssign[0] = kTargetVelocity;
+		cvAssign[0] = PLAY_SPEED;
 		cvAssign[1] = PLAY_START;
 		cvAssign[2] = PLAY_LENGTH;
-		cvAssign[3] = LOOP_MIX;
+		cropFlash = 0;
+		cropThresholdDb = -60.f;
 		resetTransport();
 		for (int c = 0; c < kSamplerVoices; c++) {
 			voices[c].reset();
@@ -389,7 +394,7 @@ struct XFXSamplerModule : Module {
 			glideRate[c] = 1.f;
 		}
 		statusCode.store(0);
-		for (int i = 0; i < 4; i++)
+		for (int i = 0; i < kCvCount; i++)
 			cvHigh[i] = 0;
 		for (int i = 0; i < 960; i++) {
 			preL[i] = 0.f;
@@ -430,7 +435,8 @@ struct XFXSamplerModule : Module {
 		cvAssign[0] = PLAY_SPEED;
 		cvAssign[1] = PLAY_START;
 		cvAssign[2] = PLAY_LENGTH;
-		cvAssign[3] = LOOP_MIX;
+		cropFlash = 0;
+		cropThresholdDb = -60.f;
 		store.clear(0);
 		store.clear(1);
 		resetTransport();
@@ -445,6 +451,7 @@ struct XFXSamplerModule : Module {
 		json_object_set_new(root, "version", json_integer(2));
 		json_object_set_new(root, "tab", json_integer(tab));
 		json_object_set_new(root, "sumMono", json_boolean(sumMono));
+		json_object_set_new(root, "cropDb", json_real(cropThresholdDb));
 		json_object_set_new(root, "gateStopsAtEnd", json_boolean(gateStopsAtEnd));
 		json_object_set_new(root, "interp", json_integer(interp));
 		json_object_set_new(root, "zoneCount", json_integer(zoneCount));
@@ -465,7 +472,7 @@ struct XFXSamplerModule : Module {
 		}
 		json_object_set_new(root, "zones", za);
 		json_t* c = json_array();
-		for (int i = 0; i < 4; i++)
+		for (int i = 0; i < kCvCount; i++)
 			json_array_append_new(c, json_integer(cvAssign[i]));
 		json_object_set_new(root, "cvAssign", c);
 		return root;
@@ -482,6 +489,9 @@ struct XFXSamplerModule : Module {
 		json_t* gs = json_object_get(root, "gateStopsAtEnd");
 		if (gs)
 			gateStopsAtEnd = json_is_true(gs);
+		json_t* cdb = json_object_get(root, "cropDb");
+		if (cdb)
+			cropThresholdDb = (float)json_number_value(cdb);
 		json_t* ip = json_object_get(root, "interp");
 		if (ip)
 			interp = json_integer_value(ip) ? 1 : 0;
@@ -529,7 +539,7 @@ struct XFXSamplerModule : Module {
 		}
 		json_t* cv = json_object_get(root, "cvAssign");
 		if (cv) {
-			for (int i = 0; i < 4; i++) {
+			for (int i = 0; i < kCvCount; i++) {
 				int v = (int)json_integer_value(json_array_get(cv, i));
 				if (v < -1 || (v >= NUM_PARAMS && v != kTargetVelocity && v != kTargetPhasor && v != kTargetRedo && v != kTargetDivide))
 					v = -1;
@@ -547,7 +557,7 @@ struct XFXSamplerModule : Module {
 	}
 
 	void refreshCvPorts() {
-		for (int i = 0; i < 4; i++) {
+		for (int i = 0; i < kCvCount; i++) {
 			int id = CV1_INPUT + i;
 			std::string name = string::f("CV %d", i + 1);
 			std::string desc = "Unassigned";
@@ -584,7 +594,7 @@ struct XFXSamplerModule : Module {
 
 	float cvOffset(int paramId, float span) {
 		float add = 0.f;
-		for (int i = 0; i < 4; i++) {
+		for (int i = 0; i < kCvCount; i++) {
 			if (cvAssign[i] != paramId || !inputs[CV1_INPUT + i].isConnected())
 				continue;
 			float volts = inputs[CV1_INPUT + i].getVoltageSum();
@@ -848,9 +858,13 @@ struct XFXSamplerModule : Module {
 		}
 		if (args.sampleRate > 0.f)
 			sampleRateHeld = (int)(args.sampleRate + 0.5f);
+		store.envSetRate(args.sampleRate);
 		int pitchCh = inputs[VOCT_INPUT].channels;
 		int gateCh = inputs[GATE_INPUT].channels;
-		int numChannels = samplerVoiceCount(pitchCh, gateCh);
+		int velCh = inputs[VEL_INPUT].channels;
+		int numChannels = samplerVoiceCount(samplerVoiceCount(pitchCh, gateCh), velCh);
+		if (cropFlash > 0)
+			cropFlash--;
 
 		bool inL = inputs[IN_L_INPUT].isConnected();
 		bool inR = inputs[IN_R_INPUT].isConnected();
@@ -1130,7 +1144,7 @@ struct XFXSamplerModule : Module {
 		if (requestDivide)
 			divideLoop();
 
-		for (int i = 0; i < 4; i++) {
+		for (int i = 0; i < kCvCount; i++) {
 			int target = cvAssign[i];
 			if (!inputs[CV1_INPUT + i].isConnected())
 				continue;
@@ -1247,7 +1261,7 @@ struct XFXSamplerModule : Module {
 		float velCable[kSamplerVoices];
 		int velChannels = 0;
 		bool velAssigned = false;
-		for (int i = 0; i < 4; i++) {
+		for (int i = 0; i < kCvCount; i++) {
 			if (cvAssign[i] == kTargetVelocity && inputs[CV1_INPUT + i].isConnected()) {
 				velAssigned = true;
 				velChannels = inputs[CV1_INPUT + i].channels;
@@ -1317,7 +1331,7 @@ struct XFXSamplerModule : Module {
 		float phasorVolt[kSamplerVoices];
 		for (int c = 0; c < kSamplerVoices; c++)
 			phasorVolt[c] = 0.f;
-		for (int i = 0; i < 4; i++) {
+		for (int i = 0; i < kCvCount; i++) {
 			if (cvAssign[i] != kTargetPhasor || !inputs[CV1_INPUT + i].isConnected())
 				continue;
 			phasorOn = true;
@@ -1333,19 +1347,76 @@ struct XFXSamplerModule : Module {
 			}
 		}
 
-		if (requestCrop && len >= 2 && win >= 2) {
-			int base = store.origin[store.active];
-			store.pushUndo(store.active);
-			store.setOrigin(store.active, base + origin);
-			store.setLength(store.active, win);
-			params[PLAY_START].setValue(0.f);
-			params[PLAY_LENGTH].setValue(1.f);
-			len = win;
-			origin = 0;
+		if (requestCrop) {
 			requestCrop = 0;
-		}
-		else if (requestCrop) {
-			requestCrop = 0;
+			bool region = startKnob > 0.001f || lenKnob < 0.999f;
+			if (region && len >= 2 && win >= 2 && (origin > 0 || win < len)) {
+				int base = store.origin[store.active];
+				store.pushUndo(store.active);
+				store.setOrigin(store.active, base + origin);
+				store.setLength(store.active, win);
+				params[PLAY_START].setValue(0.f);
+				params[PLAY_LENGTH].setValue(1.f);
+				len = win;
+				origin = 0;
+			}
+			else if (!region && len >= 2) {
+				float thr = std::pow(10.f, cropThresholdDb / 20.f);
+				int first = -1;
+				int last = -1;
+				for (int i = 0; i < len; i++) {
+					float sl = 0.f, sr = 0.f;
+					store.read(store.active, i, sl, sr);
+					float a = std::fabs(sl) > std::fabs(sr) ? std::fabs(sl) : std::fabs(sr);
+					if (a >= thr) {
+						if (first < 0)
+							first = i;
+						last = i;
+					}
+				}
+				if (first >= 0) {
+					int preroll = (int)(0.005f * args.sampleRate);
+					if (preroll < 1)
+						preroll = 1;
+					int start = first - preroll;
+					if (start < 0)
+						start = 0;
+					int end = last;
+					int span = end - start + 1;
+					if (span >= 2 && (start > 0 || end < len - 1)) {
+						int fadeN = preroll;
+						if (fadeN > span / 2)
+							fadeN = span / 2;
+						if (fadeN < 1)
+							fadeN = 1;
+						store.pushUndo(store.active);
+						if (start > 0) {
+							for (int i = 0; i < fadeN; i++) {
+								float g = (float)(i + 1) / (float)fadeN;
+								float sl = 0.f, sr = 0.f;
+								store.read(store.active, start + i, sl, sr);
+								store.write(store.active, start + i, sl * g, sr * g);
+							}
+						}
+						if (end < len - 1) {
+							for (int i = 0; i < fadeN; i++) {
+								float g = (float)(i + 1) / (float)fadeN;
+								float sl = 0.f, sr = 0.f;
+								store.read(store.active, end - i, sl, sr);
+								store.write(store.active, end - i, sl * g, sr * g);
+							}
+						}
+						int base = store.origin[store.active];
+						store.setOrigin(store.active, base + start);
+						store.setLength(store.active, span);
+						params[PLAY_START].setValue(0.f);
+						params[PLAY_LENGTH].setValue(1.f);
+						len = span;
+						origin = 0;
+						win = span;
+					}
+				}
+			}
 		}
 
 		int rootNote = (int)(params[PLAY_ROOT].getValue() + 0.5f);
@@ -1402,9 +1473,66 @@ struct XFXSamplerModule : Module {
 			int note = rootNote;
 			if (inputs[VOCT_INPUT].isConnected())
 				note = samplerNote(volts);
-			float vel = 10.f;
-			if (velAssigned)
-				vel = (c < velChannels) ? velCable[c] : velCable[0];
+			bool gate = false;
+			if (playMode != 0) {
+				if (c < numChannels && inputs[GATE_INPUT].isConnected()) {
+					float gv = channelVoltage(inputs[GATE_INPUT], c);
+					if (!samplerFinite(gv))
+						gv = 0.f;
+					gate = gv >= 1.f;
+				}
+				else if (c == 0 && !inputs[GATE_INPUT].isConnected() && params[FN_PLAY].getValue() > 0.5f) {
+					gate = true;
+				}
+				bool rising = gate && !voices[c].gateWas;
+				bool falling = !gate && voices[c].gateWas;
+				voices[c].gateWas = gate ? 1 : 0;
+				if (rising) {
+					float sampled = 10.f;
+					if (inputs[VEL_INPUT].isConnected()) {
+						sampled = channelVoltage(inputs[VEL_INPUT], c);
+						if (!samplerFinite(sampled))
+							sampled = 0.f;
+						if (sampled < 0.f)
+							sampled = 0.f;
+						if (sampled > 10.f)
+							sampled = 10.f;
+					}
+					else if (velAssigned)
+						sampled = (c < velChannels) ? velCable[c] : velCable[0];
+					voices[c].noteVel = sampled;
+				}
+				if (rising && win >= 2) {
+					if (voices[c].envStage != 0) {
+						voices[c].tailLeft = 32;
+						voices[c].tailL = voices[c].lastL;
+						voices[c].tailR = voices[c].lastR;
+					}
+					voices[c].phase = 0.0;
+					voices[c].played = 0.0;
+					voices[c].env = 0.f;
+					voices[c].envStage = 1;
+					voices[c].stretchAge = 0;
+					voices[c].grainTimer = 0;
+				}
+				if (playMode == 1 && falling && voices[c].envStage != 0 && voices[c].envStage != 3)
+					voices[c].envStage = 3;
+			}
+			float vel = voices[c].noteVel;
+			if (playMode == 0) {
+				vel = 10.f;
+				if (inputs[VEL_INPUT].isConnected()) {
+					vel = channelVoltage(inputs[VEL_INPUT], c);
+					if (!samplerFinite(vel))
+						vel = 0.f;
+					if (vel < 0.f)
+						vel = 0.f;
+					if (vel > 10.f)
+						vel = 10.f;
+				}
+				else if (velAssigned)
+					vel = (c < velChannels) ? velCable[c] : velCable[0];
+			}
 			voices[c].level = 1.f;
 			voices[c].zone = -1;
 			bool audible = true;
@@ -1433,36 +1561,10 @@ struct XFXSamplerModule : Module {
 			if (velGain < 0.f)
 				velGain = 0.f;
 			voices[c].level *= velGain;
-			bool gate = false;
-			if (playMode != 0) {
-				if (c < numChannels && inputs[GATE_INPUT].isConnected()) {
-					float gv = channelVoltage(inputs[GATE_INPUT], c);
-					if (!samplerFinite(gv))
-						gv = 0.f;
-					gate = gv >= 1.f;
-				}
-				else if (c == 0 && !inputs[GATE_INPUT].isConnected() && params[FN_PLAY].getValue() > 0.5f) {
-					gate = true;
-				}
-				bool rising = gate && !voices[c].gateWas;
-				bool falling = !gate && voices[c].gateWas;
-				voices[c].gateWas = gate ? 1 : 0;
-				if (rising && audible && win >= 2) {
-					if (voices[c].envStage != 0) {
-						voices[c].tailLeft = 32;
-						voices[c].tailL = voices[c].lastL;
-						voices[c].tailR = voices[c].lastR;
-					}
-					voices[c].phase = 0.0;
-					voices[c].played = 0.0;
-					voices[c].env = 0.f;
-					voices[c].envStage = 1;
-					voices[c].stretchAge = 0;
-					voices[c].grainTimer = 0;
-				}
-				if (playMode == 1 && falling && voices[c].envStage != 0 && voices[c].envStage != 3)
-					voices[c].envStage = 3;
-			}
+			if (!audible && playMode != 0)
+				voices[c].envStage = 0;
+			if (!audible && playMode != 0)
+				voices[c].envStage = 0;
 			float sampleL = 0.f;
 			float sampleR = 0.f;
 			float glide = params[PLAY_GLIDE].getValue();
@@ -1750,6 +1852,49 @@ struct SamplerTabButton : Widget {
 	}
 };
 
+struct BankTab : Widget {
+	XFXSamplerModule* module = NULL;
+	int index = 0;
+	void draw(const DrawArgs& args) override {
+		bool on = module && module->store.active == index;
+		nvgBeginPath(args.vg);
+		nvgRoundedRect(args.vg, 0, 0, box.size.x, box.size.y, 3.f);
+		nvgFillColor(args.vg, on ? nvgRGB(0xa7, 0x8b, 0xfa) : nvgRGB(0x35, 0x35, 0x35));
+		nvgFill(args.vg);
+		nvgStrokeColor(args.vg, nvgRGB(0xf4, 0xf4, 0xe6));
+		nvgStrokeWidth(args.vg, 1.f);
+		nvgStroke(args.vg);
+		std::shared_ptr<Font> font;
+		if (APP && APP->window)
+			font = APP->window->loadFont(asset::plugin(pluginInstance, "res/fonts/Barlow-ExtraBold.ttf"));
+		nvgFontSize(args.vg, 9.f);
+		if (font)
+			nvgFontFaceId(args.vg, font->handle);
+		nvgFillColor(args.vg, on ? nvgRGB(0x20, 0x20, 0x20) : nvgRGB(0xf4, 0xf4, 0xe6));
+		nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+		nvgText(args.vg, box.size.x * 0.5f, box.size.y * 0.5f + 0.5f, index ? "B" : "A", NULL);
+	}
+	void onButton(const event::Button& e) override {
+		if (e.button != GLFW_MOUSE_BUTTON_LEFT && e.button != GLFW_MOUSE_BUTTON_RIGHT)
+			return;
+		if (e.action != GLFW_PRESS && e.action != GLFW_RELEASE)
+			return;
+		e.consume(this);
+		if (e.button != GLFW_MOUSE_BUTTON_LEFT || e.action != GLFW_PRESS || !module)
+			return;
+		if (module->store.active == index)
+			return;
+		if (APP && APP->engine) {
+			ParamQuantity* q = module->paramQuantities[XFXSamplerModule::FN_SWAP];
+			if (q)
+				q->setValue(1.f);
+		}
+		else {
+			module->params[XFXSamplerModule::FN_SWAP].setValue(1.f);
+		}
+	}
+};
+
 static const char* kCellNames[] = {"REC", "PLAY", "ODUB", "LOAD", "CROP", "REV", "UNDO", "SWAP"};
 
 struct LcdCell : ParamWidget {
@@ -1758,6 +1903,9 @@ struct LcdCell : ParamWidget {
 		bool on = false;
 		if (module && paramId >= 0)
 			on = module->params[paramId].getValue() > 0.5f;
+		XFXSamplerModule* shown = dynamic_cast<XFXSamplerModule*>(module);
+		if (index == 4 && shown && shown->cropFlash > 0)
+			on = true;
 		NVGcolor col = on ? nvgRGB(0xff, 0xce, 0x3a) : nvgRGB(0xc6, 0xc6, 0xc6);
 		// Painted cell stays 38.38×18 inside the larger hit box that covers the strip.
 		float x = 0.f;
@@ -1808,6 +1956,7 @@ struct LcdCell : ParamWidget {
 		}
 		if (index == 4) {
 			sampler->requestCrop = 1;
+			sampler->cropFlash = 12000;
 			return;
 		}
 		if (paramId < 0 || !module)
@@ -1856,26 +2005,48 @@ struct WaveDisplay : Widget {
 		float left = 4.f;
 		float right = box.size.x - 4.f;
 		nvgBeginPath(args.vg);
-		nvgMoveTo(args.vg, left, mid);
-		for (int i = 0; i <= columns; i++) {
-			float x = left + (right - left) * (float)i / (float)columns;
-			float y = mid;
+		int cols = columns;
+		if (cols < 2)
+			cols = 2;
+		for (int i = 0; i <= cols; i++) {
+			float x = left + (right - left) * (float)i / (float)cols;
+			float e = 0.f;
 			if (frames > 1 && module) {
-				int frame = (int)((double)i / (double)columns * (double)(frames - 1));
-				if (frame >= frames)
-					frame = frames - 1;
-				float l, r;
-				module->store.read(module->store.active, frame, l, r);
-				float s = 0.5f * (l + r);
-				if (s > 1.f)
-					s = 1.f;
-				if (s < -1.f)
-					s = -1.f;
-				y = mid - amp * s;
+				int f0 = (int)((double)i / (double)cols * (double)frames);
+				int f1 = (int)((double)(i + 1) / (double)cols * (double)frames);
+				if (f0 < 0)
+					f0 = 0;
+				if (f1 > frames)
+					f1 = frames;
+				e = module->store.envMax(module->store.active, f0, f1);
+				if (e < 0.f)
+					e = 0.f;
+				if (e > 1.f)
+					e = 1.f;
 			}
-			nvgLineTo(args.vg, x, y);
+			if (i == 0)
+				nvgMoveTo(args.vg, x, mid - amp * e);
+			else
+				nvgLineTo(args.vg, x, mid - amp * e);
 		}
-		nvgLineTo(args.vg, right, mid);
+		for (int i = cols; i >= 0; i--) {
+			float x = left + (right - left) * (float)i / (float)cols;
+			float e = 0.f;
+			if (frames > 1 && module) {
+				int f0 = (int)((double)i / (double)cols * (double)frames);
+				int f1 = (int)((double)(i + 1) / (double)cols * (double)frames);
+				if (f0 < 0)
+					f0 = 0;
+				if (f1 > frames)
+					f1 = frames;
+				e = module->store.envMax(module->store.active, f0, f1);
+				if (e < 0.f)
+					e = 0.f;
+				if (e > 1.f)
+					e = 1.f;
+			}
+			nvgLineTo(args.vg, x, mid + amp * e);
+		}
 		nvgClosePath(args.vg);
 		nvgFillColor(args.vg, nvgRGBA(0xa7, 0x8b, 0xfa, 0x66));
 		nvgFill(args.vg);
@@ -2034,6 +2205,14 @@ struct XFXSamplerWidget : ModuleWidget {
 		wave->box.pos = Vec(66.51f, 52.f);
 		wave->box.size = Vec(275.82f, 59.f);
 		addChild(wave);
+		for (int i = 0; i < 2; i++) {
+			BankTab* bank = new BankTab();
+			bank->module = module;
+			bank->index = i;
+			bank->box.pos = Vec(66.51f + i * 26.f, 35.f);
+			bank->box.size = Vec(22.f, 15.f);
+			addChild(bank);
+		}
 
 		auto addIn = [&](float cx, float cy, int id) {
 			addInput(createInputCentered<XFXSamplerPort>(Vec(cx, cy), module, id));
@@ -2041,16 +2220,15 @@ struct XFXSamplerWidget : ModuleWidget {
 		auto addOut = [&](float cx, float cy, int id) {
 			addOutput(createOutputCentered<XFXSamplerPort>(Vec(cx, cy), module, id));
 		};
-		addIn(30.f, 279.3f, XFXSamplerModule::GATE_INPUT);
-		addIn(64.f, 279.3f, XFXSamplerModule::VOCT_INPUT);
-		addIn(104.f, 279.3f, XFXSamplerModule::CV1_INPUT);
-		addIn(168.f, 279.3f, XFXSamplerModule::CV2_INPUT);
-		addIn(232.f, 279.3f, XFXSamplerModule::CV3_INPUT);
-		addIn(296.f, 279.3f, XFXSamplerModule::CV4_INPUT);
-		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(133.f, 279.3f), module, XFXSamplerModule::CV_ATTEN1));
-		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(197.f, 279.3f), module, XFXSamplerModule::CV_ATTEN2));
-		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(261.f, 279.3f), module, XFXSamplerModule::CV_ATTEN3));
-		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(325.f, 279.3f), module, XFXSamplerModule::CV_ATTEN4));
+		addIn(27.11f, 279.3f, XFXSamplerModule::VOCT_INPUT);
+		addIn(83.11f, 279.3f, XFXSamplerModule::GATE_INPUT);
+		addIn(139.11f, 279.3f, XFXSamplerModule::VEL_INPUT);
+		addIn(195.11f, 279.3f, XFXSamplerModule::CV1_INPUT);
+		addIn(251.11f, 279.3f, XFXSamplerModule::CV2_INPUT);
+		addIn(307.11f, 279.3f, XFXSamplerModule::CV3_INPUT);
+		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(223.11f, 279.3f), module, XFXSamplerModule::CV_ATTEN1));
+		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(279.11f, 279.3f), module, XFXSamplerModule::CV_ATTEN2));
+		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(335.11f, 279.3f), module, XFXSamplerModule::CV_ATTEN3));
 		addIn(38.f, 324.7f, XFXSamplerModule::IN_L_INPUT);
 		addIn(78.f, 324.7f, XFXSamplerModule::IN_R_INPUT);
 		addIn(140.f, 324.7f, XFXSamplerModule::SYNC_INPUT);
@@ -2158,7 +2336,7 @@ struct XFXSamplerWidget : ModuleWidget {
 				}));
 			}
 		}));
-		for (int which = 0; which < 4; which++) {
+		for (int which = 0; which < XFXSamplerModule::kCvCount; which++) {
 			menu->addChild(createSubmenuItem(string::f("CV %d target", which + 1), "", [=](Menu* sub) {
 				auto add = [=](int id, const char* name) {
 					sub->addChild(createMenuItem(name, m->cvAssign[which] == id ? "✓" : "", [=]() {
@@ -2200,6 +2378,15 @@ struct XFXSamplerWidget : ModuleWidget {
 			sub->addChild(createMenuItem("Direction ping-pong", "", [=]() { m->params[XFXSamplerModule::PLAY_DIRECTION].setValue(2.f); }));
 		}));
 		menu->addChild(createBoolPtrMenuItem("Gate stops at end", "", &m->gateStopsAtEnd));
+		menu->addChild(createSubmenuItem("Crop threshold", string::f("%d dBFS", (int)m->cropThresholdDb), [=](Menu* sub) {
+			static const int levels[] = {-72, -60, -48, -36, -24};
+			for (int i = 0; i < 5; i++) {
+				int db = levels[i];
+				sub->addChild(createMenuItem(string::f("%d dBFS", db), (int)m->cropThresholdDb == db ? "✓" : "", [=]() {
+					m->cropThresholdDb = (float)db;
+				}));
+			}
+		}));
 		menu->addChild(createSubmenuItem("Interpolation", m->interp ? "Cubic" : "Linear", [=](Menu* sub) {
 			sub->addChild(createMenuItem("Linear", m->interp == 0 ? "✓" : "", [=]() { m->interp = 0; }));
 			sub->addChild(createMenuItem("Cubic", m->interp == 1 ? "✓" : "", [=]() { m->interp = 1; }));
@@ -2269,7 +2456,7 @@ int samplerCheckAll(const char* pluginDir) {
 	m->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
 	m->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
 	fails += samplerFail(modelXFXSampler->slug == "Sampler", "module slug is Sampler");
-	fails += samplerFail(XFXSamplerModule::NUM_PARAMS == 45, "param count");
+	fails += samplerFail(XFXSamplerModule::NUM_PARAMS == 44, "param count");
 	auto* mix = m->paramQuantities[XFXSamplerModule::LOOP_MIX];
 	mix->setDisplayValue(25.f);
 	fails += samplerFail(XFXSamplerModule::NUM_INPUTS == 10, "input id count");
@@ -3077,9 +3264,10 @@ int samplerCheckAll(const char* pluginDir) {
 		XFXSamplerModule* fresh = new XFXSamplerModule;
 		fails += samplerFail(fresh->tab == 0, "new module opens on the PLAY tab");
 		fails += samplerFail(fresh->params[XFXSamplerModule::PLAY_MODE].getValue() > 1.5f, "new module defaults to one-shot");
-		fails += samplerFail(fresh->cvAssign[0] == kTargetVelocity, "new module assigns CV1 to velocity");
-		fails += samplerFail(XFXSamplerModule::GATE_INPUT == 0 && XFXSamplerModule::VOCT_INPUT == 1, "gate and v/oct lead the input ids");
-		fails += samplerFail(XFXSamplerModule::CV1_INPUT == 2 && XFXSamplerModule::REC_GATE_INPUT == XFXSamplerModule::NUM_INPUTS - 1, "input ids follow the jacks");
+		fails += samplerFail(fresh->cvAssign[0] == XFXSamplerModule::PLAY_SPEED, "CV 1 defaults to speed");
+		fails += samplerFail(fresh->cvAssign[1] == XFXSamplerModule::PLAY_START && fresh->cvAssign[2] == XFXSamplerModule::PLAY_LENGTH, "CV 2 and CV 3 default to start and length");
+		fails += samplerFail(XFXSamplerModule::VOCT_INPUT == 0 && XFXSamplerModule::GATE_INPUT == 1 && XFXSamplerModule::VEL_INPUT == 2, "v/oct, gate, and vel lead the input ids");
+		fails += samplerFail(XFXSamplerModule::CV1_INPUT == 3 && XFXSamplerModule::REC_GATE_INPUT == XFXSamplerModule::NUM_INPUTS - 1, "input ids follow the jacks");
 		fresh->params[XFXSamplerModule::FN_MULT].setValue(1.f);
 		json_t* old = json_object();
 		fresh->dataFromJson(old);
@@ -3197,6 +3385,102 @@ int samplerCheckAll(const char* pluginDir) {
 			poly->process(pargs);
 		fails += samplerFail(std::fabs(poly->voices[0].phase - 40.0) < 4.0, "pitch is relative to the root note");
 		delete poly;
+	}
+	{
+		XFXSamplerModule* velm = new XFXSamplerModule;
+		velm->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		velm->params[XFXSamplerModule::SAMPLE_VEL].setValue(1.f);
+		velm->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+		velm->params[XFXSamplerModule::FN_REC].setValue(1.f);
+		for (int i = 0; i < 300; i++) {
+			velm->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(2.5f, 0);
+			velm->process(pargs);
+		}
+		velm->params[XFXSamplerModule::FN_REC].setValue(0.f);
+		velm->process(pargs);
+		velm->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+		velm->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		for (int i = 0; i < 120; i++)
+			velm->process(pargs);
+		float full = std::fabs(velm->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+		velm->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		for (int i = 0; i < 400; i++)
+			velm->process(pargs);
+		velm->inputs[XFXSamplerModule::VEL_INPUT].channels = 1;
+		velm->inputs[XFXSamplerModule::VEL_INPUT].setVoltage(0.f, 0);
+		velm->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		float quiet = 0.f;
+		for (int i = 0; i < 120; i++) {
+			velm->process(pargs);
+			quiet = std::max(quiet, std::fabs(velm->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0)));
+		}
+		fails += samplerFail(full > 0.2f && quiet < full * 0.15f, "zero velocity scales the note down");
+		velm->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		for (int i = 0; i < 400; i++)
+			velm->process(pargs);
+		velm->inputs[XFXSamplerModule::VEL_INPUT].setVoltage(10.f, 0);
+		velm->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		float again = 0.f;
+		for (int i = 0; i < 120; i++) {
+			velm->process(pargs);
+			again = std::max(again, std::fabs(velm->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0)));
+		}
+		fails += samplerFail(again > full * 0.5f, "full velocity restores the note");
+		velm->inputs[XFXSamplerModule::VEL_INPUT].channels = 0;
+		velm->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		for (int i = 0; i < 400; i++)
+			velm->process(pargs);
+		velm->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		float bare = 0.f;
+		for (int i = 0; i < 120; i++) {
+			velm->process(pargs);
+			bare = std::max(bare, std::fabs(velm->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0)));
+		}
+		fails += samplerFail(bare > full * 0.5f, "an unpatched VEL jack plays at full volume");
+		delete velm;
+	}
+	{
+		XFXSamplerModule* crop = new XFXSamplerModule;
+		crop->params[XFXSamplerModule::PLAY_START].setValue(0.f);
+		crop->params[XFXSamplerModule::PLAY_LENGTH].setValue(1.f);
+		for (int i = 0; i < 4800; i++) {
+			float s = (i >= 2000 && i < 2800) ? 0.5f : 0.f;
+			crop->store.write(0, i, s, s);
+		}
+		int before = crop->store.length(0);
+		crop->requestCrop = 1;
+		crop->process(pargs);
+		int after = crop->store.length(0);
+		float mid = 0.f, midR = 0.f;
+		crop->store.read(0, 240 + 400, mid, midR);
+		fails += samplerFail(after < before - 1000 && after > 800, "crop removes leading and trailing silence");
+		fails += samplerFail(std::fabs(mid - 0.5f) < 0.05f, "crop keeps the recorded audio");
+		crop->params[XFXSamplerModule::FN_UNDO].setValue(1.f);
+		crop->process(pargs);
+		fails += samplerFail(crop->store.length(0) == before, "undo restores the uncropped buffer");
+		delete crop;
+	}
+	{
+		XFXSamplerModule* envm = new XFXSamplerModule;
+		const int n = 4800;
+		for (int i = 0; i < n; i++) {
+			float s = 0.8f * std::sin(2.f * 3.14159265f * 8000.f * (float)i / 48000.f);
+			envm->store.write(0, i, s, s);
+		}
+		int cols = 128;
+		float low = 1.f;
+		float high = 0.f;
+		for (int c = 16; c < cols; c++) {
+			int f0 = c * n / cols;
+			int f1 = (c + 1) * n / cols;
+			float e = envm->store.envMax(0, f0, f1);
+			if (e < low)
+				low = e;
+			if (e > high)
+				high = e;
+		}
+		fails += samplerFail(low > 0.65f && (high - low) < 0.05f, "a high-frequency sine draws as a flat full envelope");
+		delete envm;
 	}
 	releaseSamplerWidget(live);
 	delete preview;

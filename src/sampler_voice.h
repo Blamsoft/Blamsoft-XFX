@@ -75,6 +75,7 @@ struct SamplerVoice {
 	float ratioPitch;
 	int ratioRoot;
 	float cachedRatio;
+	float noteVel;
 	SamplerVoice() : phase(0.0), zone(-1), level(1.f), analysis(0.0), stretchAge(0), rng(1), grainTimer(0), blurFill(0), blurHop(0) {
 		reset();
 	}
@@ -101,6 +102,7 @@ struct SamplerVoice {
 		ratioPitch = 0.f;
 		ratioRoot = -999;
 		cachedRatio = 1.f;
+		noteVel = 10.f;
 		if (rng == 0)
 			rng = 1;
 		for (int i = 0; i < kStretchFrame; i++) {
