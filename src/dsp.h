@@ -11,6 +11,33 @@
 #define my_fabs(a) (((a) < 0) ? -(a) : (a))
 #define my_floor(a) (((a) < 0) ? ((int)(a) - 1) : ((int)(a)))
 
+// One-pole highpass, about 8 Hz at 48 kHz. Two floats of state, no allocation.
+inline float dcBlock(float x, float& x1, float& y1, float sr) {
+	float R = 1.f - (50.26548246f / sr);
+	if (R < 0.f) R = 0.f;
+	else if (R > 0.9999f) R = 0.9999f;
+	float y = x - x1 + R * y1;
+	x1 = x;
+	y1 = y;
+	return y;
+}
+
+// s = 1 leaves the pair alone. s = 0 is mono. Coefficients are constant-power
+// (a^2 + b^2 = 1): an uncorrelated pair keeps its level, and a correlated pair
+// (L = R) is unity at full width. gain is unused and kept so callers stay stable.
+inline void stereoSpread(float s, float& l, float& r, float& gain) {
+	(void)gain;
+	if (s < 0.f) s = 0.f;
+	else if (s > 1.f) s = 1.f;
+	float theta = (1.f - s) * 0.78539816339f;
+	float a = cosf(theta);
+	float b = sinf(theta);
+	float inL = l;
+	float inR = r;
+	l = a * inL + b * inR;
+	r = a * inR + b * inL;
+}
+
 class my_rand_t {
 private:
 	int waveform;

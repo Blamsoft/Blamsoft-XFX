@@ -710,6 +710,26 @@ struct XFXChainModule : Module {
 		outputs[OUT_R_OUTPUT].setVoltage(oR * 5.f);
 	}
 
+	void processBypass(const ProcessArgs& args) override {
+		(void)args;
+		bool inL = inputs[IN_L_INPUT].isConnected();
+		bool inR = inputs[IN_R_INPUT].isConnected();
+		int n = 1;
+		if (inL && inputs[IN_L_INPUT].getChannels() > n) n = inputs[IN_L_INPUT].getChannels();
+		if (inR && inputs[IN_R_INPUT].getChannels() > n) n = inputs[IN_R_INPUT].getChannels();
+		if (n > 16) n = 16;
+		outputs[OUT_L_OUTPUT].setChannels(n);
+		outputs[OUT_R_OUTPUT].setChannels(n);
+		for (int c = 0; c < n; c++) {
+			float L = inL ? inputs[IN_L_INPUT].getVoltage(c) : 0.f;
+			float R = inR ? inputs[IN_R_INPUT].getVoltage(c) : 0.f;
+			if (inL && !inR) R = L;
+			if (inR && !inL) L = R;
+			outputs[OUT_L_OUTPUT].setVoltage(L, c);
+			outputs[OUT_R_OUTPUT].setVoltage(R, c);
+		}
+	}
+
 	void publishChain() {
 		uint32_t bits = 0;
 		for (int i = 0; i < 7; i++)
@@ -1914,6 +1934,28 @@ int chainCheckLeaks() {
 	}
 	std::printf("module construct/destruct ok\n");
 	return 0;
+}
+
+int chainCheckBypass() {
+	XFXChainModule* m = new XFXChainModule;
+	m->inputs[XFXChainModule::IN_L_INPUT].channels = 1;
+	m->inputs[XFXChainModule::IN_L_INPUT].setVoltage(1.25f, 0);
+	m->inputs[XFXChainModule::IN_R_INPUT].channels = 0;
+	Module::ProcessArgs args;
+	args.sampleRate = 48000.f;
+	args.sampleTime = 1.f / 48000.f;
+	m->processBypass(args);
+	int fails = 0;
+	fails += chainWidgetFail(std::fabs(m->outputs[XFXChainModule::OUT_L_OUTPUT].getVoltage() - 1.25f) < 1e-5f, "bypass left copies the mono input");
+	fails += chainWidgetFail(std::fabs(m->outputs[XFXChainModule::OUT_R_OUTPUT].getVoltage() - 1.25f) < 1e-5f, "bypass right copies the mono input");
+	m->inputs[XFXChainModule::IN_R_INPUT].channels = 1;
+	m->inputs[XFXChainModule::IN_R_INPUT].setVoltage(-0.5f, 0);
+	m->processBypass(args);
+	fails += chainWidgetFail(std::fabs(m->outputs[XFXChainModule::OUT_L_OUTPUT].getVoltage() - 1.25f) < 1e-5f, "bypass stereo keeps left");
+	fails += chainWidgetFail(std::fabs(m->outputs[XFXChainModule::OUT_R_OUTPUT].getVoltage() + 0.5f) < 1e-5f, "bypass stereo keeps right");
+	delete m;
+	if (!fails) std::printf("bypass mono copy ok\n");
+	return fails;
 }
 
 #endif // CHAIN_SELF_TEST

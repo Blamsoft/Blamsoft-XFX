@@ -165,6 +165,11 @@ private:
     TJBox_Float32 lfo_sample_left_filtered;
     TJBox_Float32 lfo_sample_right_filtered;
     TJBox_Float32 lfo_freq_smooth;
+    float dcFbX[2];
+    float dcFbY[2];
+    float dcOutX[2];
+    float dcOutY[2];
+    float spreadGain;
     // Oversampling
     //circular_buffer_t *in_samples;
     //circular_buffer_t *up_samples;
@@ -188,5 +193,9 @@ public:
     
     void reset(void) {
         lfo->reset();
+        dcFbX[0] = dcFbX[1] = dcFbY[0] = dcFbY[1] = 0.f;
+        dcOutX[0] = dcOutX[1] = dcOutY[0] = dcOutY[1] = 0.f;
+        spreadGain = 1.f;
+        feedback_sample = zeros;
     }
 };

@@ -27,6 +27,9 @@ phaser_t::phaser_t(data_t const *const properties_init, routing_t *const routing
     lfo_sample_left_filtered = 0.0;
     lfo_sample_right_filtered = 0.0;
     lfo_freq_smooth = 0.0;
+    dcFbX[0] = dcFbX[1] = dcFbY[0] = dcFbY[1] = 0.f;
+    dcOutX[0] = dcOutX[1] = dcOutY[0] = dcOutY[1] = 0.f;
+    spreadGain = 1.f;
     for (int i = 0; i < 6; i++) {
         apfs_l[i] = new apf_t();
         apfs_r[i] = new apf_t();
@@ -305,6 +308,13 @@ float4x32 phaser_t::tick(int enable, float4x32 input) {
                 lfo_sample_left = properties->fx_phaser_freq_with_mod_filtered + (1 - properties->fx_phaser_freq_with_mod_filtered)*(0.5f + 0.5f*lfo_sample_left);
                 lfo_sample_right = properties->fx_phaser_freq_with_mod_filtered + (1 - properties->fx_phaser_freq_with_mod_filtered)*(0.5f + 0.5f*lfo_sample_right);
             }
+            // Spread scales the left/right sweep difference. At 0% both sides use one sweep.
+            {
+                float spread01 = properties->fx_phaser_spread_with_mod_value * 0.01f;
+                if (spread01 < 0.f) spread01 = 0.f;
+                else if (spread01 > 1.f) spread01 = 1.f;
+                lfo_sample_right = lfo_sample_left + spread01 * (lfo_sample_right - lfo_sample_left);
+            }
             //TJBox_Float32 apf_fcs[6];
             //apf_fcs[0] = 16  + (1600  - 16 )*lfo_sample_left_filtered;
             //apf_fcs[1] = 33  + (3300  - 33 )*lfo_sample_left_filtered;
@@ -347,6 +357,8 @@ float4x32 phaser_t::tick(int enable, float4x32 input) {
             }
             //filt_samples->pushSample(output_up);
             feedback_sample = output_up;
+            feedback_sample[0] = dcBlock(feedback_sample[0], dcFbX[0], dcFbY[0], (float)INTERNAL_SAMPLE_RATE);
+            feedback_sample[1] = dcBlock(feedback_sample[1], dcFbX[1], dcFbY[1], (float)INTERNAL_SAMPLE_RATE);
             //}
             //oversampler->downsample(filt_samples, out_samples, oversample_factor);
             output = output_up; //out_samples->popSample();
@@ -366,6 +378,8 @@ float4x32 phaser_t::tick(int enable, float4x32 input) {
             }
             TJBox_Float32 l_delayed = delay_line_l->delayed(delay_l);
             TJBox_Float32 r_delayed = delay_line_r->delayed(delay_r);
+            l_delayed = dcBlock(l_delayed, dcFbX[0], dcFbY[0], (float)INTERNAL_SAMPLE_RATE);
+            r_delayed = dcBlock(r_delayed, dcFbX[1], dcFbY[1], (float)INTERNAL_SAMPLE_RATE);
             delay_line_l->pushSample(input[0] + feedback_amount_vec[0]*l_delayed);
             delay_line_r->pushSample(input[1] + feedback_amount_vec[1]*r_delayed);
             delay_line_l->popSample();
@@ -381,16 +395,20 @@ float4x32 phaser_t::tick(int enable, float4x32 input) {
             output[0] = chorus_out_l;
             output[1] = chorus_out_r;
         }
-        float4x32 output_spread = zeros;
-        output_spread[0] = (0.5f + 0.5f*0.01f*properties->fx_phaser_spread_with_mod_value)*output[0] + 0.5f*(1 - 0.01f*properties->fx_phaser_spread_with_mod_value)*output[1];
-        output_spread[1] = (0.5f + 0.5f*0.01f*properties->fx_phaser_spread_with_mod_value)*output[1] + 0.5f*(1 - 0.01f*properties->fx_phaser_spread_with_mod_value)*output[0];
+        output[0] = dcBlock(output[0], dcOutX[0], dcOutY[0], (float)INTERNAL_SAMPLE_RATE);
+        output[1] = dcBlock(output[1], dcOutX[1], dcOutY[1], (float)INTERNAL_SAMPLE_RATE);
+        {
+            float spread01 = properties->fx_phaser_spread_with_mod_value * 0.01f;
+            stereoSpread(spread01, output[0], output[1], spreadGain);
+        }
+        float4x32 wet = output;
         if (properties->fx_phaser_num_stages_value <= 6) {
             float4x32 mix_vec = {0.5f*0.01f*properties->fx_phaser_mix_with_mod_value, 0.5f*0.01f*properties->fx_phaser_mix_with_mod_value, 0.0, 0.0};
-            output = (ones - mix_vec)*input + mix_vec*output_spread;
+            output = (ones - mix_vec)*input + mix_vec*wet;
         }
         else {
             float4x32 mix_vec = {0.01f*properties->fx_phaser_mix_with_mod_value, 0.01f*properties->fx_phaser_mix_with_mod_value, 0.0, 0.0};
-            output = (ones - mix_vec)*input + mix_vec*output_spread;
+            output = (ones - mix_vec)*input + mix_vec*wet;
         }
     }
     return output;

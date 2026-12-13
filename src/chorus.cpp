@@ -27,6 +27,11 @@ chorus_t::chorus_t(data_t const *const properties_init) : properties(properties_
 	chorus_rate_value = 0.0;
 	values = zeros;
 	values_filtered = zeros;
+	dcFbX[0] = dcFbX[1] = dcFbY[0] = dcFbY[1] = 0.f;
+	dcOutX[0] = dcOutX[1] = dcOutY[0] = dcOutY[1] = 0.f;
+	spreadGain = 1.f;
+	delayHoldL = delayHoldR = 0.f;
+	delayHoldInit = false;
 }
 
 chorus_t::~chorus_t() {
@@ -63,6 +68,10 @@ inline TJBox_Float32 chorus_t::triangle_sample(TJBox_Float32 x) {
 void chorus_t::reset(void) {
 	delay_line_l->clear();
 	delay_line_r->clear();
+	dcFbX[0] = dcFbX[1] = dcFbY[0] = dcFbY[1] = 0.f;
+	dcOutX[0] = dcOutX[1] = dcOutY[0] = dcOutY[1] = 0.f;
+	spreadGain = 1.f;
+	delayHoldInit = false;
 }
 
 // Dimension-D Style Chorus
@@ -76,6 +85,8 @@ float4x32 chorus_t::tick(int enable, float4x32 samples) {
 	if (enable && !chorus_enable_prev) {
 		delay_line_l->clear();
 		delay_line_r->clear();
+		delayHoldInit = false;
+		spreadGain = 1.f;
 	}
 	chorus_enable_prev = enable != 0;
 	if (enable) {
@@ -132,20 +143,41 @@ float4x32 chorus_t::tick(int enable, float4x32 samples) {
 			if (delay_r < 0.0) {
 				delay_r = 0.0;
 			}
+			// A normal chorus moves the read by a small fraction of a sample.
+			// Extreme depth and rate are limited so the linear read does not alias.
+			if (!delayHoldInit) {
+				delayHoldL = delay_l;
+				delayHoldR = delay_r;
+				delayHoldInit = true;
+			}
+			else {
+				const float maxStep = 0.35f;
+				float stepL = delay_l - delayHoldL;
+				float stepR = delay_r - delayHoldR;
+				if (stepL > maxStep) delay_l = delayHoldL + maxStep;
+				else if (stepL < -maxStep) delay_l = delayHoldL - maxStep;
+				if (stepR > maxStep) delay_r = delayHoldR + maxStep;
+				else if (stepR < -maxStep) delay_r = delayHoldR - maxStep;
+				delayHoldL = delay_l;
+				delayHoldR = delay_r;
+			}
 			TJBox_Float32 l_delayed = delay_line_l->delayed(delay_l);
 			TJBox_Float32 r_delayed = delay_line_r->delayed(delay_r);
-			delay_line_l->pushSample(samples[0] + 0.01f*values_filtered[FEEDBACK_VALUE]*l_delayed);
-			delay_line_r->pushSample(samples[1] + 0.01f*values_filtered[FEEDBACK_VALUE]*r_delayed);
+			float fbL = dcBlock(l_delayed, dcFbX[0], dcFbY[0], (float)INTERNAL_SAMPLE_RATE);
+			float fbR = dcBlock(r_delayed, dcFbX[1], dcFbY[1], (float)INTERNAL_SAMPLE_RATE);
+			delay_line_l->pushSample(samples[0] + 0.01f*values_filtered[FEEDBACK_VALUE]*fbL);
+			delay_line_r->pushSample(samples[1] + 0.01f*values_filtered[FEEDBACK_VALUE]*fbR);
 			delay_line_l->popSample();
 			delay_line_r->popSample();
             float4x32 delayed = {l_delayed, r_delayed, 0.0, 0.0};
             float4x32 delayed_neg_hp = vcf->hp_1(INTERNAL_SAMPLE_RATE, 500, -delayed);
 			TJBox_Float32 l_delayed_neg_hp = delayed_neg_hp[0];
 			TJBox_Float32 r_delayed_neg_hp = delayed_neg_hp[1];
-			TJBox_Float32 chorus_out_l = l_delayed + 0.6f*r_delayed_neg_hp;
-			TJBox_Float32 chorus_out_r = r_delayed + 0.6f*l_delayed_neg_hp;
-			//chorus_out_l /= 1.6f;
-			//chorus_out_r /= 1.6f;
+			float chorus_out_l = l_delayed + 0.6f*r_delayed_neg_hp;
+			float chorus_out_r = r_delayed + 0.6f*l_delayed_neg_hp;
+			chorus_out_l = dcBlock(chorus_out_l, dcOutX[0], dcOutY[0], (float)INTERNAL_SAMPLE_RATE);
+			chorus_out_r = dcBlock(chorus_out_r, dcOutX[1], dcOutY[1], (float)INTERNAL_SAMPLE_RATE);
+			stereoSpread(properties->fx_chorus_spread_filtered, chorus_out_l, chorus_out_r, spreadGain);
 			samples[0] = values_filtered[MIX_VALUE]*chorus_out_l + (1 - values_filtered[MIX_VALUE])*samples[0];
 			samples[1] = values_filtered[MIX_VALUE]*chorus_out_r + (1 - values_filtered[MIX_VALUE])*samples[1];
 			silence_counter++;
@@ -153,15 +185,6 @@ float4x32 chorus_t::tick(int enable, float4x32 samples) {
 		if (my_fabs(samples[0]) > 2e-8 || my_fabs(samples[1]) > 2e-8) {
 			silence_counter = 0;
 		}
-	}
-	if (enable) {
-		TJBox_Float32 s = properties->fx_chorus_spread_filtered;
-		if (s < 0.f) s = 0.f;
-		else if (s > 1.f) s = 1.f;
-		TJBox_Float32 l = samples[0];
-		TJBox_Float32 r = samples[1];
-		samples[0] = (0.5f + 0.5f * s) * l + 0.5f * (1.f - s) * r;
-		samples[1] = (0.5f + 0.5f * s) * r + 0.5f * (1.f - s) * l;
 	}
     return samples;
 }

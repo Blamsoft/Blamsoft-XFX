@@ -32,6 +32,10 @@ private:
     TJBox_Float32 l_delay_time_filtered;
 	TJBox_Float32 r_delay_time_filtered;
 	TJBox_Float32 lfo_x;
+	float dcFbX[2];
+	float dcFbY[2];
+	float dcOutX[2];
+	float dcOutY[2];
 	class circular_buffer_mono_t *delay_line_l;
 	class circular_buffer_mono_t *delay_line_r;
 	class vcf_t *vcf_hp;
