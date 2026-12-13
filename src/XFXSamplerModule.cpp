@@ -2369,10 +2369,10 @@ struct XFXSamplerWidget : ModuleWidget {
 		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(330.24f, 279.3f), module, XFXSamplerModule::CV_ATTEN3));
 		addIn(38.f, 324.7f, XFXSamplerModule::IN_L_INPUT);
 		addIn(78.f, 324.7f, XFXSamplerModule::IN_R_INPUT);
-		addParam(createParamCentered<XFXSamplerSwitch>(Vec(105.26f, 324.7f), module, XFXSamplerModule::MONITOR_PARAM));
-		addIn(159.06f, 324.7f, XFXSamplerModule::SYNC_INPUT);
-		addIn(205.37f, 324.7f, XFXSamplerModule::REC_GATE_INPUT);
-		addOut(249.57f, 324.7f, XFXSamplerModule::TRIG_OUTPUT);
+		addParam(createParamCentered<XFXSamplerSwitch>(Vec(115.70f, 324.7f), module, XFXSamplerModule::MONITOR_PARAM));
+		addIn(153.40f, 324.7f, XFXSamplerModule::SYNC_INPUT);
+		addIn(196.26f, 324.7f, XFXSamplerModule::REC_GATE_INPUT);
+		addOut(239.13f, 324.7f, XFXSamplerModule::TRIG_OUTPUT);
 		addOut(282.f, 324.7f, XFXSamplerModule::OUT_L_OUTPUT);
 		addOut(322.f, 324.7f, XFXSamplerModule::OUT_R_OUTPUT);
 

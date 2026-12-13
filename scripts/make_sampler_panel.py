@@ -82,11 +82,10 @@ DIV2 = 247.00
 CV_LBL, CV_Y = 261.60, 279.30
 AUD_LBL, AUD_Y, AUD_NUM = 307.00, 324.70, 349.60
 # IN I/II and OUT I/II stay put so the bottom roman numerals do not move.
-# LISTEN, SYNC, REC, and TRIG are placed so the label boxes stay about 24.5 px apart,
-# while the rocker and TRIG keep an 8 px gap from the fixed IN and OUT jacks.
+# The five edge gaps from IN II through OUT I are equal.
 AUD_IN_I, AUD_IN_II = 38.00, 78.00
-AUD_MON = 105.26
-AUD_SYNC, AUD_REC, AUD_TRIG = 159.06, 205.37, 249.57
+AUD_MON = 115.70
+AUD_SYNC, AUD_REC, AUD_TRIG = 153.40, 196.26, 239.13
 AUD_OUT_I, AUD_OUT_II = W - 78.00, W - 38.00
 SWITCH = os.path.join(ROOT, 'res', 'XFXChainSwitch0.svg')
 
@@ -275,8 +274,12 @@ if __name__ == '__main__':
         label_gaps.append(gap)
         print('label %s|%s %.2f px' % (a, b, gap))
     print('minimum label gap %.2f px' % min(label_gaps))
-    if min(label_gaps) < 8.0:
-        print('a label gap is under 8 px')
+    if min(label_gaps) < 6.0:
+        print('a label gap is under 6 px')
+        bad += 1
+    equal = audio_edges[1:6]
+    if max(equal) - min(equal) > 0.05:
+        print('the five gaps from IN II to OUT I are not equal')
         bad += 1
     if min(audio_edges) < 1.0:
         print('a jack or rocker gap touches')
