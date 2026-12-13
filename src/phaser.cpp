@@ -395,11 +395,15 @@ float4x32 phaser_t::tick(int enable, float4x32 input) {
             output[0] = chorus_out_l;
             output[1] = chorus_out_r;
         }
-        output[0] = dcBlock(output[0], dcOutX[0], dcOutY[0], (float)INTERNAL_SAMPLE_RATE);
-        output[1] = dcBlock(output[1], dcOutX[1], dcOutY[1], (float)INTERNAL_SAMPLE_RATE);
         {
+            float wetL = output[0];
+            float wetR = output[1];
+            wetL = dcBlock(wetL, dcOutX[0], dcOutY[0], (float)INTERNAL_SAMPLE_RATE);
+            wetR = dcBlock(wetR, dcOutX[1], dcOutY[1], (float)INTERNAL_SAMPLE_RATE);
             float spread01 = properties->fx_phaser_spread_with_mod_value * 0.01f;
-            stereoSpread(spread01, output[0], output[1], spreadGain);
+            stereoSpread(spread01, wetL, wetR, spreadGain);
+            output[0] = wetL;
+            output[1] = wetR;
         }
         float4x32 wet = output;
         if (properties->fx_phaser_num_stages_value <= 6) {
