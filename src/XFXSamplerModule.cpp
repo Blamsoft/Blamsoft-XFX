@@ -2209,7 +2209,7 @@ struct XFXSamplerWidget : ModuleWidget {
 			BankTab* bank = new BankTab();
 			bank->module = module;
 			bank->index = i;
-			bank->box.pos = Vec(66.51f + i * 26.f, 35.f);
+			bank->box.pos = Vec(294.33f + i * 26.f, 35.f);
 			bank->box.size = Vec(22.f, 15.f);
 			addChild(bank);
 		}

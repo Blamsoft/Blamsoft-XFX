@@ -107,10 +107,11 @@ def build(tab_idx, artwork=True, lit=('PLAY',)):
     bx, by, bw, bh = 14, FUNC_Y, W - 28, 26
     e.append(f'<rect x="{bx}" y="{by}" width="{bw}" height="{bh}" rx="4" style="fill: {DISP};stroke: {CREAM};stroke-miterlimit: 10"/>')
     e.append(f'<line x1="16" y1="{DIV2}" x2="{W - 16}" y2="{DIV2}" style="fill: none;stroke: {DARKLINE};stroke-miterlimit: 10"/>')
-    # A and B sit above the display, left-aligned with it, clear of the logo and the SAMPLER subtitle.
+    # A then B, same size and y, right edge flush with the display.
     ab_y, ab_h, ab_w, ab_gap = 35.0, 15.0, 22.0, 4.0
+    ab_x0 = DISP_X + 275.82 - (2 * ab_w + ab_gap)
     for i, lab in enumerate(('A', 'B')):
-        x = DISP_X + i * (ab_w + ab_gap)
+        x = ab_x0 + i * (ab_w + ab_gap)
         on = i == 0
         e.append(f'<rect x="{x:.2f}" y="{ab_y:.2f}" width="{ab_w:.2f}" height="{ab_h:.2f}" rx="3" style="fill: {ACCENT if on else DISP};stroke: {CREAM};stroke-miterlimit: 10"/>')
         e.append(text(lab, x + ab_w / 2, ab_y + ab_h / 2 + 3.2, fill=BG if on else CREAM, size=9))
@@ -172,8 +173,9 @@ def spacing_problems(tab_idx):
     add('subtitle', (W / 2 - sw / 2, 43.35 - 7, W / 2 + sw / 2, 43.35))
     add('logo', (20, 18, 340, 33))
     add('display', (DISP_X, DISP_Y, DISP_X + 275.82, DISP_Y + DISP_H))
+    ab_x0 = DISP_X + 275.82 - (2 * 22.0 + 4.0)
     for i, lab in enumerate(('A', 'B')):
-        x = DISP_X + i * (22.0 + 4.0)
+        x = ab_x0 + i * (22.0 + 4.0)
         add('bank ' + lab, (x, 35.0, x + 22.0, 50.0))
     upper = [('V/OCT', 27.11, None), ('GATE', 83.11, None), ('VEL', 139.11, None),
              ('CV 1', 195.11, 223.11), ('CV 2', 251.11, 279.11), ('CV 3', 307.11, 335.11)]
