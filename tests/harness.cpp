@@ -351,6 +351,14 @@ static void test_lookups() {
 			return;
 		}
 	}
+	// pi*kMaxCutoffRatio must stay under the tan pole (pi/2 ≈ 1.571). 0.46*pi ≈ 1.445.
+	{
+		float arg = PI * kMaxCutoffRatio;
+		float t = tan_lookup(arg);
+		float alpha = (t - 1.f) / (t + 1.f);
+		if (!(arg < 1.52f) || !(t > 1.f) || !std::isfinite(t) || !(alpha > -1.f && alpha < 1.f))
+			fail("cutoff ratio reaches the tan pole");
+	}
 	if (std::fabs(tanh_lookup(0.f)) > 1e-6f) fail("tanh lookup of 0");
 	if (tanh_lookup(1e30f) < 0.99f) fail("tanh lookup of +huge");
 	if (tanh_lookup(-1e30f) > -0.99f) fail("tanh lookup of -huge");
@@ -363,6 +371,13 @@ static void test_lookups() {
 			fail("vcf filter returned a non-finite value");
 			return;
 		}
+	}
+	{
+		float fc = kMaxCutoffRatio * 24000.f;
+		float4x32 lo = vcf.lp_1(24000, fc, tone);
+		float4x32 hi = vcf.hp_1(24000, fc, tone);
+		if (!finitePair(lo[0], lo[1]) || !finitePair(hi[0], hi[1]))
+			fail("one-pole at the cutoff cap");
 	}
 	std::printf("lookups finite\n");
 }

@@ -26,10 +26,10 @@ static float phaserMidiHz(float hz) {
 }
 
 // Stage tops were chosen for 48 kHz (up to 16 kHz, and stage 6 at Nyquist).
-// At 24 kHz those sit past the tan pole. Keep each sweep inside 0.45*fs.
+// At 24 kHz those sit past the tan pole. Keep each sweep inside kMaxCutoffRatio*fs.
 static void phaserApfRange(float fs, float* mn, float* mx) {
     if (!(fs > 1.f)) fs = 48000.f;
-    float cap = 0.45f * fs;
+    float cap = kMaxCutoffRatio * fs;
     static const float kMin[6] = {16.f, 33.f, 48.f, 98.f, 160.f, 260.f};
     static const float kMax[6] = {1600.f, 3300.f, 4800.f, 9800.f, 16000.f, 1.0e9f};
     for (int i = 0; i < 6; i++) {

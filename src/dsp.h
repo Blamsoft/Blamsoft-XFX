@@ -114,14 +114,17 @@ static inline float fastpow2(float p) {
 	return v.f;
 }
 
-// Bilinear filters use tan(pi*fc/fs). Past Nyquist that argument crosses pi/2,
-// the tan table (which continues to 2 rad) goes negative, and the recursion
-// diverges. 0.45*fs stays at about 1.41 rad, under the pole.
+// Highest bilinear cutoff, as a fraction of the sample rate. pi*0.46 is about
+// 1.445 rad, 0.126 rad under pi/2, so tan stays finite and positive in the
+// one-pole, biquad, and tan-table paths. Past pi/2 the table (which continues
+// to 2 rad) goes negative and the recursion diverges.
+static const float kMaxCutoffRatio = 0.46f;
+
 // A failed comparison also rejects NaN, so this does not need a bit test.
 inline float xfxCutoffHz(float freq, float sampleRate) {
 	if (!(sampleRate > 1.f)) sampleRate = 48000.f;
 	if (!(freq > 1.f)) freq = 1.f;
-	float limit = 0.45f * sampleRate;
+	float limit = kMaxCutoffRatio * sampleRate;
 	if (freq > limit) freq = limit;
 	return freq;
 }

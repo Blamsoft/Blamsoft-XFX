@@ -14,7 +14,7 @@ Poly cables on IN L, IN R, SIDE, and the CV inputs are summed to one channel; th
 
 ### 2.0.4
 
-Phaser and distortion no longer produce NaN at sample rates below 44.1 kHz. Cutoffs in the compressor, EQ, chorus, phaser, distortion, delay, and reverb are limited to 45% of the sample rate, so a 24 kHz project no longer pushes a filter past Nyquist. Knob smoothers, the chorus silence window, and the delay reverse crossfade follow the sample rate instead of a fixed 44.1 kHz sample count. A host rate below 1 Hz is treated as 48 kHz.
+Phaser and distortion no longer produce NaN at sample rates below 44.1 kHz. Cutoffs in the compressor, EQ, chorus, phaser, distortion, delay, and reverb are limited to 46% of the sample rate, so a 24 kHz project no longer pushes a filter past Nyquist. Knob smoothers, the chorus silence window, and the delay reverse crossfade follow the sample rate instead of a fixed 44.1 kHz sample count. A host rate below 1 Hz is treated as 48 kHz.
 
 The 2.0.3 checks that replaced a non-finite sample with silence, and muted the phaser when its input or feedback was non-finite, are removed. Those checks hid this sample-rate bug. Filter, allpass, and LFO memory is still initialized to zero and cleared on reset, and tempo and LFO divisions stay clamped away from zero.
 
