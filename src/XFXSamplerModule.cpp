@@ -1702,7 +1702,7 @@ struct XFXSamplerWidget : ModuleWidget {
 
 		WaveDisplay* wave = new WaveDisplay();
 		wave->module = module;
-		wave->box.pos = Vec(70.18f, 52.f);
+		wave->box.pos = Vec(66.51f, 52.f);
 		wave->box.size = Vec(275.82f, 59.f);
 		addChild(wave);
 
