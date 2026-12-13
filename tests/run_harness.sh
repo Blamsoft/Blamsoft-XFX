@@ -1,0 +1,36 @@
+#!/bin/sh
+# Builds and runs the headless checks. Linux x64 only.
+# RACK_DIR is an unpacked Rack SDK for lin-x64.
+# LEAK_ONLY=1 creates, processes, saves, loads, and destroys the module.
+# SANITIZE=address turns on AddressSanitizer and LeakSanitizer.
+# VALGRIND=1 runs the same binary under valgrind (do not combine with SANITIZE).
+set -eu
+cd "$(dirname "$0")/.."
+RACK_DIR="$(cd "${RACK_DIR:-Rack-SDK}" && pwd)"
+OUT="${OUT:-/tmp/xfx-harness}"
+mkdir -p "$OUT"
+SAN_FLAGS=""
+MATH_FLAGS="-funsafe-math-optimizations"
+if [ -n "${SANITIZE:-}" ]; then
+	SAN_FLAGS="-fsanitize=$SANITIZE"
+	if [ "$SANITIZE" = "thread" ]; then
+		MATH_FLAGS=""
+	fi
+fi
+# shellcheck disable=SC2086
+g++ -std=c++11 -O1 -pthread -march=nehalem $MATH_FLAGS -fno-strict-aliasing \
+  $SAN_FLAGS \
+  -DCHAIN_SELF_TEST \
+  -I src -I "$RACK_DIR/include" -I "$RACK_DIR/dep/include" \
+  tests/harness.cpp src/*.cpp -L"$RACK_DIR" -lRack -Wl,-rpath,"$RACK_DIR" -o "$OUT/harness"
+export CHAIN_PLUGIN_DIR="$PWD"
+if [ -n "${VALGRIND:-}" ]; then
+	exec valgrind --leak-check=full --show-leak-kinds=definite \
+		--errors-for-leak-kinds=definite --error-exitcode=1 \
+		"$OUT/harness"
+fi
+if [ "${SANITIZE:-}" = "address" ]; then
+	export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=1:halt_on_error=1}"
+	export LSAN_OPTIONS="${LSAN_OPTIONS:-exitcode=1}"
+fi
+"$OUT/harness"

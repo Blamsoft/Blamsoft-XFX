@@ -13,7 +13,7 @@
 	"donateUrl": "",
 	"modules": [
 		{
-			"slug": "XFXChain",
+			"slug": "Chain",
 			"name": "XFX Chain",
 			"description": "A multi-effects module with seven chainable effects, sidechaining, clock sync, and assignable CV inputs.",
 			"tags": ["Effect", "Compressor", "Equalizer", "Chorus", "Phaser", "Distortion", "Delay", "Reverb"]

@@ -49,6 +49,9 @@ private:
 public:
 	// Public Interface
 	delay_t(data_t const *const properties_init, routing_t *const routing_init);
+	~delay_t();
+	delay_t(const delay_t&) = delete;
+	delay_t& operator=(const delay_t&) = delete;
 	float4x32 tick(int enable, float4x32 input);
 	void reset(void);
 };

@@ -465,6 +465,9 @@ public:
 	int voice;
 	// Public Interface
 	reverb_t(data_t const *const properties_init, routing_t *const routing_init);
+	~reverb_t();
+	reverb_t(const reverb_t&) = delete;
+	reverb_t& operator=(const reverb_t&) = delete;
 	float4x32 tick(int enable, float4x32 input);
 	void reset(void);
 };

@@ -18,4 +18,8 @@ circular_buffer_mono_t::circular_buffer_mono_t(bool large) :
 	}
 }
 
+circular_buffer_mono_t::~circular_buffer_mono_t() {
+	delete[] samples;
+}
+
 

@@ -822,6 +822,10 @@ static void test_play_pos_wrap() {
 }
 
 int main() {
+	extern int chainCheckLeaks();
+	if (std::getenv("LEAK_ONLY")) {
+		return chainCheckLeaks();
+	}
 	const char* names[] = {"comp", "eq", "chorus", "phaser", "dist", "delay", "reverb"};
 	for (int sr : {44100, 48000}) {
 		for (int i = 0; i < 7; i++) one_effect(names[i], i, sr);
@@ -921,6 +925,8 @@ int main() {
 		std::printf("%d play-pos failure(s)\n", playFails);
 		return 1;
 	}
+	extern int chainCheckLeaks();
+	if (chainCheckLeaks()) return 1;
 	std::printf("all checks passed\n");
 	return 0;
 }

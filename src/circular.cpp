@@ -13,4 +13,8 @@ circular_buffer_t::circular_buffer_t() :
 	}
 }
 
+circular_buffer_t::~circular_buffer_t() {
+	delete[] samples;
+}
+
 

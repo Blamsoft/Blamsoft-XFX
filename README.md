@@ -39,11 +39,15 @@ The plugin is Blamsoft XFX and the module is XFX Chain, formerly XFX Orbit (beta
 
 Delay Tone is a 2-pole filter, and the high-pass end sits lower, so the extremes still speak in the screaming-feedback range.
 
+### Library review
+
+The module slug is `Chain`. The display name stays XFX Chain, and the plugin slug stays `Blamsoft-XFX`. Deleting the module frees the effect buffers.
+
 ## Building
 
 This is a [VCV Rack](https://vcvrack.com) plugin. It is built with the Rack plugin Makefile framework: set `RACK_DIR` to the Rack SDK (it defaults to `../..`, i.e. this folder is placed two levels below the Rack SDK, such as in `plugins/`) and run `make`. `make dist` packages the plugin.
 
-A headless audio check lives in `tests/harness.cpp`. It links the effect sources without the Rack SDK.
+A headless audio check lives in `tests/harness.cpp` and is built by `tests/run_harness.sh` against the Rack SDK. `LEAK_ONLY=1` creates, processes, saves, loads, and destroys the module. AddressSanitizer and valgrind run that path.
 
 ## License
 

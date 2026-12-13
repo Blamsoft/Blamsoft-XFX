@@ -38,6 +38,18 @@ distortion_t::distortion_t(data_t const *const properties_init, routing_t *const
     fx_dist_tone_2_value_prev = -999;
 }
 
+distortion_t::~distortion_t() {
+    delete in_samples;
+    delete up_samples;
+    delete dist_samples;
+    delete out_samples;
+    delete oversampler;
+    delete vcf_hp_1;
+    delete vcf_hp_2;
+    delete vcf_lp_1;
+    delete vcf_lp_2;
+}
+
 void distortion_t::reset(void) {
     in_samples->clear();
     up_samples->clear();

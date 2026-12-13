@@ -72,6 +72,9 @@ public:
         my_rand = new my_rand_t();
         my_rand_hold = zeros;
     }
+    ~phaser_lfo_t();
+    phaser_lfo_t(const phaser_lfo_t&) = delete;
+    phaser_lfo_t& operator=(const phaser_lfo_t&) = delete;
     
     void set_x(TJBox_Float32 x_new) {
         x = x_new;
@@ -178,6 +181,9 @@ private:
 public:
     // Public Interface
     phaser_t(data_t const *const properties_init, routing_t *const routing_init);
+    ~phaser_t();
+    phaser_t(const phaser_t&) = delete;
+    phaser_t& operator=(const phaser_t&) = delete;
     float4x32 tick(int enable, float4x32 input);
     
     void reset(void) {

@@ -281,5 +281,8 @@ private:
 public:
     // Public Interface
     eq_t(data_t const *const properties_init, routing_t *const routing_init);
+    ~eq_t();
+    eq_t(const eq_t&) = delete;
+    eq_t& operator=(const eq_t&) = delete;
     float4x32 tick(int enable, float4x32 input);
 };

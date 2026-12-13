@@ -75,3 +75,33 @@ jobs:
           name: Blamsoft-XFX-2.0.0-${{ matrix.arch }}
           path: dist/*.vcvplugin
           if-no-files-found: error
+
+  harness:
+    name: harness (lin-x64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y build-essential unzip jq zstd libjack-jackd2-dev libpulse-dev
+      - name: Download Rack SDK lin-x64
+        run: |
+          curl -fL -o rack-sdk.zip "https://vcvrack.com/downloads/Rack-SDK-${RACK_SDK_VERSION}-lin-x64.zip"
+          unzip -q rack-sdk.zip
+          test -f Rack-SDK/plugin.mk
+      - name: Build and run the headless checks
+        run: RACK_DIR="$PWD/Rack-SDK" sh tests/run_harness.sh
+
+  asan:
+    name: asan (lin-x64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y build-essential unzip jq zstd libjack-jackd2-dev libpulse-dev valgrind
+      - name: Download Rack SDK lin-x64
+        run: |
+          curl -fL -o rack-sdk.zip "https://vcvrack.com/downloads/Rack-SDK-${RACK_SDK_VERSION}-lin-x64.zip"
+          unzip -q rack-sdk.zip
+          test -f Rack-SDK/plugin.mk
+      - name: LeakSanitizer construct, process, save, destroy
+        run: SANITIZE=address LEAK_ONLY=1 RACK_DIR="$PWD/Rack-SDK" sh tests/run_harness.sh
+      - name: valgrind construct, process, save, destroy
+        run: VALGRIND=1 LEAK_ONLY=1 OUT=/tmp/xfx-valgrind RACK_DIR="$PWD/Rack-SDK" sh tests/run_harness.sh
