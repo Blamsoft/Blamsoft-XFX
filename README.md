@@ -12,6 +12,10 @@ Poly cables on IN L, IN R, SIDE, and the CV inputs are summed to one channel; th
 
 ## Changelog
 
+### 2.0.1
+
+Chorus spread now acts on the wet signal only, so Mix still sets the dry level, and the width law keeps the level steady from mono to full stereo. Phaser spread at 0% uses one sweep and identical left and right wet signals. A fixed highpass, about 8 Hz, removes DC from the chorus, phaser, delay, and distortion. Extreme chorus modulation is slew-limited so the delay read does not alias, the reverb tank output has a gentle 10 kHz lowpass, and Rack bypass copies a left-only input to both outputs.
+
 ### Beta 3
 
 Patching a cable into SYNC switches Chorus Rate, Phaser Rate, Delay Left Time, Delay Right Time, Delay Mod Rate, and Reverb Mod Rate from free units (Hz or ms) to note divisions (`1/8 div`). Unplug the cable and those controls go back to free time. There is no separate menu for this.

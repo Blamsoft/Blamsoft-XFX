@@ -455,6 +455,9 @@ private:
 	TJBox_Float32 reverb_mix_value;
 	TJBox_Float32 reverb_mix_value_filtered;
 	TJBox_Float32 reverb_mix_value_filtered_prev;
+	float wetLpL;
+	float wetLpR;
+	float wetLpA;
 	// functions
     TJBox_Float32 tri_sample(TJBox_Float32 x_offset);
 	// GUI Interface
