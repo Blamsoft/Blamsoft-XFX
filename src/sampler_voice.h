@@ -36,9 +36,12 @@ struct SamplerZone {
 
 struct SamplerVoice {
 	double phase;
+	double readPos;
+	int readValid;
 	int zone;
 	float level;
 	double analysis;
+	double stretchOrigin;
 	int stretchAge;
 	float stretchL[kStretchFrame];
 	float stretchR[kStretchFrame];
@@ -81,9 +84,12 @@ struct SamplerVoice {
 	}
 	void reset() {
 		phase = 0.0;
+		readPos = 0.0;
+		readValid = 0;
 		zone = -1;
 		level = 1.f;
 		analysis = 0.0;
+		stretchOrigin = 0.0;
 		stretchAge = 0;
 		grainTimer = 0;
 		blurFill = 0;

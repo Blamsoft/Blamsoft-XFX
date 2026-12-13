@@ -84,6 +84,8 @@ static void renderTape(SamplerVoice& voice, SamplerStore& store, int buffer, int
 		voice.phase -= len;
 	while (voice.phase < 0.0)
 		voice.phase += len;
+	voice.readPos = voice.phase;
+	voice.readValid = 1;
 	float l, r;
 	readWrapped(store, buffer, origin, length, voice.phase, render.interp, l, r);
 	out[0] = l * voice.level;
@@ -106,13 +108,15 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 			pitch = -pitch;
 		if (pitch < 0.001f)
 			pitch = 0.001f;
+		double frameStart = voice.analysis;
 		for (int i = 0; i < kStretchFrame; i++) {
 			float l, r;
-			readWrapped(store, buffer, origin, length, voice.analysis + (double)i * (double)pitch, render.interp, l, r);
+			readWrapped(store, buffer, origin, length, frameStart + (double)i * (double)pitch, render.interp, l, r);
 			voice.stretchL[i] = l;
 			voice.stretchR[i] = r;
 		}
 		double hop = (double)kStretchHop * (double)(render.timeRate < 0.f ? -render.timeRate : render.timeRate);
+		voice.stretchOrigin = frameStart;
 		voice.analysis += hop;
 		double len = (double)length;
 		while (voice.analysis >= len)
@@ -132,6 +136,8 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 		prevIndex = kStretchFrame - 1;
 	float l = voice.prevL[prevIndex] * (1.f - fade) + voice.stretchL[age] * fade;
 	float r = voice.prevR[prevIndex] * (1.f - fade) + voice.stretchR[age] * fade;
+	voice.readPos = voice.stretchOrigin + (double)age * (double)(render.pitchRatio < 0.f ? -render.pitchRatio : render.pitchRatio);
+	voice.readValid = 1;
 	voice.stretchAge++;
 	outL = l * voice.level;
 	outR = r * voice.level;
@@ -189,6 +195,8 @@ static void renderGrain(SamplerVoice& voice, SamplerStore& store, int buffer, in
 	float sumL = 0.f;
 	float sumR = 0.f;
 	int active = 0;
+	double scanPos = -1.0;
+	float scanWeight = -1.f;
 	for (int g = 0; g < kSamplerGrains; g++) {
 		if (voice.grainLen[g] < 2 || voice.grainAge[g] >= voice.grainLen[g])
 			continue;
@@ -205,9 +213,17 @@ static void renderGrain(SamplerVoice& voice, SamplerStore& store, int buffer, in
 		float pan = voice.grainPan[g];
 		sumL += l * window * (1.f - pan);
 		sumR += r * window * pan;
+		if (window >= scanWeight) {
+			scanWeight = window;
+			scanPos = voice.grainPos[g];
+		}
 		voice.grainPos[g] += (double)voice.grainInc[g];
 		voice.grainAge[g]++;
 		active++;
+	}
+	if (scanPos >= 0.0) {
+		voice.readPos = scanPos;
+		voice.readValid = 1;
 	}
 	if (active > 1) {
 		float scale = 1.f / (float)active;

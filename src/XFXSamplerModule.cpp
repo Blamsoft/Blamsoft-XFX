@@ -139,6 +139,10 @@ struct XFXSamplerModule : Module {
 	int undoOn;
 	int swapOn;
 	int swapArmed;
+	// UI thread posts 1 for buffer A or 2 for buffer B. Audio consumes it.
+	std::atomic<int> bankPick;
+	std::atomic<float> playheadNorm;
+	std::atomic<int> playheadBuffer;
 	int swapLeft;
 	int swapTotal;
 	int swapBuffer;
@@ -356,8 +360,8 @@ struct XFXSamplerModule : Module {
 		configButton(FN_SWAP, "Swap");
 		configButton(FN_LOAD, "Load");
 		configButton(FN_CROP, "Crop");
-		configSwitch(MONITOR_PARAM, 0.f, 1.f, 0.f, "Monitor", {"Off", "On"});
-		paramQuantities[MONITOR_PARAM]->description = "Mix the input into the output in every play mode.";
+		configSwitch(MONITOR_PARAM, 0.f, 1.f, 0.f, "Listen", {"Off", "On"});
+		paramQuantities[MONITOR_PARAM]->description = "Passes the input through to the output in all modes.";
 
 		for (int i = 0; i < kCvCount; i++)
 			configParam(CV_ATTEN1 + i, -1.f, 1.f, 0.f, string::f("CV %d - Trim", i + 1), "%", 0.f, 100.f, 0.f);
@@ -390,6 +394,9 @@ struct XFXSamplerModule : Module {
 		cropFlash = 0;
 		cropThresholdDb = -60.f;
 		monitorMix = 0.f;
+		bankPick.store(0);
+		playheadNorm.store(-1.f);
+		playheadBuffer.store(0);
 		resetTransport();
 		for (int c = 0; c < kSamplerVoices; c++) {
 			voices[c].reset();
@@ -665,12 +672,14 @@ struct XFXSamplerModule : Module {
 		return add;
 	}
 
-	void beginSwap(int fadeFrames) {
+	void beginSwapTo(int target, int fadeFrames) {
+		if (target < 0 || target > 1 || target == store.active)
+			return;
 		swapBuffer = store.active;
 		swapLen = store.length(swapBuffer);
 		for (int c = 0; c < kSamplerVoices; c++)
 			swapPhase[c] = voices[c].phase;
-		store.active = store.active ? 0 : 1;
+		store.active = target;
 		if (fadeFrames < 1)
 			fadeFrames = 1;
 		swapTotal = fadeFrames;
@@ -678,6 +687,16 @@ struct XFXSamplerModule : Module {
 		loopClock = 0.0;
 		for (int c = 0; c < kSamplerVoices; c++)
 			voices[c].phase = 0.0;
+	}
+
+	void beginSwap(int fadeFrames) {
+		beginSwapTo(store.active ? 0 : 1, fadeFrames);
+	}
+
+	void cancelArmedSwap() {
+		swapArmed = 0;
+		swapOn = 0;
+		params[FN_SWAP].setValue(0.f);
 	}
 
 	~XFXSamplerModule() override {
@@ -1293,6 +1312,21 @@ struct XFXSamplerModule : Module {
 		int fadeFrames = (int)(fadeMs * 0.001f * args.sampleRate);
 		if (fadeFrames < 1)
 			fadeFrames = 1;
+		int picked = bankPick.exchange(0, std::memory_order_acq_rel);
+		if (picked == 1 || picked == 2) {
+			int want = picked - 1;
+			bool pending = swapArmed != 0 || params[FN_SWAP].getValue() > 0.5f;
+			if (pending) {
+				cancelArmedSwap();
+				if (want != store.active) {
+					int quick = (int)(0.015f * args.sampleRate);
+					if (quick < 1)
+						quick = 1;
+					beginSwapTo(want, quick);
+					len = store.length(store.active);
+				}
+			}
+		}
 		bool swapButton = params[FN_SWAP].getValue() > 0.5f;
 		if (swapButton && !swapOn)
 			swapArmed = 1;
@@ -1525,6 +1559,7 @@ struct XFXSamplerModule : Module {
 			outR[c] = 0.f;
 		}
 		for (int c = 0; c < voiceLimit; c++) {
+			voices[c].readValid = 0;
 			float volts = 0.f;
 			if (inputs[VOCT_INPUT].isConnected())
 				volts = channelVoltage(inputs[VOCT_INPUT], c);
@@ -1774,6 +1809,30 @@ struct XFXSamplerModule : Module {
 			sumR += outR[c];
 		}
 
+		{
+			float norm = -1.f;
+			int shown = store.active;
+			for (int c = 0; c < voiceLimit; c++) {
+				if (!voices[c].readValid || win < 2)
+					continue;
+				double pos = voices[c].readPos;
+				double span = (double)win;
+				while (pos >= span)
+					pos -= span;
+				while (pos < 0.0)
+					pos += span;
+				double total = (double)len;
+				if (total > 1.0)
+					norm = (float)(((double)origin + pos) / total);
+				break;
+			}
+			if (norm < 0.f)
+				norm = -1.f;
+			else if (norm > 1.f)
+				norm = 1.f;
+			playheadBuffer.store(shown, std::memory_order_relaxed);
+			playheadNorm.store(norm, std::memory_order_release);
+		}
 		if (swapLeft > 0)
 			swapLeft--;
 		if (seamLeft > 0)
@@ -1953,6 +2012,12 @@ struct BankTab : Widget {
 		e.consume(this);
 		if (e.button != GLFW_MOUSE_BUTTON_LEFT || e.action != GLFW_PRESS || !module)
 			return;
+		bool pending = module->params[XFXSamplerModule::FN_SWAP].getValue() > 0.5f;
+		if (pending) {
+			// Audio thread performs the switch. The widget only posts the buffer.
+			module->bankPick.store(index + 1, std::memory_order_release);
+			return;
+		}
 		if (module->store.active == index)
 			return;
 		if (APP && APP->engine) {
@@ -2072,7 +2137,15 @@ struct WaveDisplay : Widget {
 		float mid = box.size.y * 0.55f;
 		float amp = box.size.y * 0.35f;
 		int columns = 128;
-		int frames = module ? module->store.length(module->store.active) : 0;
+		int headBuffer = 0;
+		float headNorm = -1.f;
+		if (module) {
+			headBuffer = module->playheadBuffer.load(std::memory_order_relaxed);
+			if (headBuffer < 0 || headBuffer > 1)
+				headBuffer = module->store.active;
+			headNorm = module->playheadNorm.load(std::memory_order_acquire);
+		}
+		int frames = module ? module->store.length(headBuffer) : 0;
 		float left = 4.f;
 		float right = box.size.x - 4.f;
 		nvgBeginPath(args.vg);
@@ -2089,7 +2162,7 @@ struct WaveDisplay : Widget {
 					f0 = 0;
 				if (f1 > frames)
 					f1 = frames;
-				e = module->store.envMax(module->store.active, f0, f1);
+				e = module->store.envMax(headBuffer, f0, f1);
 				if (e < 0.f)
 					e = 0.f;
 				if (e > 1.f)
@@ -2110,7 +2183,7 @@ struct WaveDisplay : Widget {
 					f0 = 0;
 				if (f1 > frames)
 					f1 = frames;
-				e = module->store.envMax(module->store.active, f0, f1);
+				e = module->store.envMax(headBuffer, f0, f1);
 				if (e < 0.f)
 					e = 0.f;
 				if (e > 1.f)
@@ -2144,12 +2217,9 @@ struct WaveDisplay : Widget {
 			nvgMoveTo(args.vg, x1, 8.f);
 			nvgLineTo(args.vg, x1, box.size.y - 4.f);
 			nvgStroke(args.vg);
-			int mode = (int)(module->params[XFXSamplerModule::PLAY_MODE].getValue() + 0.5f);
 			nvgStrokeColor(args.vg, nvgRGB(0xf4, 0xf4, 0xe6));
-			if (mode == kModeLoop) {
-				float pos = (float)(module->loopClock / (double)frames);
-				if (pos < 0.f)
-					pos = 0.f;
+			if (headNorm >= 0.f && frames > 1) {
+				float pos = headNorm;
 				if (pos > 1.f)
 					pos = 1.f;
 				float x = left + (right - left) * pos;
@@ -2157,22 +2227,6 @@ struct WaveDisplay : Widget {
 				nvgMoveTo(args.vg, x, 12.f);
 				nvgLineTo(args.vg, x, box.size.y - 2.f);
 				nvgStroke(args.vg);
-			}
-			else {
-				for (int v = 0; v < kSamplerVoices; v++) {
-					if (module->voices[v].envStage == 0)
-						continue;
-					float pos = frames > 1 ? (float)(module->voices[v].phase / (double)frames) : 0.f;
-					if (pos < 0.f)
-						pos = 0.f;
-					if (pos > 1.f)
-						pos = 1.f;
-					float x = left + (right - left) * pos;
-					nvgBeginPath(args.vg);
-					nvgMoveTo(args.vg, x, 12.f);
-					nvgLineTo(args.vg, x, box.size.y - 2.f);
-					nvgStroke(args.vg);
-				}
 			}
 		}
 		if (module) {
@@ -2315,10 +2369,10 @@ struct XFXSamplerWidget : ModuleWidget {
 		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(330.24f, 279.3f), module, XFXSamplerModule::CV_ATTEN3));
 		addIn(38.f, 324.7f, XFXSamplerModule::IN_L_INPUT);
 		addIn(78.f, 324.7f, XFXSamplerModule::IN_R_INPUT);
-		addParam(createParamCentered<XFXSamplerSwitch>(Vec(115.70f, 324.7f), module, XFXSamplerModule::MONITOR_PARAM));
-		addIn(153.40f, 324.7f, XFXSamplerModule::SYNC_INPUT);
-		addIn(196.26f, 324.7f, XFXSamplerModule::REC_GATE_INPUT);
-		addOut(239.13f, 324.7f, XFXSamplerModule::TRIG_OUTPUT);
+		addParam(createParamCentered<XFXSamplerSwitch>(Vec(105.26f, 324.7f), module, XFXSamplerModule::MONITOR_PARAM));
+		addIn(159.06f, 324.7f, XFXSamplerModule::SYNC_INPUT);
+		addIn(205.37f, 324.7f, XFXSamplerModule::REC_GATE_INPUT);
+		addOut(249.57f, 324.7f, XFXSamplerModule::TRIG_OUTPUT);
 		addOut(282.f, 324.7f, XFXSamplerModule::OUT_L_OUTPUT);
 		addOut(322.f, 324.7f, XFXSamplerModule::OUT_R_OUTPUT);
 
@@ -3365,7 +3419,8 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(fresh->tab == 0, "new module opens on the PLAY tab");
 		fails += samplerFail(fresh->params[XFXSamplerModule::PLAY_MODE].getValue() < 0.5f, "new module defaults to one-shot");
 		fails += samplerFail(fresh->params[XFXSamplerModule::MONITOR_PARAM].getValue() < 0.5f, "monitor defaults off");
-		fails += samplerFail(fresh->paramQuantities[XFXSamplerModule::MONITOR_PARAM]->name == "Monitor", "monitor name");
+		fails += samplerFail(fresh->paramQuantities[XFXSamplerModule::MONITOR_PARAM]->name == "Listen", "listen name");
+		fails += samplerFail(fresh->paramQuantities[XFXSamplerModule::MONITOR_PARAM]->description == "Passes the input through to the output in all modes.", "listen description");
 		auto* engineQ = fresh->paramQuantities[XFXSamplerModule::PLAY_ENGINE];
 		auto* engineSwitch = dynamic_cast<SwitchQuantity*>(engineQ);
 		fails += samplerFail(engineQ && engineQ->name == "Engine", "engine name");
@@ -3445,6 +3500,104 @@ int samplerCheckAll(const char* pluginDir) {
 		}
 		fails += samplerFail(tail < 0.02f, "one-shot stays silent after it stops");
 		delete shot;
+	}
+	{
+		XFXSamplerModule* ph = new XFXSamplerModule;
+		ph->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		ph->params[XFXSamplerModule::PLAY_START].setValue(0.25f);
+		ph->params[XFXSamplerModule::PLAY_LENGTH].setValue(1.f);
+		ph->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		ph->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+		ph->params[XFXSamplerModule::PLAY_PITCH].setValue(0.f);
+		ph->store.setLength(0, 2000);
+		for (int i = 0; i < 2000; i++)
+			ph->store.write(0, i, 0.2f, 0.2f);
+		ph->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		ph->params[XFXSamplerModule::GRAIN_SIZE].setValue(0.f);
+		ph->params[XFXSamplerModule::GRAIN_DENSITY].setValue(1.f);
+		const char* engName[] = {"OFF", "STRETCH", "GRANULAR"};
+		for (int engine = 0; engine < 3; engine++) {
+			ph->params[XFXSamplerModule::PLAY_ENGINE].setValue((float)engine);
+			ph->voices[0].phase = 0.0;
+			ph->voices[0].analysis = 0.0;
+			ph->voices[0].stretchAge = kStretchHop;
+			ph->voices[0].readValid = 0;
+			for (int i = 0; i < 80; i++)
+				ph->process(pargs);
+			float n = ph->playheadNorm.load(std::memory_order_acquire);
+			double pos = ph->voices[0].readPos;
+			double span = 1500.0;
+			while (pos >= span)
+				pos -= span;
+			while (pos < 0.0)
+				pos += span;
+			double expect = (500.0 + pos) / 2000.0;
+			char msg[96];
+			std::snprintf(msg, sizeof msg, "%s playhead matches the read index", engName[engine]);
+			fails += samplerFail(n >= 0.f && std::fabs((double)n - expect) < 0.003, msg);
+			fails += samplerFail(ph->playheadBuffer.load() == 0, "playhead buffer is the one being read");
+		}
+		ph->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+		ph->params[XFXSamplerModule::PLAY_ENGINE].setValue(0.f);
+		ph->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+		ph->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		ph->voices[0].phase = 0.0;
+		ph->voices[0].envStage = 0;
+		for (int i = 0; i < 40; i++)
+			ph->process(pargs);
+		float shotN = ph->playheadNorm.load(std::memory_order_acquire);
+		double shotPos = ph->voices[0].readPos;
+		while (shotPos >= 1500.0)
+			shotPos -= 1500.0;
+		while (shotPos < 0.0)
+			shotPos += 1500.0;
+		fails += samplerFail(std::fabs((double)shotN - (500.0 + shotPos) / 2000.0) < 0.003, "one-shot playhead matches the read index");
+		delete ph;
+	}
+	{
+		XFXSamplerModule* sw = new XFXSamplerModule;
+		sw->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		sw->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		sw->store.setLength(0, 8000);
+		sw->store.setLength(1, 4000);
+		for (int i = 0; i < 8000; i++)
+			sw->store.write(0, i, 0.3f, 0.3f);
+		for (int i = 0; i < 4000; i++)
+			sw->store.write(1, i, -0.3f, -0.3f);
+		sw->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		for (int i = 0; i < 20; i++)
+			sw->process(pargs);
+		sw->params[XFXSamplerModule::FN_SWAP].setValue(1.f);
+		sw->process(pargs);
+		fails += samplerFail(sw->swapArmed == 1 && sw->store.active == 0, "swap waits for the wrap");
+		BankTab* other = new BankTab;
+		other->module = sw;
+		other->index = 1;
+		widget::EventContext ev;
+		event::Button click;
+		click.context = &ev;
+		click.button = GLFW_MOUSE_BUTTON_LEFT;
+		click.action = GLFW_PRESS;
+		other->onButton(click);
+		fails += samplerFail(sw->bankPick.load() == 2, "other tab posts buffer B");
+		sw->process(pargs);
+		fails += samplerFail(sw->store.active == 1, "armed swap switches on the other tab now");
+		fails += samplerFail(sw->params[XFXSamplerModule::FN_SWAP].getValue() < 0.5f, "other tab clears SWAP");
+		fails += samplerFail(sw->swapArmed == 0, "other tab clears the armed swap");
+		fails += samplerFail(sw->swapLeft > 0, "immediate switch crossfades");
+		for (int i = 0; i < 1200; i++)
+			sw->process(pargs);
+		sw->params[XFXSamplerModule::FN_SWAP].setValue(1.f);
+		sw->process(pargs);
+		fails += samplerFail(sw->swapArmed == 1 && sw->store.active == 1, "swap can arm again on B");
+		other->index = 1;
+		click.context = &ev;
+		other->onButton(click);
+		sw->process(pargs);
+		fails += samplerFail(sw->store.active == 1, "current tab does not switch buffers");
+		fails += samplerFail(sw->params[XFXSamplerModule::FN_SWAP].getValue() < 0.5f && sw->swapArmed == 0, "current tab cancels the armed swap");
+		delete other;
+		delete sw;
 	}
 	{
 		XFXSamplerModule* gate = new XFXSamplerModule;

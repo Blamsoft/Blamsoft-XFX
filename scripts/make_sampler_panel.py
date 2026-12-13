@@ -82,10 +82,11 @@ DIV2 = 247.00
 CV_LBL, CV_Y = 261.60, 279.30
 AUD_LBL, AUD_Y, AUD_NUM = 307.00, 324.70, 349.60
 # IN I/II and OUT I/II stay put so the bottom roman numerals do not move.
-# MONITOR, SYNC, REC, and TRIG share one edge gap in the span between those pairs.
+# LISTEN, SYNC, REC, and TRIG are placed so the label boxes stay about 24.5 px apart,
+# while the rocker and TRIG keep an 8 px gap from the fixed IN and OUT jacks.
 AUD_IN_I, AUD_IN_II = 38.00, 78.00
-AUD_MON = 115.70
-AUD_SYNC, AUD_REC, AUD_TRIG = 153.40, 196.26, 239.13
+AUD_MON = 105.26
+AUD_SYNC, AUD_REC, AUD_TRIG = 159.06, 205.37, 249.57
 AUD_OUT_I, AUD_OUT_II = W - 78.00, W - 38.00
 SWITCH = os.path.join(ROOT, 'res', 'XFXChainSwitch0.svg')
 
@@ -136,7 +137,7 @@ def build(tab_idx, artwork=True, lit=('PLAY',)):
             if trim is not None:
                 e.append(place(TRIM, trim, CV_Y))
     e.append(text('IN', 58, AUD_LBL)); e.append(text('OUT', W - 58, AUD_LBL))
-    e.append(text('MONITOR', AUD_MON, AUD_LBL))
+    e.append(text('LISTEN', AUD_MON, AUD_LBL))
     for lab, x in (('I', AUD_IN_I), ('II', AUD_IN_II), ('I', AUD_OUT_I), ('II', AUD_OUT_II)):
         if artwork:
             e.append(place(PORT, x, AUD_Y))
@@ -201,8 +202,8 @@ def spacing_problems(tab_idx):
     sw, sh = inner_svg(SWITCH, 0, 0)[1:]
     label_box('IN', 58, AUD_LBL)
     label_box('OUT', W - 58, AUD_LBL)
-    label_box('MONITOR', AUD_MON, AUD_LBL)
-    add('switch MONITOR', (AUD_MON - sw / 2, AUD_Y - sh / 2, AUD_MON + sw / 2, AUD_Y + sh / 2))
+    label_box('LISTEN', AUD_MON, AUD_LBL)
+    add('switch LISTEN', (AUD_MON - sw / 2, AUD_Y - sh / 2, AUD_MON + sw / 2, AUD_Y + sh / 2))
     for lab, x in (('IN I', AUD_IN_I), ('IN II', AUD_IN_II), ('SYNC', AUD_SYNC), ('REC', AUD_REC), ('TRIG', AUD_TRIG), ('OUT I', AUD_OUT_I), ('OUT II', AUD_OUT_II)):
         jack_box(lab, x, AUD_Y)
     for lab, x in (('I', AUD_IN_I), ('II', AUD_IN_II), ('I-out', AUD_OUT_I), ('II-out', AUD_OUT_II)):
@@ -257,7 +258,7 @@ if __name__ == '__main__':
     def body_edge(a_c, a_w, b_c, b_w):
         return round((b_c - b_w / 2) - (a_c + a_w / 2), 2)
     audio = [
-        ('IN I', AUD_IN_I, pw), ('IN II', AUD_IN_II, pw), ('MONITOR', AUD_MON, sw),
+        ('IN I', AUD_IN_I, pw), ('IN II', AUD_IN_II, pw), ('LISTEN', AUD_MON, sw),
         ('SYNC', AUD_SYNC, pw), ('REC', AUD_REC, pw), ('TRIG', AUD_TRIG, pw),
         ('OUT I', AUD_OUT_I, pw), ('OUT II', AUD_OUT_II, pw),
     ]
@@ -265,9 +266,20 @@ if __name__ == '__main__':
     names = ['%s|%s' % (audio[i][0], audio[i + 1][0]) for i in range(len(audio) - 1)]
     for name, gap in zip(names, audio_edges):
         print('audio edge %s %.2f px' % (name, gap))
-    middle = audio_edges[1:6]
-    if max(middle) - min(middle) > 0.05:
-        print('audio row middle gaps are uneven')
+    label_centers = [('IN', 58.0), ('LISTEN', AUD_MON), ('SYNC', AUD_SYNC), ('REC', AUD_REC), ('TRIG', AUD_TRIG), ('OUT', float(W) - 58.0)]
+    label_gaps = []
+    for i in range(len(label_centers) - 1):
+        a, ac = label_centers[i]
+        b, bc = label_centers[i + 1]
+        gap = (bc - text_width(b) / 2) - (ac + text_width(a) / 2)
+        label_gaps.append(gap)
+        print('label %s|%s %.2f px' % (a, b, gap))
+    print('minimum label gap %.2f px' % min(label_gaps))
+    if min(label_gaps) < 8.0:
+        print('a label gap is under 8 px')
+        bad += 1
+    if min(audio_edges) < 1.0:
+        print('a jack or rocker gap touches')
         bad += 1
     if audio_edges[0] != audio_edges[-1]:
         print('IN pair and OUT pair gaps differ')
