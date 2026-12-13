@@ -7,8 +7,17 @@
 // Key zones are sampler-only: each zone is a key range, a velocity range, a
 // root note, and a pitch-tracking flag.
 
+#include "sampler_pages.h"
+
 static const int kSamplerVoices = 16;
 static const int kSamplerZones = 16;
+static const int kSamplerGrains = 8;
+static const int kStretchFrame = 1024;
+static const int kStretchHop = 512;
+static const int kBlurSize = 128;
+static const int kTargetRedo = 64;
+static const int kTargetDivide = 65;
+static const int kTargetPhasor = 66;
 static const int kTargetVelocity = 67;
 
 struct SamplerZone {
@@ -29,12 +38,79 @@ struct SamplerVoice {
 	double phase;
 	int zone;
 	float level;
-	SamplerVoice() : phase(0.0), zone(-1), level(1.f) {}
+	double analysis;
+	int stretchAge;
+	float stretchL[kStretchFrame];
+	float stretchR[kStretchFrame];
+	float prevL[kStretchFrame];
+	float prevR[kStretchFrame];
+	uint32_t rng;
+	int grainTimer;
+	double grainPos[kSamplerGrains];
+	float grainInc[kSamplerGrains];
+	int grainAge[kSamplerGrains];
+	int grainLen[kSamplerGrains];
+	float grainPan[kSamplerGrains];
+	float blurL[kBlurSize];
+	float blurR[kBlurSize];
+	float blurMagL[kBlurSize];
+	float blurMagR[kBlurSize];
+	float blurMixL[kBlurSize];
+	float blurMixR[kBlurSize];
+	int blurFill;
+	int blurHop;
+	SamplerVoice() : phase(0.0), zone(-1), level(1.f), analysis(0.0), stretchAge(0), rng(1), grainTimer(0), blurFill(0), blurHop(0) {
+		reset();
+	}
 	void reset() {
 		phase = 0.0;
 		zone = -1;
 		level = 1.f;
+		analysis = 0.0;
+		stretchAge = 0;
+		grainTimer = 0;
+		blurFill = 0;
+		blurHop = 0;
+		if (rng == 0)
+			rng = 1;
+		for (int i = 0; i < kStretchFrame; i++) {
+			stretchL[i] = 0.f;
+			stretchR[i] = 0.f;
+			prevL[i] = 0.f;
+			prevR[i] = 0.f;
+		}
+		for (int i = 0; i < kSamplerGrains; i++) {
+			grainPos[i] = 0.0;
+			grainInc[i] = 1.f;
+			grainAge[i] = 0;
+			grainLen[i] = 0;
+			grainPan[i] = 0.5f;
+		}
+		for (int i = 0; i < kBlurSize; i++) {
+			blurL[i] = 0.f;
+			blurR[i] = 0.f;
+			blurMagL[i] = 0.f;
+			blurMagR[i] = 0.f;
+			blurMixL[i] = 0.f;
+			blurMixR[i] = 0.f;
+		}
 	}
+};
+
+struct SamplerRender {
+	int engine;
+	float timeRate;
+	float pitchRatio;
+	float blur;
+	float grainSize;
+	float grainDensity;
+	float grainPosition;
+	float grainSpray;
+	float grainScan;
+	float grainShape;
+	float grainDetune;
+	float grainSpread;
+	int holdPhase;
 };
 
 // XFX Wave uses the pitch-input channel count, and 1 when that input is empty.
@@ -86,6 +162,6 @@ inline float samplerZoneGain(const SamplerZone& zone, float vel) {
 	return 1.f;
 }
 
-// Linear tape read. Stereo is packed the way XFX F-35 packs one channel
-// (lane 0 left, lane 1 right) and then written out as two floats.
-void samplerVoiceTape(SamplerVoice& voice, const float* left, const float* right, int length, float rate, float& outL, float& outR);
+// One voice. Engine 0 is tape, 1 is stretch, 2 is grain. BLUR is applied after
+// the engine and is a straight copy when the amount is 0.
+void samplerVoiceRender(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR);

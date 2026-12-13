@@ -12,7 +12,7 @@ Poly cables on IN L, IN R, SIDE, and the CV inputs are summed to one channel; th
 
 ## XFX Sampler
 
-XFX Sampler is the second module in Blamsoft XFX, a 24 HP looper and performance sampler. This branch is an alpha of the Tape engine. It records and plays a shared stereo loop, and it plays that loop on up to 16 voices.
+XFX Sampler is the second module in Blamsoft XFX, a 24 HP looper and performance sampler. It records into paged stereo buffers A and B, up to 120 seconds, and plays that loop on up to 16 voices. Tape, Stretch, Grain, and BLUR are per voice. The looper has overdub, multiply, divide, insert, reverse, replace, dynamic record, sync, and 8 levels of undo. Load and save are WAV files.
 
 Playback follows the same polyphony as XFX Wave and XFX F-35. The channel count is the wider of the V/OCT input and the PLAY gate, at least 1, and at most 16. Each channel has its own voice, allocated up front. V/OCT uses `60 + 12 * volts`, so 0 V is unity pitch. A per-channel cable uses that channel, and a shorter cable falls back to channel 0, as XFX F-35 does for its frequency CV. The right-click menu can sum the voices to one stereo pair. XFX Wave and XFX F-35 do not have that switch.
 
@@ -74,3 +74,5 @@ Panel lettering is outlined from these fonts in the panel SVGs. The chain displa
 - **Segment14** (`res/Segment14.ttf`) — Copyright (c) 2009 Paul Flo Williams (paul@frixxon.co.uk), with Reserved Font Name Segment14, SIL Open Font License 1.1. The license text is embedded in the font file.
 
 These components keep their own licenses.
+
+- **dr_wav** (`src/dr_wav.h`) — WAV reader and writer by David Reid, public domain. Used by XFX Sampler for load and save.

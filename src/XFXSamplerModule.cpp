@@ -1,9 +1,14 @@
 #include "XFXChain.hpp"
 #include "sampler_voice.h"
+#include "sampler_wav.h"
+#include <osdialog.h>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <chrono>
+#include <cstdlib>
+#include <thread>
 #include <vector>
 #if defined(__SSE__)
 #include <xmmintrin.h>
@@ -17,8 +22,6 @@
 // allocated up front, per-channel getVoltage with a channel-0 fallback,
 // stereo packed into float4x32). Neither module has a sum-to-mono menu;
 // that switch is the sampler-only option Andrew asked for.
-
-static const int kLoopFrames = 48000 * 10;
 
 static void enableFlushToZero() {
 #if defined(__SSE__)
@@ -68,13 +71,44 @@ struct XFXSamplerModule : Module {
 	int zoneCount;
 	SamplerZone zones[kSamplerZones];
 	SamplerVoice voices[kSamplerVoices];
+	SamplerStore store;
 	dsp::SchmittTrigger recGate;
-	float* loopL;
-	float* loopR;
-	int loopLen;
+	dsp::SchmittTrigger playGate;
 	int recOn;
 	int playOn;
+	int odubOn;
+	int multOn;
+	int insOn;
+	int undoOn;
+	int swapOn;
+	int swapArmed;
+	int swapLeft;
+	int swapTotal;
+	int swapBuffer;
+	int swapLen;
+	double swapPhase[kSamplerVoices];
 	double loopClock;
+	int baseLen;
+	int multPos;
+	int insertAt;
+	int insertBase;
+	int insertAdded;
+	int trigLeft;
+	int requestDivide;
+	int requestRedo;
+	int dynamicLive;
+	int silenceRun;
+	float lastSync;
+	int clockTimer;
+	int clockPeriod;
+	int beatCount;
+	int recClosing;
+	int recLatched;
+	int sampleRateHeld;
+	float preL[960];
+	float preR[960];
+	int prePos;
+	int cvHigh[4];
 
 	struct SamplerQuantity : ParamQuantity {
 		enum Kind { LIN, POW50 } kind = LIN;
@@ -196,21 +230,56 @@ struct XFXSamplerModule : Module {
 		cvAssign[1] = PLAY_START;
 		cvAssign[2] = PLAY_LENGTH;
 		cvAssign[3] = LOOP_MIX;
-		loopL = new float[kLoopFrames];
-		loopR = new float[kLoopFrames];
-		std::memset(loopL, 0, sizeof(float) * kLoopFrames);
-		std::memset(loopR, 0, sizeof(float) * kLoopFrames);
-		loopLen = 0;
-		recOn = 0;
-		playOn = 0;
-		loopClock = 0.0;
-		for (int c = 0; c < kSamplerVoices; c++)
+		resetTransport();
+		for (int c = 0; c < kSamplerVoices; c++) {
 			voices[c].reset();
+			voices[c].rng = 0xA341316Cu ^ (uint32_t)(c * 0x9E3779B9u);
+			if (voices[c].rng == 0)
+				voices[c].rng = 1;
+		}
 	}
 
-	~XFXSamplerModule() override {
-		delete[] loopL;
-		delete[] loopR;
+	void resetTransport() {
+		recOn = 0;
+		playOn = 0;
+		odubOn = 0;
+		multOn = 0;
+		insOn = 0;
+		undoOn = 0;
+		swapOn = 0;
+		swapArmed = 0;
+		swapLeft = 0;
+		swapTotal = 0;
+		swapBuffer = 0;
+		swapLen = 0;
+		loopClock = 0.0;
+		baseLen = 0;
+		multPos = 0;
+		insertAt = 0;
+		insertBase = 0;
+		insertAdded = 0;
+		trigLeft = 0;
+		requestDivide = 0;
+		requestRedo = 0;
+		dynamicLive = 0;
+		silenceRun = 0;
+		lastSync = 0.f;
+		clockTimer = 0;
+		clockPeriod = 0;
+		beatCount = 0;
+		recClosing = 0;
+		recLatched = 0;
+		sampleRateHeld = 48000;
+		store.active = 0;
+		prePos = 0;
+		for (int c = 0; c < kSamplerVoices; c++)
+			swapPhase[c] = 0.0;
+		for (int i = 0; i < 4; i++)
+			cvHigh[i] = 0;
+		for (int i = 0; i < 960; i++) {
+			preL[i] = 0.f;
+			preR[i] = 0.f;
+		}
 	}
 
 	void clearZones() {
@@ -246,12 +315,9 @@ struct XFXSamplerModule : Module {
 		cvAssign[1] = PLAY_START;
 		cvAssign[2] = PLAY_LENGTH;
 		cvAssign[3] = LOOP_MIX;
-		std::memset(loopL, 0, sizeof(float) * kLoopFrames);
-		std::memset(loopR, 0, sizeof(float) * kLoopFrames);
-		loopLen = 0;
-		recOn = 0;
-		playOn = 0;
-		loopClock = 0.0;
+		store.clear(0);
+		store.clear(1);
+		resetTransport();
 		for (int c = 0; c < kSamplerVoices; c++)
 			voices[c].reset();
 		for (int i = 0; i < 8; i++)
@@ -336,7 +402,7 @@ struct XFXSamplerModule : Module {
 		if (cv) {
 			for (int i = 0; i < 4; i++) {
 				int v = (int)json_integer_value(json_array_get(cv, i));
-				if (v < -1 || (v >= NUM_PARAMS && v != kTargetVelocity))
+				if (v < -1 || (v >= NUM_PARAMS && v != kTargetVelocity && v != kTargetPhasor && v != kTargetRedo && v != kTargetDivide))
 					v = -1;
 				cvAssign[i] = v;
 			}
@@ -356,6 +422,15 @@ struct XFXSamplerModule : Module {
 			if (a == kTargetVelocity) {
 				desc = "Velocity";
 			}
+			else if (a == kTargetPhasor) {
+				desc = "Phasor";
+			}
+			else if (a == kTargetRedo) {
+				desc = "Redo";
+			}
+			else if (a == kTargetDivide) {
+				desc = "Divide";
+			}
 			else if (a >= 0 && a < CV_ATTEN1 && paramQuantities[a]) {
 				desc = paramQuantities[a]->name;
 			}
@@ -364,7 +439,102 @@ struct XFXSamplerModule : Module {
 		}
 	}
 
+	int recordCap(float sampleRate) const {
+		double cap = 120.0 * (double)sampleRate;
+		if (cap > (double)kRecordCapFrames)
+			cap = (double)kRecordCapFrames;
+		int pages = kMaxPages * kPageFrames;
+		if (cap > (double)pages)
+			cap = (double)pages;
+		return (int)cap;
+	}
+
+	float cvOffset(int paramId, float span) {
+		float add = 0.f;
+		for (int i = 0; i < 4; i++) {
+			if (cvAssign[i] != paramId || !inputs[CV1_INPUT + i].isConnected())
+				continue;
+			float volts = inputs[CV1_INPUT + i].getVoltageSum();
+			if (!samplerFinite(volts))
+				continue;
+			add += params[CV_ATTEN1 + i].getValue() * 0.1f * volts * span;
+		}
+		return add;
+	}
+
+	void beginSwap(int fadeFrames) {
+		swapBuffer = store.active;
+		swapLen = store.length(swapBuffer);
+		for (int c = 0; c < kSamplerVoices; c++)
+			swapPhase[c] = voices[c].phase;
+		store.active = store.active ? 0 : 1;
+		if (fadeFrames < 1)
+			fadeFrames = 1;
+		swapTotal = fadeFrames;
+		swapLeft = fadeFrames;
+		loopClock = 0.0;
+		for (int c = 0; c < kSamplerVoices; c++)
+			voices[c].phase = 0.0;
+	}
+
+	void divideLoop() {
+		int buffer = store.active;
+		int len = store.length(buffer);
+		requestDivide = 0;
+		if (len < 4)
+			return;
+		store.pushUndo(buffer);
+		int half = len / 2;
+		if (half > 8192)
+			half = 8192;
+		int head = (int)loopClock;
+		if (head < 0)
+			head = 0;
+		if (head >= len)
+			head = len - 1;
+		if (head >= len / 2) {
+			for (int i = 0; i < half; i++) {
+				float a, b;
+				store.read(buffer, i + (len / 2), a, b);
+				store.write(buffer, i, a, b);
+			}
+			loopClock = (double)(head - (len / 2));
+			if (loopClock < 0.0)
+				loopClock = 0.0;
+		}
+		store.setLength(buffer, half);
+	}
+
+	void finishInsert() {
+		int buffer = store.active;
+		if (insertAdded < 1 || insertBase < 1 || insertAt < 0 || insertAt > insertBase)
+			return;
+		int total = insertBase + insertAdded;
+		if (total > 4096 || insertAdded > 2048)
+			return;
+		float tmpL[2048];
+		float tmpR[2048];
+		for (int i = 0; i < insertAdded; i++)
+			store.read(buffer, insertBase + i, tmpL[i], tmpR[i]);
+		int tail = insertBase - insertAt;
+		for (int i = tail - 1; i >= 0; i--) {
+			float a, b;
+			store.read(buffer, insertAt + i, a, b);
+			store.write(buffer, insertAt + insertAdded + i, a, b);
+		}
+		for (int i = 0; i < insertAdded; i++)
+			store.write(buffer, insertAt + i, tmpL[i], tmpR[i]);
+		store.setLength(buffer, total);
+	}
+
 	void process(const ProcessArgs& args) override {
+		struct AudioScope {
+			SamplerStore* store;
+			explicit AudioScope(SamplerStore* s) : store(s) { store->beginAudio(); }
+			~AudioScope() { store->endAudio(); }
+		} audioScope(&store);
+		if (args.sampleRate > 0.f)
+			sampleRateHeld = (int)(args.sampleRate + 0.5f);
 		int pitchCh = inputs[VOCT_INPUT].channels;
 		int gateCh = inputs[PLAY_GATE_INPUT].channels;
 		int numChannels = samplerVoiceCount(pitchCh, gateCh);
@@ -384,33 +554,262 @@ struct XFXSamplerModule : Module {
 		L *= 0.2f;
 		R *= 0.2f;
 
+		float sync = inputs[SYNC_INPUT].isConnected() ? inputs[SYNC_INPUT].getVoltage() : 0.f;
+		if (!samplerFinite(sync))
+			sync = 0.f;
+		bool clockEdge = lastSync < 1.f && sync >= 1.f;
+		if (clockEdge) {
+			int minPeriod = (int)(0.015f * args.sampleRate);
+			int maxPeriod = (int)(2.f * args.sampleRate);
+			if (clockTimer >= minPeriod && clockTimer <= maxPeriod)
+				clockPeriod = clockTimer;
+			clockTimer = 0;
+			beatCount++;
+		}
+		else {
+			clockTimer++;
+		}
+		lastSync = sync;
+
 		if (inputs[REC_GATE_INPUT].isConnected()) {
 			if (recGate.process(inputs[REC_GATE_INPUT].getVoltage(), 0.1f, 2.f))
 				params[FN_REC].setValue(params[FN_REC].getValue() > 0.5f ? 0.f : 1.f);
 		}
-		int rec = params[FN_REC].getValue() > 0.5f ? 1 : 0;
-		if (rec && !recOn)
-			loopLen = 0;
-		recOn = rec;
-		if (rec && loopLen < kLoopFrames) {
-			loopL[loopLen] = L;
-			loopR[loopLen] = R;
-			loopLen++;
+		if (inputs[PLAY_GATE_INPUT].isConnected()) {
+			if (playGate.process(inputs[PLAY_GATE_INPUT].getVoltage(), 0.1f, 2.f))
+				params[FN_PLAY].setValue(params[FN_PLAY].getValue() > 0.5f ? 0.f : 1.f);
 		}
+
+		int quantize = (int)(params[LOOP_QUANTIZE].getValue() + 0.5f);
+		int mode = (int)(params[LOOP_REC_MODE].getValue() + 0.5f);
+		int bars = (int)(params[LOOP_BARS].getValue() + 0.5f);
+		if (bars < 1)
+			bars = 1;
+		bool recButton = params[FN_REC].getValue() > 0.5f;
+		if (recButton && !recOn) {
+			recLatched = 1;
+			recClosing = 0;
+			if (store.length(store.active) < 2 || mode == 0) {
+				store.pushUndo(store.active);
+				store.setLength(store.active, 0);
+				loopClock = 0.0;
+			}
+			dynamicLive = 0;
+			silenceRun = 0;
+		}
+		if (!recButton && recOn) {
+			if (quantize > 0 && clockPeriod > 0)
+				recClosing = 1;
+			else
+				recLatched = 0;
+		}
+		if (recClosing && clockEdge) {
+			bool onBar = quantize < 2 || (beatCount % bars) == 0;
+			if (onBar) {
+				recLatched = 0;
+				recClosing = 0;
+			}
+		}
+		recOn = recButton ? 1 : 0;
+
+		int cap = recordCap(args.sampleRate);
+		int len = store.length(store.active);
+		bool wantRec = recLatched != 0;
+		if (mode == 2 && wantRec) {
+			float level = std::fabs(L) > std::fabs(R) ? std::fabs(L) : std::fabs(R);
+			float db = -60.f + 60.f * params[LOOP_THRESHOLD].getValue();
+			float thr = std::pow(10.f, db / 20.f);
+			preL[prePos] = L;
+			preR[prePos] = R;
+			prePos++;
+			if (prePos >= 960)
+				prePos = 0;
+			if (!dynamicLive) {
+				if (level >= thr) {
+					dynamicLive = 1;
+					int preroll = (int)(0.02f * args.sampleRate);
+					if (preroll > 960)
+						preroll = 960;
+					for (int i = preroll; i > 0; i--) {
+						int idx = prePos - i;
+						if (idx < 0)
+							idx += 960;
+						if (len < cap && store.write(store.active, len, preL[idx], preR[idx]))
+							len++;
+					}
+				}
+			}
+			else {
+				if (level < thr) {
+					silenceRun++;
+					int silenceCap = (int)(0.4f * args.sampleRate);
+					if (silenceRun > silenceCap)
+						dynamicLive = 0;
+				}
+				else {
+					silenceRun = 0;
+				}
+				if (dynamicLive && len < cap && store.write(store.active, len, L, R))
+					len++;
+			}
+		}
+		else if (wantRec && (len < 2 || mode == 0)) {
+			if (len < cap && store.write(store.active, len, L, R))
+				len++;
+		}
+		else if (wantRec && mode == 1 && len >= 2) {
+			int at = (int)loopClock;
+			if (at < 0)
+				at = 0;
+			if (at >= len)
+				at = len - 1;
+			store.write(store.active, at, L, R);
+		}
+
+		bool odub = params[FN_ODUB].getValue() > 0.5f;
+		if (odub && !odubOn && len >= 2)
+			store.pushUndo(store.active);
+		odubOn = odub ? 1 : 0;
+		float feedback = params[LOOP_FEEDBACK].getValue() + cvOffset(LOOP_FEEDBACK, 1.f);
+		if (feedback < 0.f)
+			feedback = 0.f;
+		if (feedback > 1.f)
+			feedback = 1.f;
+		if (odub && !wantRec && len >= 2) {
+			int at = (int)loopClock;
+			if (at < 0)
+				at = 0;
+			if (at >= len)
+				at = 0;
+			float ol, orr;
+			store.read(store.active, at, ol, orr);
+			store.write(store.active, at, ol * feedback + L, orr * feedback + R);
+		}
+
+		bool mult = params[FN_MULT].getValue() > 0.5f;
+		if (mult && !multOn && len >= 2) {
+			store.pushUndo(store.active);
+			baseLen = len;
+			multPos = len;
+		}
+		multOn = mult ? 1 : 0;
+		if (mult && baseLen >= 2 && multPos < cap) {
+			int src = multPos % baseLen;
+			float ol, orr;
+			store.read(store.active, src, ol, orr);
+			if (store.write(store.active, multPos, ol * feedback + L, orr * feedback + R))
+				multPos++;
+			len = store.length(store.active);
+		}
+
+		bool ins = params[FN_INS].getValue() > 0.5f;
+		if (ins && !insOn && len >= 2) {
+			store.pushUndo(store.active);
+			insertAt = (int)loopClock;
+			if (insertAt < 0)
+				insertAt = 0;
+			if (insertAt > len)
+				insertAt = len;
+			insertBase = len;
+			insertAdded = 0;
+		}
+		if (ins && insertBase >= 1 && insertBase + insertAdded < cap) {
+			if (store.write(store.active, insertBase + insertAdded, L, R))
+				insertAdded++;
+		}
+		if (!ins && insOn)
+			finishInsert();
+		insOn = ins ? 1 : 0;
+
+		if (params[FN_UNDO].getValue() > 0.5f && !undoOn)
+			store.undo(store.active);
+		undoOn = params[FN_UNDO].getValue() > 0.5f ? 1 : 0;
+		if (undoOn)
+			params[FN_UNDO].setValue(0.f);
+		if (requestRedo) {
+			store.redo(store.active);
+			requestRedo = 0;
+		}
+		if (requestDivide)
+			divideLoop();
+
+		for (int i = 0; i < 4; i++) {
+			int target = cvAssign[i];
+			if ((target == kTargetRedo || target == kTargetDivide) && inputs[CV1_INPUT + i].isConnected()) {
+				float v = inputs[CV1_INPUT + i].getVoltage();
+				bool high = v >= 1.f;
+				if (high && !cvHigh[i]) {
+					if (target == kTargetRedo)
+						requestRedo = 1;
+					else
+						requestDivide = 1;
+				}
+				cvHigh[i] = high ? 1 : 0;
+			}
+		}
+		if (requestRedo) {
+			store.redo(store.active);
+			requestRedo = 0;
+		}
+		if (requestDivide)
+			divideLoop();
 
 		int play = params[FN_PLAY].getValue() > 0.5f ? 1 : 0;
 		if (play && !playOn) {
 			for (int c = 0; c < kSamplerVoices; c++)
 				voices[c].phase = 0.0;
+			loopClock = 0.0;
 		}
 		playOn = play;
 
-		float speed = params[PLAY_SPEED].getValue();
+		len = store.length(store.active);
+		bool wrapped = false;
+		if (play && len >= 2 && !mult) {
+			double dir = params[FN_REV].getValue() > 0.5f ? -1.0 : 1.0;
+			loopClock += dir;
+			if (loopClock >= (double)len) {
+				loopClock -= (double)len;
+				wrapped = true;
+			}
+			if (loopClock < 0.0) {
+				loopClock += (double)len;
+				wrapped = true;
+			}
+		}
+		if (wrapped)
+			trigLeft = (int)(0.005f * args.sampleRate);
+		if (trigLeft < 0)
+			trigLeft = 0;
+
+		float fadeMs = std::pow(50.f, params[LOOP_FADE].getValue());
+		if (fadeMs < 1.f)
+			fadeMs = 1.f;
+		if (fadeMs > 50.f)
+			fadeMs = 50.f;
+		int fadeFrames = (int)(fadeMs * 0.001f * args.sampleRate);
+		if (fadeFrames < 1)
+			fadeFrames = 1;
+		bool swapButton = params[FN_SWAP].getValue() > 0.5f;
+		if (swapButton && !swapOn)
+			swapArmed = 1;
+		swapOn = swapButton ? 1 : 0;
+		if (swapArmed && (wrapped || !play || len < 2)) {
+			beginSwap(fadeFrames);
+			swapArmed = 0;
+			params[FN_SWAP].setValue(0.f);
+			len = store.length(store.active);
+		}
+
+		float speed = params[PLAY_SPEED].getValue() + cvOffset(PLAY_SPEED, 4.f);
 		if (std::fabs(speed - 1.f) < 0.02f)
 			speed = 1.f;
 		if (params[FN_REV].getValue() > 0.5f)
 			speed = -speed;
-		float pitchKnob = params[PLAY_PITCH].getValue();
+		if (speed > 8.f)
+			speed = 8.f;
+		if (speed < -8.f)
+			speed = -8.f;
+		float pitchKnob = params[PLAY_PITCH].getValue() + cvOffset(PLAY_PITCH, 48.f);
 
 		float velCable[kSamplerVoices];
 		int velChannels = 0;
@@ -429,6 +828,50 @@ struct XFXSamplerModule : Module {
 						v = 10.f;
 					velCable[c] = v;
 				}
+			}
+		}
+
+		float startKnob = params[PLAY_START].getValue() + cvOffset(PLAY_START, 1.f);
+		float lenKnob = params[PLAY_LENGTH].getValue() + cvOffset(PLAY_LENGTH, 1.f);
+		if (startKnob < 0.f)
+			startKnob = 0.f;
+		if (startKnob > 1.f)
+			startKnob = 1.f;
+		if (lenKnob < 0.f)
+			lenKnob = 0.f;
+		if (lenKnob > 1.f)
+			lenKnob = 1.f;
+		int origin = (int)(startKnob * (float)len);
+		int win = len - origin;
+		if (lenKnob < 0.999f)
+			win = (int)(lenKnob * (float)(len - origin));
+		if (win < 2) {
+			origin = 0;
+			win = len;
+		}
+		int engine = (int)(params[PLAY_ENGINE].getValue() + 0.5f);
+		float blur = params[GRAIN_BLUR].getValue() + cvOffset(GRAIN_BLUR, 1.f);
+		if (blur < 0.f)
+			blur = 0.f;
+		if (blur > 1.f)
+			blur = 1.f;
+		bool phasorOn = false;
+		float phasorVolt[kSamplerVoices];
+		for (int c = 0; c < kSamplerVoices; c++)
+			phasorVolt[c] = 0.f;
+		for (int i = 0; i < 4; i++) {
+			if (cvAssign[i] != kTargetPhasor || !inputs[CV1_INPUT + i].isConnected())
+				continue;
+			phasorOn = true;
+			for (int c = 0; c < kSamplerVoices; c++) {
+				float v = channelVoltage(inputs[CV1_INPUT + i], c);
+				if (!samplerFinite(v))
+					v = 0.f;
+				if (v < 0.f)
+					v = 0.f;
+				if (v > 10.f)
+					v = 10.f;
+				phasorVolt[c] = v;
 			}
 		}
 
@@ -463,8 +906,46 @@ struct XFXSamplerModule : Module {
 			}
 			float sampleL = 0.f;
 			float sampleR = 0.f;
-			if (play && audible && loopLen >= 2)
-				samplerVoiceTape(voices[c], loopL, loopR, loopLen, speed * ratio, sampleL, sampleR);
+			SamplerRender render;
+			render.engine = engine;
+			render.timeRate = speed;
+			render.pitchRatio = ratio;
+			render.blur = blur;
+			render.grainSize = params[GRAIN_SIZE].getValue();
+			render.grainDensity = params[GRAIN_DENSITY].getValue();
+			render.grainPosition = params[GRAIN_POSITION].getValue();
+			render.grainSpray = params[GRAIN_SPRAY].getValue();
+			render.grainScan = params[GRAIN_SCAN].getValue() + cvOffset(GRAIN_SCAN, 4.f);
+			render.grainShape = params[GRAIN_SHAPE].getValue();
+			render.grainDetune = params[GRAIN_DETUNE].getValue();
+			render.grainSpread = params[GRAIN_SPREAD].getValue();
+			render.holdPhase = 0;
+			if (phasorOn && win >= 2) {
+				voices[c].phase = (double)(phasorVolt[c] / 10.f) * (double)win;
+				render.holdPhase = 1;
+			}
+			if (play && audible && win >= 2)
+				samplerVoiceRender(voices[c], store, store.active, origin, win, render, sampleL, sampleR);
+			if (swapLeft > 0 && swapLen >= 2) {
+				double pos = swapPhase[c];
+				double slen = (double)swapLen;
+				while (pos >= slen)
+					pos -= slen;
+				while (pos < 0.0)
+					pos += slen;
+				float ol, orr;
+				store.read(swapBuffer, (int)pos, ol, orr);
+				float t = swapTotal > 0 ? (float)swapLeft / (float)swapTotal : 0.f;
+				if (t < 0.f)
+					t = 0.f;
+				if (t > 1.f)
+					t = 1.f;
+				float fadeOut = std::sqrt(t);
+				float fadeIn = std::sqrt(1.f - t);
+				sampleL = ol * voices[c].level * fadeOut + sampleL * fadeIn;
+				sampleR = orr * voices[c].level * fadeOut + sampleR * fadeIn;
+				swapPhase[c] += (double)speed;
+			}
 			if (!samplerFinite(sampleL))
 				sampleL = 0.f;
 			if (!samplerFinite(sampleR))
@@ -479,13 +960,20 @@ struct XFXSamplerModule : Module {
 			sumR += outR[c];
 		}
 
+		if (swapLeft > 0)
+			swapLeft--;
+		float trigV = 0.f;
+		if (trigLeft > 0) {
+			trigV = 10.f;
+			trigLeft--;
+		}
 		if (sumMono) {
 			outputs[OUT_L_OUTPUT].setChannels(1);
 			outputs[OUT_R_OUTPUT].setChannels(1);
 			outputs[TRIG_OUTPUT].setChannels(1);
 			outputs[OUT_L_OUTPUT].setVoltage(sumL, 0);
 			outputs[OUT_R_OUTPUT].setVoltage(sumR, 0);
-			outputs[TRIG_OUTPUT].setVoltage(0.f, 0);
+			outputs[TRIG_OUTPUT].setVoltage(trigV, 0);
 		}
 		else {
 			outputs[OUT_L_OUTPUT].setChannels(numChannels);
@@ -494,10 +982,9 @@ struct XFXSamplerModule : Module {
 			for (int c = 0; c < numChannels; c++) {
 				outputs[OUT_L_OUTPUT].setVoltage(outL[c], c);
 				outputs[OUT_R_OUTPUT].setVoltage(outR[c], c);
-				outputs[TRIG_OUTPUT].setVoltage(0.f, c);
+				outputs[TRIG_OUTPUT].setVoltage(trigV, c);
 			}
 		}
-		(void)args;
 	}
 };
 
@@ -589,18 +1076,29 @@ struct LcdCell : ParamWidget {
 		nvgText(args.vg, box.size.x * 0.5f, box.size.y * 0.5f, kCellNames[index], NULL);
 	}
 	void onButton(const event::Button& e) override {
-		if (!module)
+		if (!module || e.action != GLFW_RELEASE)
 			return;
-		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS) {
+		XFXSamplerModule* sampler = dynamic_cast<XFXSamplerModule*>(module);
+		if (e.button == GLFW_MOUSE_BUTTON_RIGHT && index == 6 && sampler) {
+			sampler->requestRedo = 1;
 			e.consume(this);
-			ParamQuantity* q = getParamQuantity();
-			if (!q)
-				return;
-			if (index >= 6)
-				q->setValue(1.f);
-			else
-				q->setValue(q->getValue() > 0.5f ? 0.f : 1.f);
+			return;
 		}
+		if (e.button == GLFW_MOUSE_BUTTON_LEFT && index == 3 && sampler && (e.mods & GLFW_MOD_SHIFT)) {
+			sampler->requestDivide = 1;
+			e.consume(this);
+			return;
+		}
+		if (e.button != GLFW_MOUSE_BUTTON_LEFT)
+			return;
+		e.consume(this);
+		ParamQuantity* q = getParamQuantity();
+		if (!q)
+			return;
+		if (index >= 6)
+			q->setValue(1.f);
+		else
+			q->setValue(q->getValue() > 0.5f ? 0.f : 1.f);
 	}
 };
 
@@ -610,14 +1108,46 @@ struct WaveDisplay : Widget {
 		nvgBeginPath(args.vg);
 		nvgStrokeColor(args.vg, nvgRGB(0xa7, 0x8b, 0xfa));
 		nvgStrokeWidth(args.vg, 1.2f);
-		float mid = box.size.y * 0.6f;
+		float mid = box.size.y * 0.55f;
+		float amp = box.size.y * 0.35f;
 		nvgMoveTo(args.vg, 4.f, mid);
-		for (int i = 1; i <= 48; i++) {
-			float x = 4.f + (box.size.x - 8.f) * (float)i / 48.f;
-			float y = mid - 12.f * std::sin(i * 0.35f);
+		int columns = 128;
+		int frames = module ? module->store.length(module->store.active) : 0;
+		for (int i = 1; i <= columns; i++) {
+			float x = 4.f + (box.size.x - 8.f) * (float)i / (float)columns;
+			float y = mid;
+			if (frames > 1 && module) {
+				int frame = (int)((double)(i - 1) / (double)columns * (double)frames);
+				if (frame >= frames)
+					frame = frames - 1;
+				float l, r;
+				module->store.read(module->store.active, frame, l, r);
+				float s = 0.5f * (l + r);
+				if (s > 1.f)
+					s = 1.f;
+				if (s < -1.f)
+					s = -1.f;
+				y = mid - amp * s;
+			}
 			nvgLineTo(args.vg, x, y);
 		}
 		nvgStroke(args.vg);
+		if (module) {
+			int framesNow = module->store.length(module->store.active);
+			if (framesNow > 1) {
+				float pos = (float)(module->loopClock / (double)framesNow);
+				if (pos < 0.f)
+					pos = 0.f;
+				if (pos > 1.f)
+					pos = 1.f;
+				float x = 4.f + (box.size.x - 8.f) * pos;
+				nvgBeginPath(args.vg);
+				nvgStrokeColor(args.vg, nvgRGB(0xff, 0xce, 0x3a));
+				nvgMoveTo(args.vg, x, 2.f);
+				nvgLineTo(args.vg, x, box.size.y - 2.f);
+				nvgStroke(args.vg);
+			}
+		}
 	}
 };
 
@@ -797,9 +1327,42 @@ struct XFXSamplerWidget : ModuleWidget {
 				}));
 			}
 		}));
-		menu->addChild(createSubmenuItem("CV 1 target", "", [=](Menu* sub) {
-			sub->addChild(createMenuItem("Unassigned", m->cvAssign[0] < 0 ? "✓" : "", [=]() { m->cvAssign[0] = -1; m->refreshCvPorts(); }));
-			sub->addChild(createMenuItem("Velocity", m->cvAssign[0] == kTargetVelocity ? "✓" : "", [=]() { m->cvAssign[0] = kTargetVelocity; m->refreshCvPorts(); }));
+		for (int which = 0; which < 4; which++) {
+			menu->addChild(createSubmenuItem(string::f("CV %d target", which + 1), "", [=](Menu* sub) {
+				auto add = [=](int id, const char* name) {
+					sub->addChild(createMenuItem(name, m->cvAssign[which] == id ? "✓" : "", [=]() {
+						m->cvAssign[which] = id;
+						m->refreshCvPorts();
+					}));
+				};
+				add(-1, "Unassigned");
+				add(kTargetVelocity, "Velocity");
+				add(kTargetPhasor, "Phasor");
+				add(kTargetRedo, "Redo");
+				add(kTargetDivide, "Divide");
+				for (int p = 0; p < XFXSamplerModule::CV_ATTEN1; p++) {
+					std::string name = m->paramQuantities[p] ? m->paramQuantities[p]->name : "Parameter";
+					add(p, name.c_str());
+				}
+			}));
+		}
+		menu->addChild(createMenuItem("Load WAV", "", [=]() {
+			osdialog_filters* filters = osdialog_filters_parse("WAV:wav");
+			char* path = osdialog_file(OSDIALOG_OPEN, NULL, NULL, filters);
+			if (path) {
+				samplerStoreLoadWav(m->store, m->store.active, path, m->sampleRateHeld > 0 ? m->sampleRateHeld : 48000);
+				std::free(path);
+			}
+			osdialog_filters_free(filters);
+		}));
+		menu->addChild(createMenuItem("Save WAV", "", [=]() {
+			osdialog_filters* filters = osdialog_filters_parse("WAV:wav");
+			char* path = osdialog_file(OSDIALOG_SAVE, NULL, "loop.wav", filters);
+			if (path) {
+				samplerStoreSaveWav(m->store, m->store.active, m->sampleRateHeld > 0 ? m->sampleRateHeld : 48000, path);
+				std::free(path);
+			}
+			osdialog_filters_free(filters);
 		}));
 	}
 };
@@ -900,6 +1463,300 @@ int samplerCheckAll(const char* pluginDir) {
 	fails += samplerFail(samplerVoiceCount(20, 1) == 16, "voice count caps at 16");
 	fails += samplerFail(samplerNote(0.f) == 60, "0 V is MIDI 60");
 	fails += samplerFail(samplerNote(1.f) == 72, "1 V is MIDI 72");
+	fails += samplerFail(m->store.allocsInProcess.load() == 0, "record and play allocate nothing on the audio thread");
+	fails += samplerFail(kMaxPages * kPageFrames >= 120 * 96000, "page table covers 120 seconds at 96 kHz");
+
+	{
+		SamplerStore pages;
+		fails += samplerFail(pages.write(0, 16383, 0.25f, -0.5f), "write the end of a page");
+		fails += samplerFail(pages.write(0, 16384, -0.25f, 0.5f), "write the next page");
+		float l = 0.f, r = 0.f;
+		pages.read(0, 16383, l, r);
+		fails += samplerFail(std::fabs(l - 0.25f) < 1e-6f && std::fabs(r + 0.5f) < 1e-6f, "read across a page boundary");
+		pages.read(0, 16384, l, r);
+		fails += samplerFail(std::fabs(l + 0.25f) < 1e-6f && std::fabs(r - 0.5f) < 1e-6f, "read the second page");
+		pages.pushUndo(0);
+		pages.write(0, 16383, 0.75f, 0.f);
+		fails += samplerFail(pages.undo(0), "undo the page edit");
+		pages.read(0, 16383, l, r);
+		fails += samplerFail(std::fabs(l - 0.25f) < 1e-6f, "undo restores the first take");
+		fails += samplerFail(pages.redo(0), "redo the page edit");
+		pages.read(0, 16383, l, r);
+		fails += samplerFail(std::fabs(l - 0.75f) < 1e-6f, "redo restores the edit");
+		pages.write(0, 0, 0.1f, 0.f);
+		for (int i = 0; i < 8; i++) {
+			pages.pushUndo(0);
+			pages.write(0, 0, 0.1f * (float)(i + 2), 0.f);
+		}
+		bool undid = true;
+		for (int i = 0; i < 8; i++)
+			undid = pages.undo(0) && undid;
+		pages.read(0, 0, l, r);
+		fails += samplerFail(undid && std::fabs(l - 0.1f) < 1e-5f, "eight undo levels return to the first take");
+		int before = pages.poolFill.load();
+		for (int i = 0; i < 12; i++)
+			pages.popSpare();
+		bool grew = false;
+		for (int i = 0; i < 100 && !grew; i++) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			if (pages.poolFill.load() > before)
+				grew = true;
+		}
+		fails += samplerFail(grew, "worker tops up the spare pool");
+	}
+
+	XFXSamplerModule* loop = new XFXSamplerModule;
+	Module::ProcessArgs pargs;
+	pargs.sampleRate = 48000.f;
+	pargs.sampleTime = 1.f / 48000.f;
+	loop->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+	loop->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 16;
+	loop->outputs[XFXSamplerModule::OUT_R_OUTPUT].channels = 16;
+	loop->outputs[XFXSamplerModule::TRIG_OUTPUT].channels = 16;
+	loop->params[XFXSamplerModule::FN_REC].setValue(1.f);
+	for (int i = 0; i < 64; i++) {
+		loop->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(2.5f, 0);
+		loop->process(pargs);
+	}
+	loop->params[XFXSamplerModule::FN_REC].setValue(0.f);
+	fails += samplerFail(loop->store.length(0) == 64, "first loop is 64 frames");
+	float stored = 0.f, storedR = 0.f;
+	loop->store.read(0, 0, stored, storedR);
+	fails += samplerFail(std::fabs(stored - 0.5f) < 1e-4f, "recorded level is the internal sample");
+
+	loop->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+	loop->params[XFXSamplerModule::FN_ODUB].setValue(1.f);
+	loop->params[XFXSamplerModule::LOOP_FEEDBACK].setValue(0.f);
+	loop->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(0.f, 0);
+	for (int i = 0; i < 64; i++)
+		loop->process(pargs);
+	loop->store.read(0, 3, stored, storedR);
+	fails += samplerFail(std::fabs(stored) < 1e-3f, "overdub with zero feedback replaces the loop");
+	loop->params[XFXSamplerModule::FN_ODUB].setValue(0.f);
+	loop->params[XFXSamplerModule::FN_UNDO].setValue(1.f);
+	loop->process(pargs);
+	loop->store.read(0, 3, stored, storedR);
+	fails += samplerFail(std::fabs(stored - 0.5f) < 1e-3f, "undo restores the overdub");
+
+	loop->onReset({});
+	loop->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+	loop->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 16;
+	loop->outputs[XFXSamplerModule::OUT_R_OUTPUT].channels = 16;
+	loop->outputs[XFXSamplerModule::TRIG_OUTPUT].channels = 16;
+	loop->params[XFXSamplerModule::FN_REC].setValue(1.f);
+	for (int i = 0; i < 40; i++) {
+		loop->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(1.f, 0);
+		loop->process(pargs);
+	}
+	loop->params[XFXSamplerModule::FN_REC].setValue(0.f);
+	loop->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+	loop->params[XFXSamplerModule::FN_MULT].setValue(1.f);
+	loop->params[XFXSamplerModule::LOOP_FEEDBACK].setValue(1.f);
+	loop->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(0.f, 0);
+	for (int i = 0; i < 40; i++)
+		loop->process(pargs);
+	loop->params[XFXSamplerModule::FN_MULT].setValue(0.f);
+	fails += samplerFail(loop->store.length(loop->store.active) >= 80, "multiply extends the loop by another cycle");
+
+	loop->loopClock = 4.0;
+	loop->requestDivide = 1;
+	loop->process(pargs);
+	fails += samplerFail(loop->store.length(loop->store.active) == 40, "divide keeps the half under the playhead");
+
+	loop->onReset({});
+	loop->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+	loop->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 16;
+	loop->params[XFXSamplerModule::FN_REC].setValue(1.f);
+	for (int i = 0; i < 30; i++) {
+		loop->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(1.f, 0);
+		loop->process(pargs);
+	}
+	loop->params[XFXSamplerModule::FN_REC].setValue(0.f);
+	loop->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+	for (int i = 0; i < 10; i++)
+		loop->process(pargs);
+	loop->params[XFXSamplerModule::FN_INS].setValue(1.f);
+	loop->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(5.f, 0);
+	for (int i = 0; i < 4; i++)
+		loop->process(pargs);
+	loop->params[XFXSamplerModule::FN_INS].setValue(0.f);
+	loop->process(pargs);
+	fails += samplerFail(loop->store.length(0) == 34, "insert splices the new audio into the loop");
+	float inserted = 0.f, insertedR = 0.f;
+	loop->store.read(0, 12, inserted, insertedR);
+	fails += samplerFail(std::fabs(inserted - 1.f) < 1e-3f, "inserted audio sits at the playhead");
+
+	loop->onReset({});
+	loop->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+	loop->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 16;
+	loop->outputs[XFXSamplerModule::TRIG_OUTPUT].channels = 16;
+	loop->params[XFXSamplerModule::LOOP_FADE].setValue(0.f);
+	loop->params[XFXSamplerModule::FN_REC].setValue(1.f);
+	for (int i = 0; i < 32; i++) {
+		loop->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(2.5f, 0);
+		loop->process(pargs);
+	}
+	loop->params[XFXSamplerModule::FN_REC].setValue(0.f);
+	loop->store.setLength(1, 32);
+	loop->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+	loop->params[XFXSamplerModule::FN_SWAP].setValue(1.f);
+	float lastOut = 2.5f;
+	float maxStep = 0.f;
+	float minOut = 10.f;
+	float maxTrig = 0.f;
+	for (int i = 0; i < 120; i++) {
+		loop->process(pargs);
+		float v = loop->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+		float step = std::fabs(v - lastOut);
+		if (step > maxStep)
+			maxStep = step;
+		if (v < minOut)
+			minOut = v;
+		float trig = loop->outputs[XFXSamplerModule::TRIG_OUTPUT].getVoltage(0);
+		if (trig > maxTrig)
+			maxTrig = trig;
+		lastOut = v;
+	}
+	fails += samplerFail(minOut < 0.4f, "swap reaches the other buffer");
+	fails += samplerFail(maxStep < 1.f, "swap fades instead of clicking");
+	fails += samplerFail(maxTrig > 5.f, "TRIG fires a 10 V pulse");
+
+	loop->onReset({});
+	loop->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+	loop->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 16;
+	loop->params[XFXSamplerModule::FN_REC].setValue(1.f);
+	for (int i = 0; i < 16; i++) {
+		loop->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage((float)i, 0);
+		loop->process(pargs);
+	}
+	loop->params[XFXSamplerModule::FN_REC].setValue(0.f);
+	loop->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+	loop->cvAssign[0] = kTargetPhasor;
+	loop->inputs[XFXSamplerModule::CV1_INPUT].channels = 1;
+	loop->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(0.f, 0);
+	loop->process(pargs);
+	float phasorOut = loop->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+	fails += samplerFail(std::fabs(phasorOut - 0.f) < 0.2f, "phasor at 0 V reads the start of the loop");
+
+	loop->onReset({});
+	loop->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+	loop->inputs[XFXSamplerModule::SYNC_INPUT].channels = 1;
+	loop->params[XFXSamplerModule::LOOP_QUANTIZE].setValue(1.f);
+	loop->params[XFXSamplerModule::FN_REC].setValue(1.f);
+	for (int i = 0; i < 2200; i++) {
+		float clock = ((i % 960) < 2) ? 5.f : 0.f;
+		loop->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage(clock, 0);
+		loop->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(1.f, 0);
+		if (i == 1400)
+			loop->params[XFXSamplerModule::FN_REC].setValue(0.f);
+		loop->process(pargs);
+	}
+	fails += samplerFail(loop->store.length(0) >= 1800 && loop->store.length(0) <= 2000, "quantize holds the record until the next beat");
+
+	loop->onReset({});
+	loop->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+	loop->params[XFXSamplerModule::LOOP_REC_MODE].setValue(2.f);
+	loop->params[XFXSamplerModule::LOOP_THRESHOLD].setValue(0.5f);
+	loop->params[XFXSamplerModule::FN_REC].setValue(1.f);
+	loop->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(0.f, 0);
+	for (int i = 0; i < 30; i++)
+		loop->process(pargs);
+	fails += samplerFail(loop->store.length(0) == 0, "dynamic record stays idle under the threshold");
+	loop->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(5.f, 0);
+	for (int i = 0; i < 10; i++)
+		loop->process(pargs);
+	fails += samplerFail(loop->store.length(0) > 0, "dynamic record starts when the input crosses the threshold");
+
+	loop->onReset({});
+	loop->params[XFXSamplerModule::LOOP_REC_MODE].setValue(0.f);
+	loop->params[XFXSamplerModule::LOOP_QUANTIZE].setValue(0.f);
+	loop->params[XFXSamplerModule::LOOP_FEEDBACK].setValue(1.f);
+	loop->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+	loop->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 16;
+	loop->params[XFXSamplerModule::FN_REC].setValue(1.f);
+	for (int i = 0; i < 200; i++) {
+		float s = 5.f * std::sin(2.f * 3.14159265f * 220.f * (float)i / 48000.f);
+		loop->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(s, 0);
+		loop->process(pargs);
+	}
+	loop->params[XFXSamplerModule::FN_REC].setValue(0.f);
+	loop->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+	loop->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+	float stretchE = 0.f;
+	bool stretchFinite = true;
+	for (int i = 0; i < 300; i++) {
+		loop->process(pargs);
+		float v = loop->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+		stretchE += std::fabs(v);
+		if (!samplerFinite(v))
+			stretchFinite = false;
+	}
+	fails += samplerFail(stretchFinite && stretchE > 1.f, "stretch plays the loop");
+	loop->params[XFXSamplerModule::PLAY_ENGINE].setValue(2.f);
+	float grainE = 0.f;
+	bool grainFinite = true;
+	for (int i = 0; i < 400; i++) {
+		loop->process(pargs);
+		float v = loop->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+		grainE += std::fabs(v);
+		if (!samplerFinite(v))
+			grainFinite = false;
+	}
+	fails += samplerFail(grainFinite && grainE > 0.5f, "grain plays the loop");
+	loop->params[XFXSamplerModule::PLAY_ENGINE].setValue(0.f);
+	loop->params[XFXSamplerModule::GRAIN_BLUR].setValue(0.f);
+	SamplerVoice dryVoice;
+	dryVoice.rng = 1;
+	dryVoice.reset();
+	dryVoice.phase = 10.0;
+	SamplerRender dry;
+	dry.engine = 0;
+	dry.timeRate = 1.f;
+	dry.pitchRatio = 1.f;
+	dry.blur = 0.f;
+	dry.holdPhase = 1;
+	dry.grainSize = 0.5f;
+	dry.grainDensity = 0.5f;
+	dry.grainPosition = 0.f;
+	dry.grainSpray = 0.f;
+	dry.grainScan = 1.f;
+	dry.grainShape = 0.f;
+	dry.grainDetune = 0.f;
+	dry.grainSpread = 0.5f;
+	float dryL = 0.f, dryR = 0.f;
+	samplerVoiceRender(dryVoice, loop->store, 0, 0, loop->store.length(0), dry, dryL, dryR);
+	float fileL = 0.f, fileR = 0.f;
+	loop->store.read(0, 10, fileL, fileR);
+	fails += samplerFail(std::fabs(dryL - fileL) < 1e-6f && std::fabs(dryR - fileR) < 1e-6f, "blur at zero matches the tape read");
+	loop->params[XFXSamplerModule::GRAIN_BLUR].setValue(1.f);
+	bool blurFinite = true;
+	for (int i = 0; i < 200; i++) {
+		loop->process(pargs);
+		if (!samplerFinite(loop->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0)))
+			blurFinite = false;
+	}
+	fails += samplerFail(blurFinite, "blur stays finite");
+	fails += samplerFail(loop->store.allocsInProcess.load() == 0, "engines allocate nothing on the audio thread");
+
+	float wavIn[8] = {0.1f, -0.2f, 0.3f, -0.4f, 0.5f, -0.6f, 0.7f, -0.8f};
+	fails += samplerFail(samplerWavWriteFile(wavIn, 4, 2, 48000, "/tmp/xfx-sampler-test.wav"), "write a wav");
+	float wavOut[8] = {};
+	int wavFrames = 0, wavCh = 0, wavRate = 0;
+	fails += samplerFail(samplerWavReadFile("/tmp/xfx-sampler-test.wav", wavOut, 4, &wavFrames, &wavCh, &wavRate), "read a wav");
+	fails += samplerFail(wavFrames == 4 && wavCh == 2 && wavRate == 48000 && std::fabs(wavOut[0] - 0.1f) < 1e-5f, "wav round trip");
+	{
+		SamplerStore wavStore;
+		fails += samplerFail(samplerStoreLoadWav(wavStore, 0, "/tmp/xfx-sampler-test.wav", 48000), "load a wav into a buffer");
+		float l = 0.f, r = 0.f;
+		wavStore.read(0, 0, l, r);
+		fails += samplerFail(std::fabs(l - 0.1f) < 1e-5f && std::fabs(r + 0.2f) < 1e-5f, "loaded wav samples");
+		for (int i = 0; i < 100; i++)
+			wavStore.write(1, i, 0.5f, -0.25f);
+		samplerResample(wavStore, 1, 48000, 96000);
+		fails += samplerFail(wavStore.length(1) == 200, "resample doubles the length at double rate");
+		wavStore.read(1, 40, l, r);
+		fails += samplerFail(std::fabs(l - 0.5f) < 0.05f, "resample keeps a constant level");
+	}
 
 	XFXSamplerWidget* live = new XFXSamplerWidget(m);
 	fails += samplerFail(live->getOutputs().size() == 3, "live outputs");
@@ -918,7 +1775,7 @@ int samplerCheckAll(const char* pluginDir) {
 	(void)plugin;
 	contextSet(previous);
 	if (!fails)
-		std::printf("sampler poly and zones ok\n");
+		std::printf("sampler buffers, looper, and engines ok\n");
 	return fails;
 }
 
