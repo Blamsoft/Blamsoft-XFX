@@ -1482,10 +1482,14 @@ struct SamplerTabButton : Widget {
 		destroyTooltip();
 	}
 	void onButton(const event::Button& e) override {
-		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS && module) {
+		// Consume press and release so Rack does not select or drag the module.
+		if (e.button != GLFW_MOUSE_BUTTON_LEFT && e.button != GLFW_MOUSE_BUTTON_RIGHT)
+			return;
+		if (e.action != GLFW_PRESS && e.action != GLFW_RELEASE)
+			return;
+		e.consume(this);
+		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS && module)
 			module->tab = index;
-			e.consume(this);
-		}
 	}
 };
 
@@ -1514,29 +1518,40 @@ struct LcdCell : ParamWidget {
 		nvgText(args.vg, box.size.x * 0.5f, box.size.y * 0.5f, kCellNames[index], NULL);
 	}
 	void onButton(const event::Button& e) override {
-		if (!module || e.action != GLFW_RELEASE)
+		if (!module)
 			return;
-		XFXSamplerModule* sampler = dynamic_cast<XFXSamplerModule*>(module);
-		if (e.button == GLFW_MOUSE_BUTTON_RIGHT && index == 6 && sampler) {
-			sampler->requestRedo = 1;
-			e.consume(this);
+		// Consume the press too. Rack opens the module menu, selects on
+		// shift-click, and starts a drag from an unconsumed press.
+		if (e.button != GLFW_MOUSE_BUTTON_LEFT && e.button != GLFW_MOUSE_BUTTON_RIGHT)
 			return;
-		}
-		if (e.button == GLFW_MOUSE_BUTTON_LEFT && index == 3 && sampler && (e.mods & GLFW_MOD_SHIFT)) {
-			sampler->requestDivide = 1;
-			e.consume(this);
-			return;
-		}
-		if (e.button != GLFW_MOUSE_BUTTON_LEFT)
+		if (e.action != GLFW_PRESS && e.action != GLFW_RELEASE)
 			return;
 		e.consume(this);
-		ParamQuantity* q = getParamQuantity();
-		if (!q)
+		if (e.action != GLFW_RELEASE)
 			return;
-		if (index >= 6)
-			q->setValue(1.f);
-		else
-			q->setValue(q->getValue() > 0.5f ? 0.f : 1.f);
+		XFXSamplerModule* sampler = dynamic_cast<XFXSamplerModule*>(module);
+		if (e.button == GLFW_MOUSE_BUTTON_RIGHT) {
+			if (index == 6 && sampler)
+				sampler->requestRedo = 1;
+			return;
+		}
+		if (index == 3 && sampler && (e.mods & GLFW_MOD_SHIFT)) {
+			sampler->requestDivide = 1;
+			return;
+		}
+		if (paramId < 0)
+			return;
+		float current = module->params[paramId].getValue();
+		float next = (index >= 6) ? 1.f : (current > 0.5f ? 0.f : 1.f);
+		// ParamQuantity::setValue needs the Rack engine. The headless check writes the param directly.
+		if (APP && APP->engine) {
+			ParamQuantity* q = getParamQuantity();
+			if (q)
+				q->setValue(next);
+		}
+		else {
+			module->params[paramId].setValue(next);
+		}
 	}
 };
 
@@ -2490,6 +2505,64 @@ int samplerCheckAll(const char* pluginDir) {
 		float endL = 0.f, endR = 0.f;
 		rate->store.read(0, rate->store.length(0) - 1, endL, endR);
 		fails += samplerFail(samplerFinite(endL) && samplerFinite(endR), "resampled tail stays finite");
+	}
+
+	{
+		widget::EventContext ev;
+		auto click = [&](Widget* w, int button, int action, int mods) {
+			event::Button e;
+			e.context = &ev;
+			e.button = button;
+			e.action = action;
+			e.mods = mods;
+			ev.consumed = false;
+			ev.propagating = true;
+			w->onButton(e);
+			return e.isConsumed();
+		};
+		LcdCell* undo = new LcdCell;
+		undo->module = m;
+		undo->index = 6;
+		undo->paramId = XFXSamplerModule::FN_UNDO;
+		undo->initParamQuantity();
+		m->requestRedo = 0;
+		fails += samplerFail(click(undo, GLFW_MOUSE_BUTTON_RIGHT, GLFW_PRESS, 0), "undo press is consumed");
+		fails += samplerFail(m->requestRedo == 0, "redo waits for release");
+		fails += samplerFail(click(undo, GLFW_MOUSE_BUTTON_RIGHT, GLFW_RELEASE, 0), "undo release is consumed");
+		fails += samplerFail(m->requestRedo == 1, "right-click undo requests redo");
+		LcdCell* mult = new LcdCell;
+		mult->module = m;
+		mult->index = 3;
+		mult->paramId = XFXSamplerModule::FN_MULT;
+		mult->initParamQuantity();
+		m->requestDivide = 0;
+		fails += samplerFail(click(mult, GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS, GLFW_MOD_SHIFT), "shift-click press is consumed");
+		fails += samplerFail(m->requestDivide == 0, "divide waits for release");
+		fails += samplerFail(click(mult, GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE, GLFW_MOD_SHIFT), "shift-click release is consumed");
+		fails += samplerFail(m->requestDivide == 1, "shift-click mult requests divide");
+		LcdCell* rec = new LcdCell;
+		rec->module = m;
+		rec->index = 0;
+		rec->paramId = XFXSamplerModule::FN_REC;
+		rec->initParamQuantity();
+		m->params[XFXSamplerModule::FN_REC].setValue(0.f);
+		fails += samplerFail(click(rec, GLFW_MOUSE_BUTTON_RIGHT, GLFW_PRESS, 0), "right press on rec is consumed");
+		fails += samplerFail(click(rec, GLFW_MOUSE_BUTTON_RIGHT, GLFW_RELEASE, 0), "right release on rec is consumed");
+		fails += samplerFail(m->params[XFXSamplerModule::FN_REC].getValue() == 0.f, "right-click rec does not toggle");
+		fails += samplerFail(click(rec, GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS, 0), "left press on rec is consumed");
+		fails += samplerFail(m->params[XFXSamplerModule::FN_REC].getValue() == 0.f, "rec waits for release");
+		fails += samplerFail(click(rec, GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE, 0), "left release on rec is consumed");
+		fails += samplerFail(m->params[XFXSamplerModule::FN_REC].getValue() > 0.5f, "left release toggles rec");
+		m->params[XFXSamplerModule::FN_REC].setValue(0.f);
+		SamplerTabButton* tab = new SamplerTabButton;
+		tab->module = m;
+		tab->index = 2;
+		int tabBefore = m->tab;
+		fails += samplerFail(click(tab, GLFW_MOUSE_BUTTON_RIGHT, GLFW_PRESS, 0), "tab right press is consumed");
+		fails += samplerFail(m->tab == tabBefore, "right-click tab does not switch");
+		fails += samplerFail(click(tab, GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS, 0), "tab left press is consumed");
+		fails += samplerFail(m->tab == 2, "left press switches the tab");
+		fails += samplerFail(click(tab, GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE, 0), "tab left release is consumed");
 	}
 
 	XFXSamplerWidget* live = new XFXSamplerWidget(m);
