@@ -1,5 +1,14 @@
+#include "dsp.h"
+
 #define DELAY_UPDATE_DIVIDER 64
-#define DELAY_REV_CROSSFADE_SAMPLES 100
+
+// 100 samples at 44.1 kHz, scaled so the reverse crossfade stays about 2.3 ms.
+inline int delayRevFadeSamples() {
+	int sr = INTERNAL_SAMPLE_RATE > 1 ? INTERNAL_SAMPLE_RATE : 48000;
+	int n = (int)(100.0 * (double)sr / 44100.0 + 0.5);
+	if (n < 1) n = 1;
+	return n;
+}
 
 // Feedback-loop saturator. Identity through ±2 (10 V), then a C1 exponential knee
 // toward ±3 (15 V). Levels inside ±2 never touch a transcendental.

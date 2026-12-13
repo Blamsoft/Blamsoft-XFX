@@ -287,13 +287,14 @@ public:
         for (int i=0; i<3; i++) fRec0[i] = zeros;
     }
     float4x32 tick(int system_sample_rate, TJBox_Float32 res, TJBox_Float32 freq, float4x32 input) {
+        if (system_sample_rate < 1) system_sample_rate = 48000;
+        if (!(freq >= 20.f)) freq = 20.f;
+        {
+            float cap = 0.45f * (float)system_sample_rate;
+            if (cap > 20000.f) cap = 20000.f;
+            if (freq > cap) freq = cap;
+        }
         if (res != res_prev || freq != freq_prev || system_sample_rate != system_sample_rate_prev) {
-            if (freq > 20000) {
-                freq = 20000;
-            }
-            else if (freq < 20) {
-                freq = 20;
-            }
             TJBox_Float32 bw = 1.0f*(1.0f - 0.9f*res)*freq;
             TJBox_Float32 fConst0_single = expf((0 - (bw*3.141592653589793f / system_sample_rate)));
             TJBox_Float32 fConst1_single = (2 * cosf((freq*2*3.141592653589793f / system_sample_rate)));

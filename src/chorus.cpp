@@ -14,7 +14,7 @@
 
 chorus_t::chorus_t(data_t const *const properties_init) : properties(properties_init) {
     update_counter = 0;
-    silence_counter = 44100;
+    silence_counter = 100000000;
     chorus_enable_prev = false;
     lfo_x = 0.0;
 	delay_line_l = new circular_buffer_mono_t(false);
@@ -103,7 +103,8 @@ float4x32 chorus_t::tick(int enable, float4x32 samples) {
 		if (my_fabs(samples[0]) > 2e-8 || my_fabs(samples[1]) > 2e-8) {
 			silence_counter = 0;
 		}
-		if (silence_counter < 44100) {
+		int chorusAwake = INTERNAL_SAMPLE_RATE > 1 ? INTERNAL_SAMPLE_RATE : 48000;
+		if (silence_counter < chorusAwake) {
 			if (update_counter == 0) {
 				update_counter = CHORUS_UPDATE_DIVIDER;
 				update_counter--;
@@ -129,7 +130,7 @@ float4x32 chorus_t::tick(int enable, float4x32 samples) {
 					values[MIX_VALUE] = 1.0f;
 				}
 
-				TJBox_Float32 iir_new = 0.01f;
+				TJBox_Float32 iir_new = xfxSmooth(100.f, (float)INTERNAL_SAMPLE_RATE);
 				float4x32 iir_new_vec_tmp = {iir_new, iir_new, iir_new, iir_new};
 				iir_new_vec = iir_new_vec_tmp;
 				iir_old_vec = ones - iir_new_vec;

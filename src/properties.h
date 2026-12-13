@@ -456,7 +456,10 @@ private:
 		if (my_fabs(*(int*)&filtered - *(int*)&raw) > 300) {
 			if (filtered < 1e-12f && raw == 0.0f)
 				filtered = 0.0f;
-			filtered = 0.012f * raw / oversample_factor + (1.0f - 0.012f / oversample_factor) * filtered;
+			int os = oversample_factor < 1 ? 1 : oversample_factor;
+			// 0.012 per sample at 44.1 kHz is an 83-sample time constant.
+			float a = xfxSmooth(83.333333f * (float)os, (float)INTERNAL_SAMPLE_RATE);
+			filtered = a * raw + (1.f - a) * filtered;
 		}
 	}
 
@@ -497,7 +500,7 @@ private:
 			if (!(fx_chorus_rate_value > 0.f))
 				fx_chorus_rate_value = target;
 			else
-				fx_chorus_rate_value += (target - fx_chorus_rate_value) * 0.05f;
+				fx_chorus_rate_value += (target - fx_chorus_rate_value) * xfxSmooth(20.f, (float)INTERNAL_SAMPLE_RATE);
 			fx_chorus_rate_filtered_prev = -1.f;
 		}
 		else if (fx_chorus_rate_filtered != fx_chorus_rate_filtered_prev) {
@@ -533,7 +536,7 @@ private:
 			if (!(fx_delay_mod_rate_with_mod_value > 0.f))
 				fx_delay_mod_rate_with_mod_value = target;
 			else
-				fx_delay_mod_rate_with_mod_value += (target - fx_delay_mod_rate_with_mod_value) * 0.05f;
+				fx_delay_mod_rate_with_mod_value += (target - fx_delay_mod_rate_with_mod_value) * xfxSmooth(20.f, (float)INTERNAL_SAMPLE_RATE);
 			fx_delay_mod_rate_with_mod_filtered_prev = -1.f;
 		}
 		else if (fx_delay_mod_rate_with_mod_filtered != fx_delay_mod_rate_with_mod_filtered_prev) {
@@ -565,7 +568,7 @@ private:
 			if (!(fx_reverb_mod_rate_with_mod_value > 0.f))
 				fx_reverb_mod_rate_with_mod_value = target;
 			else
-				fx_reverb_mod_rate_with_mod_value += (target - fx_reverb_mod_rate_with_mod_value) * 0.05f;
+				fx_reverb_mod_rate_with_mod_value += (target - fx_reverb_mod_rate_with_mod_value) * xfxSmooth(20.f, (float)INTERNAL_SAMPLE_RATE);
 			fx_reverb_mod_rate_with_mod_filtered_prev = -1.f;
 		}
 		else if (fx_reverb_mod_rate_with_mod_filtered != fx_reverb_mod_rate_with_mod_filtered_prev) {

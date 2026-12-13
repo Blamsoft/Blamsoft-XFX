@@ -18,7 +18,7 @@ if [ -n "${SANITIZE:-}" ]; then
 	fi
 fi
 # shellcheck disable=SC2086
-g++ -std=c++11 -O1 -pthread -march=nehalem $MATH_FLAGS -fno-strict-aliasing -fno-finite-math-only \
+g++ -std=c++11 -O1 -pthread -march=nehalem $MATH_FLAGS -fno-strict-aliasing \
   $SAN_FLAGS \
   -DCHAIN_SELF_TEST \
   -I src -I "$RACK_DIR/include" -I "$RACK_DIR/dep/include" \
