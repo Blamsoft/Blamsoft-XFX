@@ -59,6 +59,22 @@ struct SamplerVoice {
 	float blurMixR[kBlurSize];
 	int blurFill;
 	int blurHop;
+	// Sampler play state. 0 idle, 1 attack, 2 sustain, 3 release.
+	// LOOP mode ignores these and keeps the shared loop clock.
+	int envStage;
+	float env;
+	int gateWas;
+	int tailLeft;
+	float tailL;
+	float tailR;
+	float lastL;
+	float lastR;
+	double played;
+	int endTrig;
+	int ratioNote;
+	float ratioPitch;
+	int ratioRoot;
+	float cachedRatio;
 	SamplerVoice() : phase(0.0), zone(-1), level(1.f), analysis(0.0), stretchAge(0), rng(1), grainTimer(0), blurFill(0), blurHop(0) {
 		reset();
 	}
@@ -71,6 +87,20 @@ struct SamplerVoice {
 		grainTimer = 0;
 		blurFill = 0;
 		blurHop = 0;
+		envStage = 0;
+		env = 0.f;
+		gateWas = 0;
+		tailLeft = 0;
+		tailL = 0.f;
+		tailR = 0.f;
+		lastL = 0.f;
+		lastR = 0.f;
+		played = 0.0;
+		endTrig = 0;
+		ratioNote = -999;
+		ratioPitch = 0.f;
+		ratioRoot = -999;
+		cachedRatio = 1.f;
 		if (rng == 0)
 			rng = 1;
 		for (int i = 0; i < kStretchFrame; i++) {

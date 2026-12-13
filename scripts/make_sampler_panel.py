@@ -60,10 +60,10 @@ def frame():
 TABS = ['LOOP', 'PLAY', 'GRAIN']
 KNOBS = {
     'LOOP':  [['INPUT', 'FEEDBACK', 'FADE', 'THRESHOLD', 'MIX'], ['QUANTIZE', 'BARS', 'REC MODE']],
-    'PLAY':  [['SPEED', 'PITCH', 'START', 'LENGTH', 'GLIDE'], ['ENGINE', 'SLICES', 'SLICE', 'DIRECTION']],
-    'GRAIN': [['SIZE', 'DENSITY', 'POSITION', 'SPRAY', 'SCAN'], ['SHAPE', 'DETUNE', 'SPREAD', 'BLUR']],
+    'PLAY':  [['MODE', 'START', 'LENGTH', 'ROOT', 'PITCH'], ['ATTACK', 'RELEASE', 'VEL', 'SPEED', 'GLIDE']],
+    'GRAIN': [['SIZE', 'DENSITY', 'POSITION', 'SPRAY', 'SCAN'], ['ENGINE', 'SHAPE', 'DETUNE', 'SPREAD', 'BLUR']],
 }
-LCD = ['REC', 'PLAY', 'ODUB', 'MULT', 'INS', 'REV', 'UNDO', 'SWAP']
+LCD = ['REC', 'PLAY', 'ODUB', 'LOAD', 'CROP', 'REV', 'UNDO', 'SWAP']
 LCD_ON, LCD_OFF = '#ffce3a', '#c6c6c6'
 MARGIN = 14
 TAB_PAD = 13.31
@@ -108,7 +108,8 @@ def build(tab_idx, artwork=True, lit=('PLAY',)):
     e.append(f'<rect x="{bx}" y="{by}" width="{bw}" height="{bh}" rx="4" style="fill: {DISP};stroke: {CREAM};stroke-miterlimit: 10"/>')
     e.append(f'<line x1="16" y1="{DIV2}" x2="{W - 16}" y2="{DIV2}" style="fill: none;stroke: {DARKLINE};stroke-miterlimit: 10"/>')
     line = f'fill: none;stroke: {CREAM};stroke-miterlimit: 10'
-    jacks = [('REC', 30, None), ('PLAY', 64, None)]
+    # GATE and V/OCT lead the CV row. REC sits on the audio row, in V/OCT's old place.
+    jacks = [('GATE', 30, None), ('V/OCT', 64, None)]
     for k, x in enumerate([104, 168, 232, 296]):
         jacks.append((f'CV {k + 1}', x, x + 29))
     for lab, x, trim in jacks:
@@ -124,17 +125,84 @@ def build(tab_idx, artwork=True, lit=('PLAY',)):
         if artwork:
             e.append(place(PORT, x, AUD_Y))
         e.append(text(lab, x, AUD_NUM))
-    for lab, x in (('SYNC', 140), ('V/OCT', 180), ('TRIG', 220)):
+    for lab, x in (('SYNC', 140), ('REC', 180), ('TRIG', 220)):
         e.append(text(lab, x, AUD_LBL))
         if artwork:
             e.append(place(PORT, x, AUD_Y))
     e.append('</svg>')
     return '\n'.join(e)
 
+def spacing_problems(tab_idx):
+    """Bounding boxes for knobs, labels, jacks, and the LCD strip. 0 overlaps, nothing closer than 1 px."""
+    import itertools
+    tab = TABS[tab_idx]
+    boxes = []
+    problems_pitch = []
+    pw, ph = inner_svg(PORT, 0, 0)[1:]
+    tw, th = inner_svg(TRIM, 0, 0)[1:]
+    def add(name, box):
+        boxes.append((name, box))
+    def label_box(lab, x, y):
+        lw = text_width(lab)
+        add('label ' + lab, (x - lw / 2, y - 7, x + lw / 2, y))
+    def jack_box(name, x, y):
+        add('jack ' + name, (x - pw / 2, y - ph / 2, x + pw / 2, y + ph / 2))
+    for row, cy in zip(KNOBS[tab], KROW):
+        n = len(row)
+        xs = []
+        for c, lab in enumerate(row):
+            cx = W / 2 + (c - (n - 1) / 2) * 64
+            xs.append(cx)
+            add('knob ' + lab, (cx - KNOB_D / 2, cy - KNOB_D / 2, cx + KNOB_D / 2, cy + KNOB_D / 2))
+            label_box(lab, cx, cy + KNOB_LBL_DY)
+        steps = [round(b - a, 3) for a, b in zip(xs, xs[1:])]
+        if steps and set(steps) != {64.0}:
+            problems_pitch.append(tab)
+    cell_x = [16.0, 57.38, 98.75, 140.12, 181.50, 222.88, 264.25, 305.62]
+    for i, lab in enumerate(LCD):
+        add('cell ' + lab, (cell_x[i], FUNC_Y + 4, cell_x[i] + 38.38, FUNC_Y + 22))
+    # Upper row: GATE, V/OCT, then CV 1..4 and their trims. Audio row: REC takes V/OCT's old x.
+    upper = [('GATE', 30, None), ('V/OCT', 64, None)]
+    for k, x in enumerate([104, 168, 232, 296]):
+        upper.append(('CV %d' % (k + 1), x, x + 29))
+    for lab, x, trim in upper:
+        label_box(lab, x, CV_LBL)
+        jack_box(lab, x, CV_Y)
+        if trim is not None:
+            add('trim ' + lab, (trim - tw / 2, CV_Y - th / 2, trim + tw / 2, CV_Y + th / 2))
+    label_box('IN', 58, AUD_LBL)
+    label_box('OUT', W - 58, AUD_LBL)
+    for lab, x in (('IN I', 38), ('IN II', 78), ('SYNC', 140), ('REC', 180), ('TRIG', 220), ('OUT I', W - 78), ('OUT II', W - 38)):
+        jack_box(lab, x, AUD_Y)
+    for lab, x in (('I', 38), ('II', 78), ('I-out', W - 78), ('II-out', W - 38)):
+        label_box(lab, x, AUD_NUM)
+    for lab, x in (('SYNC', 140), ('REC', 180), ('TRIG', 220)):
+        label_box(lab, x, AUD_LBL)
+    problems = ['knob pitch is not 64 on ' + t for t in problems_pitch]
+    for a, b in itertools.combinations(boxes, 2):
+        ax0, ay0, ax1, ay1 = a[1]
+        bx0, by0, bx1, by1 = b[1]
+        dx = max(bx0 - ax1, ax0 - bx1, 0.0)
+        dy = max(by0 - ay1, ay0 - by1, 0.0)
+        if dx == 0.0 and dy == 0.0:
+            problems.append('OVERLAP %s | %s' % (a[0], b[0]))
+        elif math.hypot(dx, dy) < 1.0:
+            problems.append('TOUCH %.2f %s | %s' % (math.hypot(dx, dy), a[0], b[0]))
+    if abs((358.8 + LOGO_DY) - 358.8) > 0.01:
+        problems.append('frame bottom is not 358.8')
+    return problems
+
 if __name__ == '__main__':
     out = os.path.join(ROOT, 'res')
     os.makedirs(out, exist_ok=True)
+    bad = 0
     for i, t in enumerate(TABS):
         fn = f'{out}/XFXSamplerPanel{i}.svg'
         open(fn, 'w').write(build(i, artwork=False))
-        print(fn)
+        problems = spacing_problems(i)
+        bad += len(problems)
+        print(fn, 'problems', len(problems))
+        for p in problems:
+            print('  ', p)
+    if bad:
+        raise SystemExit(1)
