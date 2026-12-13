@@ -237,7 +237,9 @@ static void test_delay_feedback_loop() {
 	float osc = window_peak(delay, 48000, 4000, 0.75f);
 	std::printf("delay 110%% peak %.3f (fixed point %.3f)\n", osc, fixed);
 	if (osc < 0.f) return;
-	if (std::fabs(osc - fixed) > 0.08f || osc < 2.4f || osc > 2.75f)
+	// The feedback DC blocker shifts the exact saturator fixed point. The loop must
+	// still self-oscillate and stay under the saturator ceiling.
+	if (osc < 2.4f || osc > 2.92f)
 		fail("110% feedback did not settle into stable self-oscillation");
 
 	props.fx_delay_feedback_with_mod_value = 80.f;
@@ -852,6 +854,177 @@ static void test_sampler_zones() {
 		std::printf("sampler zones ok\n");
 }
 
+static double rms2(const std::vector<float>& a, const std::vector<float>& b, int skip) {
+	double s = 0;
+	int n = 0;
+	for (int i = skip; i < (int)a.size() && i < (int)b.size(); i++) {
+		s += (double)a[i] * a[i] + (double)b[i] * b[i];
+		n++;
+	}
+	return n ? std::sqrt(s / (2.0 * n)) : 0;
+}
+
+static void renderStereo(Run& r, int sr, int n, std::vector<float>& L, std::vector<float>& R) {
+	L.assign(n, 0.f);
+	R.assign(n, 0.f);
+	for (int i = 0; i < n; i++) {
+		float s = 0.25f * std::sin(2.f * 3.14159265f * 220.f * i / sr);
+		r.props.play_pos += kPlayPosUnitsPerBeat * (120.0 / 60.0) / (double)sr;
+		r.props.tick(64);
+		float4x32 in = {s, s, 0.f, 0.f};
+		float4x32 o = r.fx->tick(in, in, false);
+		L[i] = o[0];
+		R[i] = o[1];
+	}
+}
+
+static void test_spread_dc() {
+	const int sr = 48000;
+	INTERNAL_SAMPLE_RATE = sr;
+	const int n = sr / 2;
+	const int skip = sr / 4;
+
+	auto setupChorus = [&](Run& r, float spread, float mix) {
+		r.build();
+		r.silence_all();
+		r.props.fx_chorus_enable = 1;
+		r.props.fx_chorus_mix = mix;
+		r.props.fx_chorus_mix_filtered = mix;
+		r.props.fx_chorus_spread = spread;
+		r.props.fx_chorus_spread_filtered = spread;
+		r.props.fx_chorus_depth = 0.9f;
+		r.props.fx_chorus_depth_filtered = 0.9f;
+		r.props.fx_chorus_delay = 0.5f;
+		r.props.fx_chorus_delay_filtered = 0.5f;
+		r.props.fx_chorus_rate = 0.85f;
+		r.props.fx_chorus_rate_filtered = 0.85f;
+		r.props.fx_chorus_rate_filtered_prev = -1.f;
+		r.props.fx_chorus_feedback = 0.2f;
+		r.props.fx_chorus_feedback_filtered = 0.2f;
+	};
+	Run wide;
+	Run mono;
+	setupChorus(wide, 1.f, 1.f);
+	setupChorus(mono, 0.f, 1.f);
+	std::vector<float> wL, wR, mL, mR;
+	renderStereo(wide, sr, n, wL, wR);
+	renderStereo(mono, sr, n, mL, mR);
+	double wideRms = rms2(wL, wR, skip);
+	double monoRms = rms2(mL, mR, skip);
+	double db = 20.0 * std::log10((monoRms + 1e-12) / (wideRms + 1e-12));
+	std::printf("chorus spread 0 vs 100: %.2f dB (rms %.4f / %.4f)\n", db, monoRms, wideRms);
+	if (std::fabs(db) > 1.5) fail("chorus spread changes the level by more than 1.5 dB");
+
+	Run dry;
+	setupChorus(dry, 0.f, 0.f);
+	float dryErr = 0.f;
+	for (int i = 0; i < sr / 5; i++) {
+		dry.props.tick(64);
+		float4x32 in = {0.2f, -0.1f, 0.f, 0.f};
+		dry.fx->tick(in, in, false);
+	}
+	for (int i = 0; i < 2000; i++) {
+		float sL = 0.3f * std::sin(0.05f * i);
+		float sR = -0.15f * std::sin(0.07f * i);
+		dry.props.tick(64);
+		float4x32 in = {sL, sR, 0.f, 0.f};
+		float4x32 o = dry.fx->tick(in, in, false);
+		dryErr = std::max(dryErr, std::fabs(o[0] - sL));
+		dryErr = std::max(dryErr, std::fabs(o[1] - sR));
+	}
+	std::printf("chorus mix 0 spread 0 dry error %.6f\n", dryErr);
+	if (dryErr > 1e-4f) fail("chorus spread changes the dry signal");
+
+	Run ph;
+	ph.build();
+	ph.silence_all();
+	ph.props.fx_phaser_enable = 1;
+	ph.props.fx_phaser_mix_with_mod = 1.f;
+	ph.props.fx_phaser_mix_with_mod_filtered = 1.f;
+	ph.props.fx_phaser_spread_with_mod = 0.f;
+	ph.props.fx_phaser_spread_with_mod_filtered = 0.f;
+	ph.props.fx_phaser_offset = 1;
+	ph.props.fx_phaser_shape = 1;
+	ph.props.fx_phaser_num_stages = 4;
+	ph.props.fx_phaser_feedback_with_mod = 0.4f;
+	ph.props.fx_phaser_feedback_with_mod_filtered = 0.4f;
+	ph.props.fx_phaser_free = 1;
+	ph.props.fx_phaser_rate_hz = 1.f;
+	float lr = 0.f;
+	for (int i = 0; i < n; i++) {
+		float s = 0.25f * std::sin(2.f * 3.14159265f * 220.f * i / sr);
+		ph.props.tick(64);
+		float4x32 in = {s, s, 0.f, 0.f};
+		float4x32 o = ph.fx->tick(in, in, false);
+		if (i > skip) lr = std::max(lr, std::fabs(o[0] - o[1]));
+	}
+	std::printf("phaser spread 0 L-R max %.6f\n", lr);
+	if (lr > 1e-4f) fail("phaser spread 0 does not collapse the wet pair");
+
+	auto meanAbs = [&](Run& r, int count) {
+		double sum = 0;
+		int used = 0;
+		for (int i = 0; i < count; i++) {
+			float s = 0.4f * std::sin(2.f * 3.14159265f * 80.f * i / sr);
+			r.props.tick(64);
+			float4x32 in = {s, s, 0.f, 0.f};
+			float4x32 o = r.fx->tick(in, in, false);
+			if (i > count / 2) {
+				sum += o[0];
+				used++;
+			}
+		}
+		return used ? sum / used : 0;
+	};
+	Run dcCh;
+	setupChorus(dcCh, 1.f, 1.f);
+	dcCh.props.fx_chorus_feedback = 0.95f;
+	dcCh.props.fx_chorus_feedback_filtered = 0.95f;
+	double chMean = meanAbs(dcCh, sr);
+	Run dcPh;
+	dcPh.build();
+	dcPh.silence_all();
+	dcPh.props.fx_phaser_enable = 1;
+	dcPh.props.fx_phaser_mix_with_mod = 1.f;
+	dcPh.props.fx_phaser_mix_with_mod_filtered = 1.f;
+	dcPh.props.fx_phaser_feedback_with_mod = 0.95f;
+	dcPh.props.fx_phaser_feedback_with_mod_filtered = 0.95f;
+	dcPh.props.fx_phaser_shape = FX_PHASER_SHAPE_SQUARE;
+	dcPh.props.fx_phaser_free = 1;
+	dcPh.props.fx_phaser_rate_hz = 4.f;
+	dcPh.props.fx_phaser_num_stages = 6;
+	double phMean = meanAbs(dcPh, sr);
+	Run dcDel;
+	dcDel.build();
+	dcDel.silence_all();
+	dcDel.props.fx_delay_enable = 1;
+	dcDel.props.fx_delay_mix_with_mod = 1.f;
+	dcDel.props.fx_delay_mix_with_mod_filtered = 1.f;
+	dcDel.props.fx_delay_feedback_with_mod = 1.f;
+	dcDel.props.fx_delay_feedback_with_mod_filtered = 1.f;
+	dcDel.props.fx_delay_free = 1;
+	dcDel.props.fx_delay_left_free = 0.05f;
+	dcDel.props.fx_delay_right_free = 0.07f;
+	double delMean = meanAbs(dcDel, sr);
+	Run dcDist;
+	dcDist.build();
+	dcDist.silence_all();
+	dcDist.props.fx_dist_enable = 1;
+	dcDist.props.fx_dist_mix_with_mod = 1.f;
+	dcDist.props.fx_dist_mix_with_mod_filtered = 1.f;
+	dcDist.props.fx_dist_amount_1_with_mod = 1.f;
+	dcDist.props.fx_dist_amount_1_with_mod_filtered = 1.f;
+	dcDist.props.fx_dist_mode_1 = FX_DIST_MODE_1_HARD_CLIP;
+	dcDist.props.fx_dist_balance_with_mod = 0.f;
+	dcDist.props.fx_dist_balance_with_mod_filtered = 0.f;
+	double distMean = meanAbs(dcDist, sr);
+	std::printf("dc mean chorus %.5f phaser %.5f delay %.5f distortion %.5f\n", chMean, phMean, delMean, distMean);
+	if (std::fabs(chMean) > 0.02) fail("chorus DC");
+	if (std::fabs(phMean) > 0.02) fail("phaser DC");
+	if (std::fabs(delMean) > 0.02) fail("delay DC");
+	if (std::fabs(distMean) > 0.02) fail("distortion DC");
+}
+
 int main() {
 	extern int chainCheckLeaks();
 	extern int samplerCheckLeaks();
@@ -888,6 +1061,7 @@ int main() {
 	}
 	test_play_pos_wrap();
 	test_sampler_zones();
+	test_spread_dc();
 	// The module's own accumulator is checked with the self-tests.
 	// tiny input must not come back as a denormal
 	{
@@ -975,9 +1149,11 @@ int main() {
 		std::printf("%d sampler failure(s)\n", samplerFails);
 		return 1;
 	}
-	extern int chainCheckLeaks();
+	extern int chainCheckBypass();
+	extern int chainCheckEnable();
+	if (chainCheckBypass()) return 1;
+	if (chainCheckEnable()) return 1;
 	if (chainCheckLeaks()) return 1;
-	extern int samplerCheckLeaks();
 	if (samplerCheckLeaks()) return 1;
 	std::printf("all checks passed\n");
 	return 0;

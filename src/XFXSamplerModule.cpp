@@ -2240,10 +2240,26 @@ static int samplerFail(bool ok, const char* msg) {
 	return 1;
 }
 
+static void releaseSamplerWidget(XFXSamplerWidget* w) {
+	if (!w)
+		return;
+	// ~PortWidget clears cables through APP->scene when its module is set, and
+	// ~ModuleWidget deletes the module through APP->engine. The harness has neither.
+	for (Widget* child : w->children) {
+		if (auto* port = dynamic_cast<PortWidget*>(child))
+			port->module = NULL;
+	}
+	Module* module = w->module;
+	w->module = NULL;
+	delete w;
+	delete module;
+}
+
 int samplerCheckAll(const char* pluginDir) {
 	int fails = 0;
 	Context* previous = contextGet();
 	Context ctx;
+	ctx.event = new widget::EventState;
 	contextSet(&ctx);
 	Plugin* plugin = new Plugin;
 	plugin->path = pluginDir ? pluginDir : "";
@@ -2825,6 +2841,7 @@ int samplerCheckAll(const char* pluginDir) {
 		bool rose = seq[4] > seq[1];
 		bool fell = seq[20] < seq[16];
 		fails += samplerFail(rose && fell, "ping-pong rises and then bounces back");
+		delete dir;
 	}
 
 	{
@@ -2857,6 +2874,7 @@ int samplerCheckAll(const char* pluginDir) {
 		float kept = 0.f, keptR = 0.f;
 		edit->store.read(0, 10, kept, keptR);
 		fails += samplerFail(edit->store.length(0) < 2000 && std::fabs(kept - 0.5f) < 0.05f, "a recording started 25 ms after insert survives the flatten");
+		delete edit;
 	}
 
 	{
@@ -2876,6 +2894,7 @@ int samplerCheckAll(const char* pluginDir) {
 		float endL = 0.f, endR = 0.f;
 		rate->store.read(0, rate->store.length(0) - 1, endL, endR);
 		fails += samplerFail(samplerFinite(endL) && samplerFinite(endR), "resampled tail stays finite");
+		delete rate;
 	}
 
 	{
@@ -2957,6 +2976,11 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(m->tab == 0, "right press on a tab does not switch");
 		fails += samplerFail(press(tab, GLFW_MOUSE_BUTTON_LEFT, 0), "tab left press is consumed");
 		fails += samplerFail(m->tab == 2, "left press switches the tab");
+		delete play;
+		delete undo;
+		delete load;
+		delete rec;
+		delete tab;
 	}
 
 	m->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
@@ -3066,7 +3090,7 @@ int samplerCheckAll(const char* pluginDir) {
 		json_t* ver = json_object_get(saved, "version");
 		fails += samplerFail(ver && json_integer_value(ver) == 2, "patches save as version 2");
 		json_decref(saved);
-		(void)fresh;
+		delete fresh;
 	}
 	{
 		XFXSamplerModule* shot = new XFXSamplerModule;
@@ -3107,7 +3131,7 @@ int samplerCheckAll(const char* pluginDir) {
 			tail = std::max(tail, std::fabs(shot->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0)));
 		}
 		fails += samplerFail(tail < 0.02f, "one-shot stays silent after it stops");
-		(void)shot;
+		delete shot;
 	}
 	{
 		XFXSamplerModule* gate = new XFXSamplerModule;
@@ -3138,7 +3162,7 @@ int samplerCheckAll(const char* pluginDir) {
 			released = std::fabs(gate->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
 		}
 		fails += samplerFail(gate->voices[0].envStage == 0 && released < 0.02f, "gate mode is silent after the release");
-		(void)gate;
+		delete gate;
 	}
 	{
 		XFXSamplerModule* poly = new XFXSamplerModule;
@@ -3172,13 +3196,14 @@ int samplerCheckAll(const char* pluginDir) {
 		for (int i = 0; i < 80; i++)
 			poly->process(pargs);
 		fails += samplerFail(std::fabs(poly->voices[0].phase - 40.0) < 4.0, "pitch is relative to the root note");
-		(void)poly;
+		delete poly;
 	}
-	(void)m2;
-	(void)live;
-	(void)preview;
-	(void)m;
-	(void)plugin;
+	releaseSamplerWidget(live);
+	delete preview;
+	delete m2;
+	delete loop;
+	delete reloaded;
+	delete plugin;
 	contextSet(previous);
 	if (!fails)
 		std::printf("sampler buffers, looper, and engines ok\n");

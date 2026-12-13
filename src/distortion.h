@@ -16,6 +16,8 @@ private:
     TJBox_Float32 tone_frequency_2;
     TJBox_Float32 fx_dist_tone_1_value_prev;
     TJBox_Float32 fx_dist_tone_2_value_prev;
+    float dcX[2];
+    float dcY[2];
     vcf_t *vcf_hp_1;
     vcf_t *vcf_hp_2;
     vcf_t *vcf_lp_1;

@@ -1,6 +1,6 @@
 # Blamsoft XFX: XFX Chain
 
-Blamsoft XFX is Blamsoft's free, open-source plugin that will hold future free modules. XFX Chain 2.0.0 is a 21 HP tabbed multi-effect for VCV Rack 2. Seven effects — compressor, EQ, chorus, phaser, distortion, delay, and reverb — share one panel. The tab row shows one effect's knobs at a time. The CHAIN display bypasses an effect on click and reorders the chain on drag. Sidechain, clock sync, and three assignable CV inputs stay on the panel.
+Blamsoft XFX is Blamsoft's free, open-source plugin that will hold future free modules. XFX Chain 2.0.2 is a 21 HP tabbed multi-effect for VCV Rack 2. Seven effects — compressor, EQ, chorus, phaser, distortion, delay, and reverb — share one panel. The tab row shows one effect's knobs at a time. The CHAIN display bypasses an effect on click and reorders the chain on drag. The ENABLE switch bypasses the whole chain. Sidechain, clock sync, and three assignable CV inputs stay on the panel.
 
 Product page: https://blamsoft.com/vcv-rack/xfx-chain/
 
@@ -27,6 +27,14 @@ RACK_DIR=/path/to/Rack-SDK sh tests/run_harness.sh
 ```
 
 ## Changelog
+
+### 2.0.2
+
+Added ENABLE switch to bypass the whole effect chain with a click-free crossfade.
+
+### 2.0.1
+
+Chorus spread now acts on the wet signal only, so Mix still sets the dry level, and the width law keeps the level steady from mono to full stereo. Phaser spread at 0% uses one sweep and identical left and right wet signals. A fixed highpass, about 8 Hz, removes DC from the chorus, phaser, delay, and distortion. Extreme chorus modulation is slew-limited so the delay read does not alias, the reverb tank output has a gentle 10 kHz lowpass, and Rack bypass copies a left-only input to both outputs.
 
 ### Beta 3
 

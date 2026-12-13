@@ -54,6 +54,8 @@ delay_t::delay_t(data_t const *const properties_init, routing_t *const routing_i
     l_rev_crossfade_counter = 0.0;
     r_rev_crossfade_counter = 0.0;
     rev_time_match = false;
+    dcFbX[0] = dcFbX[1] = dcFbY[0] = dcFbY[1] = 0.f;
+    dcOutX[0] = dcOutX[1] = dcOutY[0] = dcOutY[1] = 0.f;
 }
 
 delay_t::~delay_t() {
@@ -78,6 +80,8 @@ void delay_t::reset(void) {
     r_rev_delay_offset_cf = 0.0;
     l_rev_crossfade_counter = 0.0;
     r_rev_crossfade_counter = 0.0;
+    dcFbX[0] = dcFbX[1] = dcFbY[0] = dcFbY[1] = 0.f;
+    dcOutX[0] = dcOutX[1] = dcOutY[0] = dcOutY[1] = 0.f;
 }
 
 inline TJBox_Float32 triangle_sample(TJBox_Float32 x) {
@@ -352,6 +356,8 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
             l_delayed_fb = delay_line_l->delayed(round_trip);
             r_delayed_fb = delay_line_r->delayed(round_trip);
         }
+        l_delayed_fb = dcBlock(l_delayed_fb, dcFbX[0], dcFbY[0], (float)INTERNAL_SAMPLE_RATE);
+		r_delayed_fb = dcBlock(r_delayed_fb, dcFbX[1], dcFbY[1], (float)INTERNAL_SAMPLE_RATE);
         l_delayed_fb = l_mult*samples[0] + l_mult*0.01f*delay_feedback_value_filtered*l_delayed_fb;
 		r_delayed_fb = r_mult*samples[1] + r_mult*0.01f*delay_feedback_value_filtered*r_delayed_fb;
 		if (delay_fb_tone_value > KNOB_AT_ZERO) {
@@ -387,8 +393,10 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
 		delay_line_r->pushSample(r_delayed_fb);
 		delay_line_l->popSample();
 		delay_line_r->popSample();
-		TJBox_Float32 delay_out_l = (0.5f - 0.5f*delay_width_value)*r_delayed + (0.5f + 0.5f*delay_width_value)*l_delayed;
-		TJBox_Float32 delay_out_r = (0.5f - 0.5f*delay_width_value)*l_delayed + (0.5f + 0.5f*delay_width_value)*r_delayed;
+		float delay_out_l = (0.5f - 0.5f*delay_width_value)*r_delayed + (0.5f + 0.5f*delay_width_value)*l_delayed;
+		float delay_out_r = (0.5f - 0.5f*delay_width_value)*l_delayed + (0.5f + 0.5f*delay_width_value)*r_delayed;
+		delay_out_l = dcBlock(delay_out_l, dcOutX[0], dcOutY[0], (float)INTERNAL_SAMPLE_RATE);
+		delay_out_r = dcBlock(delay_out_r, dcOutX[1], dcOutY[1], (float)INTERNAL_SAMPLE_RATE);
 		samples[0] = delay_mix_value_filtered*delay_out_l + (1 - delay_mix_value_filtered)*samples[0];
 		samples[1] = delay_mix_value_filtered*delay_out_r + (1 - delay_mix_value_filtered)*samples[1];
 	}

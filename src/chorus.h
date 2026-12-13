@@ -15,6 +15,14 @@ private:
 	float4x32 values;
 	float4x32 values_filtered;
 	TJBox_Float32 chorus_rate_value;
+	float dcFbX[2];
+	float dcFbY[2];
+	float dcOutX[2];
+	float dcOutY[2];
+	float spreadGain;
+	float delayHoldL;
+	float delayHoldR;
+	bool delayHoldInit;
 	// functions
 	TJBox_Float32 triangle_sample(TJBox_Float32 x);
 	// GUI Interface

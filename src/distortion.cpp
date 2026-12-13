@@ -36,6 +36,7 @@ distortion_t::distortion_t(data_t const *const properties_init, routing_t *const
     dec_output_2 = zeros;
     fx_dist_tone_1_value_prev = -999;
     fx_dist_tone_2_value_prev = -999;
+    dcX[0] = dcX[1] = dcY[0] = dcY[1] = 0.f;
 }
 
 distortion_t::~distortion_t() {
@@ -67,6 +68,7 @@ void distortion_t::reset(void) {
     amount_2 = 0.f;
     fx_dist_tone_1_value_prev = -999;
     fx_dist_tone_2_value_prev = -999;
+    dcX[0] = dcX[1] = dcY[0] = dcY[1] = 0.f;
 }
 
 static float distortionFinite(float x) {
@@ -293,6 +295,9 @@ float4x32 distortion_t::tick(int enable, float4x32 input) {
             // **** Mix ****
             float4x32 bal_vec = {properties->fx_dist_balance_with_mod_filtered, properties->fx_dist_balance_with_mod_filtered, 0.0, 0.0};
             float4x32 output_up = (ones - bal_vec)*output_up_1 + bal_vec*output_up_2;
+            float osr = (float)(oversample_factor * INTERNAL_SAMPLE_RATE);
+            output_up[0] = dcBlock(output_up[0], dcX[0], dcY[0], osr);
+            output_up[1] = dcBlock(output_up[1], dcX[1], dcY[1], osr);
 
             float4x32 mix_vec = {properties->fx_dist_mix_with_mod_filtered, properties->fx_dist_mix_with_mod_filtered, 0.0, 0.0};
             output_up = (ones - mix_vec)*input_up + mix_vec*output_up;

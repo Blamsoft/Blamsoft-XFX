@@ -29,6 +29,8 @@ reverb_t::reverb_t(data_t const *const properties_init, routing_t *const routing
 	voice = 0;
 	update_counter = 0;
 	system_sample_rate_prev = 0;
+	wetLpL = wetLpR = 0.f;
+	wetLpA = 0.7f;
 }
 
 reverb_t::~reverb_t() {
@@ -69,6 +71,8 @@ TJBox_Float32 reverb_t::tri_sample(TJBox_Float32 x_offset) {
 float4x32 reverb_t::tick(int enable, float4x32 samples) {
 	if ((enable && !reverb_enable_prev) || (INTERNAL_SAMPLE_RATE != system_sample_rate_prev)) {
 		zita_rev1_stereo->init(INTERNAL_SAMPLE_RATE);
+		wetLpL = wetLpR = 0.f;
+		wetLpA = 1.f - expf(-2.f * 3.14159265f * 10000.f / (float)INTERNAL_SAMPLE_RATE);
 	}
 	reverb_enable_prev = enable != 0;
 	system_sample_rate_prev = INTERNAL_SAMPLE_RATE;
@@ -153,6 +157,10 @@ float4x32 reverb_t::tick(int enable, float4x32 samples) {
         TJBox_Float32 r_out_sample;
         TJBox_Float32 *outputs[2] = {&l_out_sample, &r_out_sample}; 
         zita_rev1_stereo->compute(1, inputs, outputs);
+        wetLpL += wetLpA * (l_out_sample - wetLpL);
+        wetLpR += wetLpA * (r_out_sample - wetLpR);
+        l_out_sample = wetLpL;
+        r_out_sample = wetLpR;
         if (reverb_mix_value_filtered != reverb_mix_value_filtered_prev) {
             dry_wet = logf(1.0f + 1.718281828459046f*reverb_mix_value_filtered);
             //dry_wet = sqrt(properties->reverb_mix_filtered);

@@ -2,7 +2,7 @@
 	"brand": "Blamsoft",
 	"slug": "Blamsoft-XFX",
 	"name": "Blamsoft XFX",
-	"version": "2.0.0",
+	"version": "2.0.2",
 	"license": "MIT",
 	"author": "Blamsoft",
 	"authorEmail": "info@blamsoft.com",
@@ -21,7 +21,7 @@
 		{
 			"slug": "Sampler",
 			"name": "XFX Sampler",
-			"description": "A stereo looper and sampler with two 120-second buffers, Tape, Stretch, and Grain engines, Echoplex-style multiply, insert, and undo, sync, and four assignable CV inputs.",
+			"description": "A sampler that plays one-shot or gated notes from a keyboard (GATE and V/OCT), with looping and granular modes.",
 			"tags": ["Sampler", "Granular", "Delay", "Effect", "Recording"]
 		}
 	]
