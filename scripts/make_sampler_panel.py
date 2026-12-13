@@ -60,7 +60,7 @@ def frame():
 TABS = ['PLAY', 'LOOP', 'GRAIN']
 KNOBS = {
     'LOOP':  [['INPUT', 'FEEDBACK', 'FADE', 'THRESHOLD', 'MIX'], ['QUANTIZE', 'BARS', 'REC MODE']],
-    'PLAY':  [['MODE', 'START', 'LENGTH', 'ROOT', 'PITCH'], ['ATTACK', 'RELEASE', 'VEL', 'SPEED', 'GLIDE']],
+    'PLAY':  [['MODE', 'START', 'LENGTH', 'ROOT', 'PITCH'], ['ATTACK', 'RELEASE', 'SPEED', 'GLIDE']],
     'GRAIN': [['SIZE', 'DENSITY', 'POSITION', 'SPRAY', 'SCAN'], ['ENGINE', 'SHAPE', 'DETUNE', 'SPREAD', 'BLUR']],
 }
 LCD = ['REC', 'PLAY', 'ODUB', 'LOAD', 'CROP', 'REV', 'UNDO', 'SWAP']
@@ -116,9 +116,10 @@ def build(tab_idx, artwork=True, lit=('PLAY',)):
         e.append(f'<rect x="{x:.2f}" y="{ab_y:.2f}" width="{ab_w:.2f}" height="{ab_h:.2f}" rx="3" style="fill: {ACCENT if on else DISP};stroke: {CREAM};stroke-miterlimit: 10"/>')
         e.append(text(lab, x + ab_w / 2, ab_y + ab_h / 2 + 3.2, fill=BG if on else CREAM, size=9))
     line = f'fill: none;stroke: {CREAM};stroke-miterlimit: 10'
-    # V/OCT, GATE, VEL, then three CV jacks with trims. Pitch 56, trim 28 px to the right.
-    jacks = [('V/OCT', 27.11, None), ('GATE', 83.11, None), ('VEL', 139.11, None),
-             ('CV 1', 195.11, 223.11), ('CV 2', 251.11, 279.11), ('CV 3', 307.11, 335.11)]
+    # Two groups at a 52 px jack pitch. VEL's trim matches the CV trims (28 px).
+    # The gap after that trim, before CV 1, is wider than the gap inside either group.
+    jacks = [('V/OCT', 28.79, None), ('GATE', 80.79, None), ('VEL', 132.79, 160.79),
+             ('CV 1', 204.17, 232.17), ('CV 2', 256.17, 284.17), ('CV 3', 308.17, 336.17)]
     for lab, x, trim in jacks:
         if trim is not None:
             e.append(f'<line x1="{x + 8:.2f}" y1="{CV_Y}" x2="{trim - 4:.2f}" y2="{CV_Y}" style="{line}"/>')
@@ -177,8 +178,11 @@ def spacing_problems(tab_idx):
     for i, lab in enumerate(('A', 'B')):
         x = ab_x0 + i * (22.0 + 4.0)
         add('bank ' + lab, (x, 35.0, x + 22.0, 50.0))
-    upper = [('V/OCT', 27.11, None), ('GATE', 83.11, None), ('VEL', 139.11, None),
-             ('CV 1', 195.11, 223.11), ('CV 2', 251.11, 279.11), ('CV 3', 307.11, 335.11)]
+    upper = [('V/OCT', 28.79, None), ('GATE', 80.79, None), ('VEL', 132.79, 160.79),
+             ('CV 1', 204.17, 232.17), ('CV 2', 256.17, 284.17), ('CV 3', 308.17, 336.17)]
+    # Frame stroke, so labels and trims keep a 1 px gap from the border.
+    add('frame left', (12.33, 24.8, 12.83, 358.8))
+    add('frame right', (347.17, 19.8, 347.67, 358.8))
     for lab, x, trim in upper:
         label_box(lab, x, CV_LBL)
         jack_box(lab, x, CV_Y)
@@ -218,5 +222,17 @@ if __name__ == '__main__':
         print(fn, 'problems', len(problems))
         for p in problems:
             print('  ', p)
+    left = [28.79, 80.79, 132.79]
+    right = [204.17, 256.17, 308.17]
+    lp = [round(b - a, 2) for a, b in zip(left, left[1:])]
+    rp = [round(b - a, 2) for a, b in zip(right, right[1:])]
+    pw, tw = 24.43, 20.0
+    group_edge = (204.17 - pw / 2) - (160.79 + tw / 2)
+    jack_edge = 52.00 - pw
+    center_gap = 204.17 - 132.79
+    print('jack pitch left %s right %s (52 px); jack edge gap %.2f px; VEL-to-CV1 center gap %.2f px; group edge gap %.2f px; play row 2 pitch 64 px' % (lp, rp, jack_edge, center_gap, group_edge))
+    if lp != [52.0, 52.0] or rp != [52.0, 52.0] or center_gap < 68:
+        print('group spacing is not clearly wider')
+        bad += 1
     if bad:
         raise SystemExit(1)

@@ -4,9 +4,9 @@ XFX Sampler is a 24 HP sampler in the Blamsoft XFX plugin. The module slug is Sa
 
 The panel is 360 by 380 pixels. PLAY, LOOP, and GRAIN are the three tabs, top to bottom. The function strip is REC, PLAY, ODUB, LOAD, CROP, REV, UNDO, and SWAP. A function fires on mouse press. Right-click UNDO to redo. LOAD opens a WAV into the active buffer, and dropping a WAV on the module does the same. CROP trims leading and trailing silence below the crop threshold (default −60 dBFS), keeps a 5 ms fade, and can be undone. If Start or Length is off its default, CROP keeps that window instead. The cell flashes when pressed. Right-click sets the threshold.
 
-The PLAY tab is MODE, START, LENGTH, ROOT, and PITCH, then ATTACK, RELEASE, VEL, SPEED, and GLIDE. ENGINE sits on the GRAIN tab. Slices, Slice, Direction, Multiply, and Divide are on the right-click Playback menu. Insert stays a CV target. A new module opens on PLAY, in ONE-SHOT. CV 1, CV 2, and CV 3 default to Speed, Start, and Length. This alpha does not load cables or play mode from an older Sampler patch.
+The PLAY tab is MODE, START, LENGTH, ROOT, and PITCH, then ATTACK, RELEASE, SPEED, and GLIDE. ENGINE sits on the GRAIN tab. Slices, Slice, Direction, Multiply, and Divide are on the right-click Playback menu. Insert stays a CV target. A new module opens on PLAY, in ONE-SHOT. CV 1, CV 2, and CV 3 default to Speed, Start, and Length. This alpha does not load cables or play mode from an older Sampler patch.
 
-A and B, above the display, select the two buffers. The highlighted tab follows the active buffer, and clicking the other one swaps with the same crossfade as SWAP. On the upper jack row, V/OCT, GATE, and VEL come first, then CV 1, CV 2, and CV 3. VEL is a polyphonic 0 to 10 V velocity input, sampled when the gate goes high. The VEL knob sets how much that voltage changes the note's volume. With VEL unpatched, notes play at full volume. On the audio row, REC stays between SYNC and TRIG.
+A and B, above the display, select the two buffers. The highlighted tab follows the active buffer, and clicking the other one swaps with the same crossfade as SWAP. On the upper jack row, V/OCT, GATE, and VEL come first, then CV 1, CV 2, and CV 3. VEL is a polyphonic 0 to 10 V velocity input, sampled when the gate goes high. The trim beside VEL sets how much that voltage changes the note's volume. At 0 the velocity is ignored. At 100 percent it scales fully. The default is 100 percent. With VEL unpatched, notes play at full volume. On the audio row, REC stays between SYNC and TRIG.
 
 ## Polyphony
 
@@ -24,7 +24,7 @@ Playback follows XFX Wave and XFX F-35.
 
 Zones are edited from the right-click menu, under "Key zones", and they are stored in the patch. Each zone has a key range, a velocity range, a root note, and a pitch-tracking flag. A voice sounds only when its note and its velocity fall inside a zone. Pitch tracking plays that voice relative to the zone's root. Tracking off holds the root.
 
-Velocity is 0 to 10 V on the VEL jack, one channel per voice, sampled when that voice's gate goes high. The VEL knob sets the amount. With the jack unpatched, every note is full volume. A CV input can still be assigned to Velocity. If no velocity source is connected, every voice is treated as 10 V, so a zone's full velocity range matches.
+Velocity is 0 to 10 V on the VEL jack, one channel per voice, sampled when that voice's gate goes high. The trim beside the jack sets the amount. With the jack unpatched, every note is full volume. A CV input can still be assigned to Velocity. If no velocity source is connected, every voice is treated as 10 V, so a zone's full velocity range matches.
 
 An optional second velocity layer can lower the gain inside a narrower velocity range. It is off unless its low end is at or below its high end.
 

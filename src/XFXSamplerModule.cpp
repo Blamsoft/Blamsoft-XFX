@@ -278,7 +278,7 @@ struct XFXSamplerModule : Module {
 		((SamplerQuantity*)paramQuantities[SAMPLE_ATTACK])->kind = SamplerQuantity::ATTACK;
 		configParam<SamplerQuantity>(SAMPLE_RELEASE, 0.f, 1.f, 0.f, "Play - Release", " ms");
 		((SamplerQuantity*)paramQuantities[SAMPLE_RELEASE])->kind = SamplerQuantity::RELEASE;
-		lin(SAMPLE_VEL, 1.f, "Play - Velocity", "%", 0.f, 100.f);
+		lin(SAMPLE_VEL, 1.f, "VEL", "%", 0.f, 100.f);
 
 		lin(GRAIN_SIZE, 0.5f, "Grain - Size", "", 0.f, 1.f);
 		lin(GRAIN_DENSITY, 0.5f, "Grain - Density", "", 0.f, 1.f);
@@ -2128,11 +2128,10 @@ static const KnobSpot kSamplerKnobs[] = {
 	{XFXSamplerModule::PLAY_LENGTH, 0, 180.f, 131.06f},
 	{XFXSamplerModule::PLAY_ROOT, 0, 244.f, 131.06f},
 	{XFXSamplerModule::PLAY_PITCH, 0, 308.f, 131.06f},
-	{XFXSamplerModule::SAMPLE_ATTACK, 0, 52.f, 175.26f},
-	{XFXSamplerModule::SAMPLE_RELEASE, 0, 116.f, 175.26f},
-	{XFXSamplerModule::SAMPLE_VEL, 0, 180.f, 175.26f},
-	{XFXSamplerModule::PLAY_SPEED, 0, 244.f, 175.26f},
-	{XFXSamplerModule::PLAY_GLIDE, 0, 308.f, 175.26f},
+	{XFXSamplerModule::SAMPLE_ATTACK, 0, 84.f, 175.26f},
+	{XFXSamplerModule::SAMPLE_RELEASE, 0, 148.f, 175.26f},
+	{XFXSamplerModule::PLAY_SPEED, 0, 212.f, 175.26f},
+	{XFXSamplerModule::PLAY_GLIDE, 0, 276.f, 175.26f},
 	{XFXSamplerModule::LOOP_INPUT, 1, 52.f, 131.06f},
 	{XFXSamplerModule::LOOP_FEEDBACK, 1, 116.f, 131.06f},
 	{XFXSamplerModule::LOOP_FADE, 1, 180.f, 131.06f},
@@ -2220,15 +2219,16 @@ struct XFXSamplerWidget : ModuleWidget {
 		auto addOut = [&](float cx, float cy, int id) {
 			addOutput(createOutputCentered<XFXSamplerPort>(Vec(cx, cy), module, id));
 		};
-		addIn(27.11f, 279.3f, XFXSamplerModule::VOCT_INPUT);
-		addIn(83.11f, 279.3f, XFXSamplerModule::GATE_INPUT);
-		addIn(139.11f, 279.3f, XFXSamplerModule::VEL_INPUT);
-		addIn(195.11f, 279.3f, XFXSamplerModule::CV1_INPUT);
-		addIn(251.11f, 279.3f, XFXSamplerModule::CV2_INPUT);
-		addIn(307.11f, 279.3f, XFXSamplerModule::CV3_INPUT);
-		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(223.11f, 279.3f), module, XFXSamplerModule::CV_ATTEN1));
-		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(279.11f, 279.3f), module, XFXSamplerModule::CV_ATTEN2));
-		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(335.11f, 279.3f), module, XFXSamplerModule::CV_ATTEN3));
+		addIn(28.79f, 279.3f, XFXSamplerModule::VOCT_INPUT);
+		addIn(80.79f, 279.3f, XFXSamplerModule::GATE_INPUT);
+		addIn(132.79f, 279.3f, XFXSamplerModule::VEL_INPUT);
+		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(160.79f, 279.3f), module, XFXSamplerModule::SAMPLE_VEL));
+		addIn(204.17f, 279.3f, XFXSamplerModule::CV1_INPUT);
+		addIn(256.17f, 279.3f, XFXSamplerModule::CV2_INPUT);
+		addIn(308.17f, 279.3f, XFXSamplerModule::CV3_INPUT);
+		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(232.17f, 279.3f), module, XFXSamplerModule::CV_ATTEN1));
+		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(284.17f, 279.3f), module, XFXSamplerModule::CV_ATTEN2));
+		addParam(createParamCentered<XFXSamplerTrimKnob>(Vec(336.17f, 279.3f), module, XFXSamplerModule::CV_ATTEN3));
 		addIn(38.f, 324.7f, XFXSamplerModule::IN_L_INPUT);
 		addIn(78.f, 324.7f, XFXSamplerModule::IN_R_INPUT);
 		addIn(140.f, 324.7f, XFXSamplerModule::SYNC_INPUT);
