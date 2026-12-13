@@ -50,7 +50,9 @@ struct SamplerTake {
 	int ownedCount;
 	int buffer;
 	int pooled;
-	SamplerTake() : ownedCount(0), buffer(0), pooled(0) {
+	int flatten;
+	unsigned gen;
+	SamplerTake() : ownedCount(0), buffer(0), pooled(0), flatten(0), gen(0) {
 		for (int i = 0; i < kMaxPages; i++)
 			owned[i] = 0;
 	}
@@ -94,6 +96,15 @@ struct SamplerStore {
 	SamplerInsert redoMap[2][kUndoLevels];
 	std::atomic<SamplerTake*> loadSlot[2];
 	std::atomic<SamplerTake*> flattenInbox;
+	std::atomic<unsigned> gen[2];
+	std::atomic<int> dirty[2];
+	std::atomic<int> inProcess;
+	SamplerSnapshot snapPool[2];
+	std::atomic<int> snapBusy[2];
+	std::atomic<int> savesFinished;
+	SamplerTake* discardSlots[256];
+	std::atomic<unsigned> discardHead;
+	std::atomic<unsigned> discardTail;
 	std::atomic<int> flattenRequest;
 	std::atomic<SamplerSnapshot*> saveInbox;
 	std::atomic<SamplerSnapshot*> saveRelease;
@@ -114,8 +125,12 @@ struct SamplerStore {
 	void clearInsert(int buffer);
 	int physical(int buffer, int logical) const;
 	void installTake(SamplerTake* take);
+	void installFlatten(SamplerTake* take);
 	void serviceHandoff();
 	void publishSave(int buffer, int sampleRate, const char* path);
+	void clearHistory(int buffer);
+	void bump(int buffer);
+	void queueDiscard(SamplerTake* take);
 	void pushUndo(int buffer);
 	bool undo(int buffer);
 	bool redo(int buffer);

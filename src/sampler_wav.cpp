@@ -56,7 +56,7 @@ bool samplerWavReadFile(const char* path, float* interleaved, int maxFrames, int
 	return got > 0;
 }
 
-static void resampleStereo(std::vector<float>& left, std::vector<float>& right, int fromRate, int toRate) {
+void samplerResampleVectors(std::vector<float>& left, std::vector<float>& right, int fromRate, int toRate) {
 	int frames = (int)left.size();
 	if (frames < 2 || fromRate < 1 || toRate < 1 || fromRate == toRate)
 		return;
@@ -128,7 +128,7 @@ bool samplerDecodeWav(const char* path, int hostRate, int capFrames, std::vector
 		return false;
 	// Resample the whole file first, then apply the 120 second cap in host time.
 	if (hostRate > 0 && fileRate > 0 && hostRate != fileRate)
-		resampleStereo(left, right, fileRate, hostRate);
+		samplerResampleVectors(left, right, fileRate, hostRate);
 	if (capFrames > 0 && (int)left.size() > capFrames) {
 		left.resize((size_t)capFrames);
 		right.resize((size_t)capFrames);
@@ -294,7 +294,7 @@ void samplerResample(SamplerStore& store, int buffer, int fromRate, int toRate) 
 	std::vector<float> right((size_t)frames);
 	for (int i = 0; i < frames; i++)
 		store.read(buffer, i, left[i], right[i]);
-	resampleStereo(left, right, fromRate, toRate);
+	samplerResampleVectors(left, right, fromRate, toRate);
 	if ((int)left.size() > kRecordCapFrames) {
 		left.resize(kRecordCapFrames);
 		right.resize(kRecordCapFrames);

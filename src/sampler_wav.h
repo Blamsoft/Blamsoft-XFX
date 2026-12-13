@@ -12,4 +12,5 @@ SamplerTake* samplerTakeFromFrames(int buffer, const std::vector<float>& left, c
 bool samplerWriteSnapshot(const SamplerSnapshot& snap);
 bool samplerStoreSaveWav(SamplerStore& store, int buffer, int sampleRate, const char* path);
 bool samplerStoreLoadWav(SamplerStore& store, int buffer, const char* path, int hostRate);
+void samplerResampleVectors(std::vector<float>& left, std::vector<float>& right, int fromRate, int toRate);
 void samplerResample(SamplerStore& store, int buffer, int fromRate, int toRate);

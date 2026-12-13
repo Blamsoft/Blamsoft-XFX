@@ -7,6 +7,7 @@
 #include <new>
 
 static void destroyTake(SamplerTake* take);
+static void releaseTable(SamplerStore* store, SamplerTable& table);
 
 static void zeroPage(SamplerPage* page) {
 	std::memset(page->left, 0, sizeof(float) * kPageFrames);
@@ -114,6 +115,19 @@ SamplerStore::SamplerStore()
 	: active(0), poolFill(0), spareHead(0), spareTail(0), garbageHead(0), garbageTail(0), stop(0), allocsInProcess(0), flattenInbox(0), flattenRequest(-1), saveInbox(0), saveRelease(0) {
 	loadSlot[0].store(0);
 	loadSlot[1].store(0);
+	gen[0].store(0);
+	gen[1].store(0);
+	dirty[0].store(0);
+	dirty[1].store(0);
+	inProcess.store(0);
+	snapBusy[0].store(0);
+	snapBusy[1].store(0);
+	savesFinished.store(0);
+	discardHead.store(0);
+	discardTail.store(0);
+	for (int i = 0; i < 256; i++)
+		discardSlots[i] = 0;
+	extraOwned.reserve(kPagePool);
 	for (int b = 0; b < 2; b++) {
 		undoCount[b] = 0;
 		redoCount[b] = 0;
@@ -171,13 +185,24 @@ SamplerStore::~SamplerStore() {
 	destroyTake(loadSlot[1].exchange(0));
 	destroyTake(flattenInbox.exchange(0));
 	SamplerSnapshot* save = saveInbox.exchange(0);
-	delete save;
+	if (save)
+		releaseTable(this, save->table);
 	save = saveRelease.exchange(0);
-	delete save;
+	if (save)
+		releaseTable(this, save->table);
 }
 
 void SamplerStore::workerMain() {
 	while (!stop.load()) {
+		for (;;) {
+			unsigned head = discardHead.load();
+			unsigned tail = discardTail.load();
+			if (head == tail)
+				break;
+			SamplerTake* take = discardSlots[head & 255];
+			discardHead.store(head + 1);
+			destroyTake(take);
+		}
 		for (;;) {
 			SamplerPage* page = popGarbage();
 			if (!page)
@@ -292,6 +317,8 @@ void SamplerStore::clear(int buffer) {
 	redoCount[buffer] = 0;
 	origin[buffer] = 0;
 	insertMap[buffer] = SamplerInsert();
+	dirty[buffer].store(1);
+	bump(buffer);
 }
 
 int SamplerStore::physical(int buffer, int logical) const {
@@ -373,7 +400,28 @@ bool SamplerStore::write(int buffer, int frame, float l, float r) {
 	if (frame >= buf[buffer].frames)
 		buf[buffer].frames = frame + 1;
 	status[0] = 0;
+	dirty[buffer].store(1);
+	bump(buffer);
 	return true;
+}
+
+void SamplerStore::bump(int buffer) {
+	if (buffer < 0 || buffer > 1)
+		return;
+	gen[buffer].fetch_add(1);
+}
+
+void SamplerStore::queueDiscard(SamplerTake* take) {
+	if (!take)
+		return;
+	unsigned tail = discardTail.load();
+	unsigned head = discardHead.load();
+	if (tail - head >= 255) {
+		destroyTake(take);
+		return;
+	}
+	discardSlots[tail & 255] = take;
+	discardTail.store(tail + 1);
 }
 
 void SamplerStore::releaseUnused(int buffer) {
@@ -409,6 +457,8 @@ void SamplerStore::setLength(int buffer, int frames) {
 	buf[buffer].frames = frames;
 	if (shrinking)
 		releaseUnused(buffer);
+	dirty[buffer].store(1);
+	bump(buffer);
 }
 
 void SamplerStore::setOrigin(int buffer, int value) {
@@ -418,6 +468,8 @@ void SamplerStore::setOrigin(int buffer, int value) {
 		value = 0;
 	origin[buffer] = value;
 	releaseUnused(buffer);
+	dirty[buffer].store(1);
+	bump(buffer);
 }
 
 void SamplerStore::armInsert(int buffer, int head, int added, int src, int base) {
@@ -435,6 +487,7 @@ void SamplerStore::clearInsert(int buffer) {
 	if (buffer < 0 || buffer > 1)
 		return;
 	insertMap[buffer] = SamplerInsert();
+	bump(buffer);
 }
 
 void SamplerStore::pushUndo(int buffer) {
@@ -481,6 +534,8 @@ bool SamplerStore::undo(int buffer) {
 	insertMap[buffer] = undoMap[buffer][undoCount[buffer]];
 	undoStack[buffer][undoCount[buffer]] = SamplerTable();
 	releaseTable(this, previous);
+	dirty[buffer].store(1);
+	bump(buffer);
 	setStatus("");
 	return true;
 }
@@ -512,6 +567,8 @@ bool SamplerStore::redo(int buffer) {
 	insertMap[buffer] = redoMap[buffer][redoCount[buffer]];
 	redoStack[buffer][redoCount[buffer]] = SamplerTable();
 	releaseTable(this, previous);
+	dirty[buffer].store(1);
+	bump(buffer);
 	return true;
 }
 
@@ -528,12 +585,20 @@ static void destroyTake(SamplerTake* take) {
 	delete take;
 }
 
+static void adoptTakePages(SamplerStore* store, SamplerTake* take) {
+	for (int i = 0; i < take->ownedCount; i++) {
+		store->extraOwned.push_back(take->owned[i]);
+		take->owned[i] = 0;
+	}
+	take->ownedCount = 0;
+}
+
 void SamplerStore::installTake(SamplerTake* take) {
 	if (!take)
 		return;
 	int buffer = take->buffer;
 	if (buffer < 0 || buffer > 1) {
-		destroyTake(take);
+		queueDiscard(take);
 		return;
 	}
 	pushUndo(buffer);
@@ -541,13 +606,41 @@ void SamplerStore::installTake(SamplerTake* take) {
 	buf[buffer] = take->table;
 	origin[buffer] = 0;
 	insertMap[buffer] = SamplerInsert();
-	for (int i = 0; i < take->ownedCount; i++) {
-		extraOwned.push_back(take->owned[i]);
-		take->owned[i] = 0;
-	}
-	take->ownedCount = 0;
-	delete take;
+	adoptTakePages(this, take);
+	queueDiscard(take);
 	status[0] = 0;
+	dirty[buffer].store(1);
+	bump(buffer);
+}
+
+void SamplerStore::installFlatten(SamplerTake* take) {
+	if (!take)
+		return;
+	int buffer = take->buffer;
+	if (buffer < 0 || buffer > 1) {
+		queueDiscard(take);
+		return;
+	}
+	releaseTable(this, buf[buffer]);
+	buf[buffer] = take->table;
+	origin[buffer] = 0;
+	insertMap[buffer] = SamplerInsert();
+	adoptTakePages(this, take);
+	queueDiscard(take);
+	status[0] = 0;
+	bump(buffer);
+}
+
+void SamplerStore::clearHistory(int buffer) {
+	if (buffer < 0 || buffer > 1)
+		return;
+	for (int i = 0; i < undoCount[buffer]; i++)
+		releaseTable(this, undoStack[buffer][i]);
+	for (int i = 0; i < redoCount[buffer]; i++)
+		releaseTable(this, redoStack[buffer][i]);
+	undoCount[buffer] = 0;
+	redoCount[buffer] = 0;
+	bump(buffer);
 }
 
 void SamplerStore::serviceHandoff() {
@@ -557,19 +650,40 @@ void SamplerStore::serviceHandoff() {
 			installTake(load);
 	}
 	SamplerTake* flat = flattenInbox.exchange(0);
-	if (flat)
-		installTake(flat);
+	if (flat) {
+		int buffer = flat->buffer;
+		bool current = buffer >= 0 && buffer <= 1 && flat->flatten && flat->gen == gen[buffer].load();
+		if (current)
+			installFlatten(flat);
+		else {
+			bool again = buffer >= 0 && buffer <= 1 && insertMap[buffer].on != 0;
+			queueDiscard(flat);
+			if (again)
+				flattenRequest.store(buffer);
+		}
+	}
 	SamplerSnapshot* done = saveRelease.exchange(0);
 	if (done) {
 		releaseTable(this, done->table);
-		delete done;
+		int index = (int)(done - snapPool);
+		if (index >= 0 && index < 2)
+			snapBusy[index].store(0);
 	}
 }
 
 void SamplerStore::publishSave(int buffer, int sampleRate, const char* path) {
 	if (buffer < 0 || buffer > 1 || !path || saveInbox.load())
 		return;
-	SamplerSnapshot* snap = new SamplerSnapshot();
+	SamplerSnapshot* snap = 0;
+	for (int i = 0; i < 2; i++) {
+		int expected = 0;
+		if (snapBusy[i].compare_exchange_strong(expected, 1)) {
+			snap = &snapPool[i];
+			break;
+		}
+	}
+	if (!snap)
+		return;
 	snap->table = buf[buffer];
 	retainTable(snap->table);
 	snap->origin = origin[buffer];
@@ -577,7 +691,10 @@ void SamplerStore::publishSave(int buffer, int sampleRate, const char* path) {
 	snap->frames = buf[buffer].frames;
 	snap->sampleRate = sampleRate > 0 ? sampleRate : 48000;
 	std::snprintf(snap->path, sizeof(snap->path), "%s", path);
+	unsigned seen = gen[buffer].load();
 	saveInbox.store(snap);
+	if (gen[buffer].load() == seen)
+		dirty[buffer].store(0);
 }
 
 SamplerTake* SamplerStore::buildFlatten(int buffer) {
@@ -586,9 +703,12 @@ SamplerTake* SamplerStore::buildFlatten(int buffer) {
 	int frames = buf[buffer].frames;
 	if (frames < 1)
 		return 0;
+	unsigned seen = gen[buffer].load();
 	SamplerTake* take = new SamplerTake();
 	take->buffer = buffer;
 	take->pooled = 0;
+	take->flatten = 1;
+	take->gen = seen;
 	take->table.frames = frames;
 	for (int i = 0; i < frames; i++) {
 		float l, r;
@@ -611,6 +731,15 @@ SamplerTake* SamplerStore::buildFlatten(int buffer) {
 		}
 		take->table.pages[pageIndex]->left[offset] = l;
 		take->table.pages[pageIndex]->right[offset] = r;
+	}
+	if (!insertMap[buffer].on) {
+		destroyTake(take);
+		return 0;
+	}
+	if (gen[buffer].load() != seen) {
+		flattenRequest.store(buffer);
+		destroyTake(take);
+		return 0;
 	}
 	return take;
 }
