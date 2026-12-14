@@ -29,6 +29,88 @@ static void readAt(SamplerStore& store, int buffer, int origin, int length, int 
 	store.read(buffer, origin + index, l, r);
 }
 
+static void readWrapped(SamplerStore& store, int buffer, int origin, int length, double pos, int interp, float& l, float& r);
+
+static double loopAdvance(double pos, double step, int length, int fade) {
+	double next = pos + step;
+	if (fade > 1 && length > fade * 2) {
+		double len = (double)length;
+		if (step > 0.0) {
+			double a = floor(pos / len);
+			double b = floor(next / len);
+			if (b > a)
+				next += (double)fade * (b - a);
+		}
+		else if (step < 0.0) {
+			double a = ceil(pos / len);
+			double b = ceil(next / len);
+			if (a > b)
+				next -= (double)fade * (a - b);
+		}
+	}
+	return next;
+}
+
+static int loopSeamOn(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length) {
+	if (voice.loopSeam != 0 || length < 4)
+		return voice.loopSeam == 1;
+	float a, b, c, d, ar, br, cr, dr;
+	readAt(store, buffer, origin, length, length - 2, a, ar);
+	readAt(store, buffer, origin, length, length - 1, b, br);
+	readAt(store, buffer, origin, length, 0, c, cr);
+	readAt(store, buffer, origin, length, 1, d, dr);
+	float jump = fabsf(c - b);
+	float step = fabsf(b - a);
+	float step2 = fabsf(d - c);
+	if (step2 > step)
+		step = step2;
+	voice.loopSeam = (jump > step * 2.f + 1e-4f) ? 1 : 2;
+	return voice.loopSeam == 1;
+}
+
+static void readLoop(SamplerStore& store, int buffer, int origin, int length, double pos, int interp, int fade, int forward, float& l, float& r) {
+	if (length < 1) {
+		l = 0.f;
+		r = 0.f;
+		return;
+	}
+	double len = (double)length;
+	double local = pos;
+	while (local >= len)
+		local -= len;
+	while (local < 0.0)
+		local += len;
+	if (fade > 1 && length > fade * 2 && forward && local >= len - (double)fade) {
+		double i = local - (len - (double)fade);
+		float t = (float)((i + 1.0) / (double)fade);
+		if (t < 0.f)
+			t = 0.f;
+		if (t > 1.f)
+			t = 1.f;
+		float tl, tr, hl, hr;
+		readWrapped(store, buffer, origin, length, local, interp, tl, tr);
+		readWrapped(store, buffer, origin, length, i, interp, hl, hr);
+		l = tl * (1.f - t) + hl * t;
+		r = tr * (1.f - t) + hr * t;
+		return;
+	}
+	if (fade > 1 && length > fade * 2 && !forward && local < (double)fade) {
+		double i = (double)fade - local;
+		float t = (float)(i / (double)fade);
+		if (t < 0.f)
+			t = 0.f;
+		if (t > 1.f)
+			t = 1.f;
+		float hl, hr, tl, tr;
+		readWrapped(store, buffer, origin, length, local, interp, hl, hr);
+		readWrapped(store, buffer, origin, length, len - i, interp, tl, tr);
+		l = hl * (1.f - t) + tl * t;
+		r = hr * (1.f - t) + tr * t;
+		return;
+	}
+	readWrapped(store, buffer, origin, length, local, interp, l, r);
+}
+
 static void readWrapped(SamplerStore& store, int buffer, int origin, int length, double pos, int interp, float& l, float& r) {
 	if (length < 1) {
 		l = 0.f;
@@ -78,6 +160,7 @@ void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse) {
 	voice.stretchDry = 1;
 	voice.stretchFrame = 1024;
 	voice.stretchHop = 512;
+	voice.loopSeam = 0;
 	voice.grainTimer = 1000000;
 	voice.grainScanPos = start;
 	voice.blurDryE = 0.f;
@@ -129,9 +212,25 @@ static void renderTape(SamplerVoice& voice, SamplerStore& store, int buffer, int
 	voice.readPos = voice.phase;
 	voice.readValid = 1;
 	float l, r;
-	readWrapped(store, buffer, origin, length, voice.phase, render.interp, l, r);
+	int fade = 0;
+	if (render.loopFade > 1 && loopSeamOn(voice, store, buffer, origin, length))
+		fade = render.loopFade;
+	int forward = rate >= 0.f ? 1 : 0;
+	readLoop(store, buffer, origin, length, voice.phase, render.interp, fade, forward, l, r);
 	if (!render.holdPhase) {
 		voice.phase += (double)rate;
+		if (fade > 1 && length > fade * 2 && rate > 0.f && voice.phase >= len) {
+			double over = voice.phase - len;
+			while (over >= len)
+				over -= len;
+			voice.phase = (double)fade + over;
+		}
+		else if (fade > 1 && length > fade * 2 && rate < 0.f && voice.phase < 0.0) {
+			double over = -voice.phase;
+			while (over >= len)
+				over -= len;
+			voice.phase = len - (double)fade - over;
+		}
 		while (voice.phase >= len)
 			voice.phase -= len;
 		while (voice.phase < 0.0)
@@ -252,11 +351,17 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 		else {
 			voice.stretchDry = 1;
 		}
+		int fade = 0;
+		if (render.loopFade > 1 && loopSeamOn(voice, store, buffer, origin, length))
+			fade = render.loopFade;
+		int forward = step >= 0.0 ? 1 : 0;
+		double cursor = frameStart;
 		for (int i = 0; i < frame; i++) {
 			float l, r;
-			readWrapped(store, buffer, origin, length, frameStart + (double)i * step, render.interp, l, r);
+			readLoop(store, buffer, origin, length, cursor, render.interp, fade, forward, l, r);
 			voice.stretchL[i] = l;
 			voice.stretchR[i] = r;
+			cursor = loopAdvance(cursor, step, length, fade);
 		}
 		voice.stretchOrigin = frameStart;
 		voice.stretchFrame = frame;
@@ -368,7 +473,11 @@ static void renderGrain(SamplerVoice& voice, SamplerStore& store, int buffer, in
 		if (scanRate > -0.02f && scanRate < 0.02f)
 			scanRate = 1.f;
 		float dir = render.timeRate < 0.f ? -1.f : 1.f;
-		voice.grainScanPos += (double)render.pitchRatio * (double)scanRate * (double)dir;
+		int fade = 0;
+		if (render.loopFade > 1 && loopSeamOn(voice, store, buffer, origin, length))
+			fade = render.loopFade;
+		double scanStep = (double)render.pitchRatio * (double)scanRate * (double)dir;
+		voice.grainScanPos = loopAdvance(voice.grainScanPos, scanStep, length, fade);
 		double len = (double)length;
 		while (voice.grainScanPos >= len)
 			voice.grainScanPos -= len;
@@ -379,13 +488,15 @@ static void renderGrain(SamplerVoice& voice, SamplerStore& store, int buffer, in
 	float sumR = 0.f;
 	float weightL = 0.f;
 	float weightR = 0.f;
-	double scanPos = -1.0;
-	float scanWeight = -1.f;
 	for (int g = 0; g < kSamplerGrains; g++) {
 		if (voice.grainLen[g] < 2 || voice.grainAge[g] >= voice.grainLen[g])
 			continue;
 		float l, r;
-		readWrapped(store, buffer, origin, length, voice.grainPos[g], render.interp, l, r);
+		int fade = 0;
+		if (render.loopFade > 1 && loopSeamOn(voice, store, buffer, origin, length))
+			fade = render.loopFade;
+		int gForward = voice.grainInc[g] >= 0.f ? 1 : 0;
+		readLoop(store, buffer, origin, length, voice.grainPos[g], render.interp, fade, gForward, l, r);
 		float phase = (float)voice.grainAge[g] / (float)voice.grainLen[g];
 		float shape = render.grainShape;
 		if (shape < 0.f)
@@ -403,17 +514,12 @@ static void renderGrain(SamplerVoice& voice, SamplerStore& store, int buffer, in
 		sumR += r * window * gR;
 		weightL += window * gL;
 		weightR += window * gR;
-		if (window >= scanWeight) {
-			scanWeight = window;
-			scanPos = voice.grainPos[g];
-		}
-		voice.grainPos[g] += (double)voice.grainInc[g];
+		voice.grainPos[g] = loopAdvance(voice.grainPos[g], (double)voice.grainInc[g], length, fade);
 		voice.grainAge[g]++;
 	}
-	if (scanPos >= 0.0) {
-		voice.readPos = scanPos;
-		voice.readValid = 1;
-	}
+	// The playhead is the scan, not a sprayed grain. Spray only moves the reads.
+	voice.readPos = voice.grainScanPos;
+	voice.readValid = 1;
 	// Divide by the windows actually sounding. One grain stays at the source
 	// level, and stacked grains cannot add past it.
 	if (weightL > 1e-5f)

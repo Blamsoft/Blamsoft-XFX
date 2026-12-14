@@ -50,6 +50,7 @@ struct SamplerVoice {
 	int stretchDry;
 	int stretchFrame;
 	int stretchHop;
+	int loopSeam;
 	int seek;
 	float stretchL[kStretchFrame];
 	float stretchR[kStretchFrame];
@@ -108,6 +109,7 @@ struct SamplerVoice {
 		stretchDry = 1;
 		stretchFrame = 1024;
 		stretchHop = 512;
+		loopSeam = 0;
 		seek = 0;
 		grainTimer = 0;
 		grainScanPos = 0.0;
@@ -172,6 +174,7 @@ struct SamplerRender {
 	float grainSpread;
 	int holdPhase;
 	int interp;
+	int loopFade;
 	float sampleRate;
 };
 
