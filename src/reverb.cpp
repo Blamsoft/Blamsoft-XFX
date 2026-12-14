@@ -31,6 +31,9 @@ reverb_t::reverb_t(data_t const *const properties_init, routing_t *const routing
 	system_sample_rate_prev = 0;
 	wetLpL = wetLpR = 0.f;
 	wetLpA = 0.7f;
+	iir_new = iir_old = 0.f;
+	reverb_time_low_value = reverb_time_mid_value = 0.f;
+	reverb_damping_value = reverb_mix_value = 0.f;
 }
 
 reverb_t::~reverb_t() {
@@ -39,6 +42,9 @@ reverb_t::~reverb_t() {
 
 void reverb_t::reset(void) {
 	zita_rev1_stereo->init(INTERNAL_SAMPLE_RATE);
+	lfo_x = 0.f;
+	wetLpL = wetLpR = 0.f;
+	update_counter = 0;
 }
 
 TJBox_Float32 reverb_t::tri_sample(TJBox_Float32 x_offset) {
@@ -72,7 +78,10 @@ float4x32 reverb_t::tick(int enable, float4x32 samples) {
 	if ((enable && !reverb_enable_prev) || (INTERNAL_SAMPLE_RATE != system_sample_rate_prev)) {
 		zita_rev1_stereo->init(INTERNAL_SAMPLE_RATE);
 		wetLpL = wetLpR = 0.f;
-		wetLpA = 1.f - expf(-2.f * 3.14159265f * 10000.f / (float)INTERNAL_SAMPLE_RATE);
+		{
+			float lpHz = xfxCutoffHz(10000.f, (float)INTERNAL_SAMPLE_RATE);
+			wetLpA = 1.f - expf(-2.f * 3.14159265f * lpHz / (float)INTERNAL_SAMPLE_RATE);
+		}
 	}
 	reverb_enable_prev = enable != 0;
 	system_sample_rate_prev = INTERNAL_SAMPLE_RATE;
@@ -120,7 +129,7 @@ float4x32 reverb_t::tick(int enable, float4x32 samples) {
                 reverb_mix_value = 1.0f;
             }
 
-            iir_new = 0.01f/(properties->oversampling+1);
+            iir_new = xfxSmooth(100.f * (float)(properties->oversampling + 1), (float)INTERNAL_SAMPLE_RATE);
             iir_old = 1.0f - iir_new;
 
         }
@@ -135,8 +144,7 @@ float4x32 reverb_t::tick(int enable, float4x32 samples) {
                 mod_amt = sqrt(properties->fx_reverb_mod_amt_with_mod_filtered);
                 fx_reverb_mod_amt_filtered_prev = properties->fx_reverb_mod_amt_with_mod_filtered;
             }
-            lfo_x += properties->fx_reverb_mod_rate_with_mod_value/INTERNAL_SAMPLE_RATE;
-            lfo_x -= (int)lfo_x;
+            lfo_x = xfxAdvancePhase(lfo_x, properties->fx_reverb_mod_rate_with_mod_value, (float)INTERNAL_SAMPLE_RATE);
             //mod_low = (0.5f + sin_lookup(0.00f + lfo_x))*mod_amt;
             //mod_mid = (0.5f + sin_lookup(0.25f + lfo_x))*mod_amt;
             mod_low = 1.3f*(0.3f + tri_sample(0.00f + lfo_x))*mod_amt;

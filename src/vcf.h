@@ -1,9 +1,12 @@
 #include "debug.h"
+#include "dsp.h"
 #include "tan.h"
 #include "tanh.h"
 #include <cmath>
 
+#ifndef PI
 #define PI 3.14159265358979323846f
+#endif
 #define fabs(x) ((x) > 0 ? (x) : -(x))
 
 inline float4x32 pow(float4x32 x, TJBox_Float32 y) {
@@ -287,13 +290,14 @@ public:
         for (int i=0; i<3; i++) fRec0[i] = zeros;
     }
     float4x32 tick(int system_sample_rate, TJBox_Float32 res, TJBox_Float32 freq, float4x32 input) {
+        if (system_sample_rate < 1) system_sample_rate = 48000;
+        if (!(freq >= 20.f)) freq = 20.f;
+        {
+            float cap = kMaxCutoffRatio * (float)system_sample_rate;
+            if (cap > 20000.f) cap = 20000.f;
+            if (freq > cap) freq = cap;
+        }
         if (res != res_prev || freq != freq_prev || system_sample_rate != system_sample_rate_prev) {
-            if (freq > 20000) {
-                freq = 20000;
-            }
-            else if (freq < 20) {
-                freq = 20;
-            }
             TJBox_Float32 bw = 1.0f*(1.0f - 0.9f*res)*freq;
             TJBox_Float32 fConst0_single = expf((0 - (bw*3.141592653589793f / system_sample_rate)));
             TJBox_Float32 fConst1_single = (2 * cosf((freq*2*3.141592653589793f / system_sample_rate)));
@@ -411,7 +415,29 @@ public:
         sv_pole_simd_2->reset();
         freq_prev = -1;
         res_prev = -1;
+        lp_1_freq_prev = -1;
+        hp_1_freq_prev = -1;
+        lp_1_system_sample_rate_prev = 0;
+        hp_1_system_sample_rate_prev = 0;
+        y_a = zeros;
+        y_b = zeros;
+        y_c = zeros;
+        y_d = zeros;
+        y_d_est = zeros;
+        y_a_prev = zeros;
+        y_b_prev = zeros;
+        y_c_prev = zeros;
+        y_d_prev = zeros;
+        y_a_prev_prev = zeros;
+        y_b_prev_prev = zeros;
+        y_c_prev_prev = zeros;
+        y_d_prev_prev = zeros;
+        tanh_y_a = zeros;
+        tanh_y_b = zeros;
+        tanh_y_c = zeros;
+        tanh_y_d = zeros;
         v_prev_prev = zeros;
         v_prev = zeros;
+        sin_x = 0.f;
 	}
 };

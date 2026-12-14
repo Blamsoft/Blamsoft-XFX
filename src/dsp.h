@@ -13,6 +13,7 @@
 
 // One-pole highpass, about 8 Hz at 48 kHz. Two floats of state, no allocation.
 inline float dcBlock(float x, float& x1, float& y1, float sr) {
+	if (!(sr > 1.f)) sr = 48000.f;
 	float R = 1.f - (50.26548246f / sr);
 	if (R < 0.f) R = 0.f;
 	else if (R > 0.9999f) R = 0.9999f;
@@ -113,8 +114,47 @@ static inline float fastpow2(float p) {
 	return v.f;
 }
 
+// Highest bilinear cutoff, as a fraction of the sample rate. pi*0.46 is about
+// 1.445 rad, 0.126 rad under pi/2, so tan stays finite and positive in the
+// one-pole, biquad, and tan-table paths. Past pi/2 the table (which continues
+// to 2 rad) goes negative and the recursion diverges.
+static const float kMaxCutoffRatio = 0.46f;
+
+// A failed comparison also rejects NaN, so this does not need a bit test.
+inline float xfxCutoffHz(float freq, float sampleRate) {
+	if (!(sampleRate > 1.f)) sampleRate = 48000.f;
+	if (!(freq > 1.f)) freq = 1.f;
+	float limit = kMaxCutoffRatio * sampleRate;
+	if (freq > limit) freq = limit;
+	return freq;
+}
+
+// One-pole mix coefficient. samplesAt44100 is the time constant in samples
+// at 44.1 kHz, so the same control still moves in seconds at any rate.
+inline float xfxSmooth(float samplesAt44100, float sampleRate) {
+	if (!(sampleRate > 1.f)) sampleRate = 48000.f;
+	if (!(samplesAt44100 > 1.f)) samplesAt44100 = 1.f;
+	float tau = samplesAt44100 * sampleRate / 44100.f;
+	if (!(tau > 1.f)) tau = 1.f;
+	float a = 1.f - expf(-1.f / tau);
+	if (!(a > 0.f)) a = 0.f;
+	else if (a > 1.f) a = 1.f;
+	return a;
+}
+
+// Wrap a phase accumulator. A zero rate or sample rate cannot poison it.
+inline float xfxAdvancePhase(float phase, float freq, float sampleRate) {
+	if (!(sampleRate > 1.f)) sampleRate = 1.f;
+	if (!(freq > -1.0e8f) || !(freq < 1.0e8f)) freq = 0.f;
+	phase += freq / sampleRate;
+	phase -= floorf(phase);
+	if (!(phase >= 0.f) || !(phase < 1.f)) return 0.f;
+	return phase;
+}
+
 // Expanse delay_time(). `tempo` is BPM. The return value is seconds.
 inline TJBox_Float32 delay_time(TJBox_Float32 tempo, int setting) {
+	if (!(tempo > 1e-3f)) tempo = 1e-3f;
 	TJBox_Float32 freq = tempo / 60.f / 4.f;
 	switch (setting) {
 		case 0: freq /= 4.0f / 4; break;
@@ -137,5 +177,6 @@ inline TJBox_Float32 delay_time(TJBox_Float32 tempo, int setting) {
 		case 17: freq = 1.0f / 0.0064f; break;
 		default: break;
 	}
+	if (!(freq > 1e-6f)) freq = 1e-6f;
 	return 1.0f / freq;
 }

@@ -78,6 +78,8 @@ void effects_t::reset(void) {
     distortion_2->reset();
     compressor_1->reset();
     compressor_2->reset();
+    eq_1->reset();
+    eq_2->reset();
 }
 
 float4x32 effects_t::tick(float4x32 input, float4x32 sidechain, bool sidechain_connected) {

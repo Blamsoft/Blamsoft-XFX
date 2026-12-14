@@ -20,12 +20,13 @@
 #define my_fabs(a) (((a) < 0) ? -(a) : (a))
 
 float delay_feedback_saturate(float x) {
-	// Match value and slope of y = x at ±2, then bend toward ±3.
-	if (x > 2.f)
-		return 3.f - expf(2.f - x);
-	if (x < -2.f)
-		return -3.f + expf(2.f + x);
-	return x;
+	const float k = 1.6f;
+	const float c = 2.0f;
+	float ax = x < 0.f ? -x : x;
+	if (ax <= k)
+		return x;
+	float y = k + (c - k) * (1.f - expf(-(ax - k) / (c - k)));
+	return x < 0.f ? -y : y;
 } 
 
 delay_t::delay_t(data_t const *const properties_init, routing_t *const routing_init) : properties(properties_init), routing(routing_init) {
@@ -54,6 +55,13 @@ delay_t::delay_t(data_t const *const properties_init, routing_t *const routing_i
     l_rev_crossfade_counter = 0.0;
     r_rev_crossfade_counter = 0.0;
     rev_time_match = false;
+    iir_new = iir_old = iir_new_time = iir_old_time = 0.f;
+    new_l_delay_time = new_r_delay_time = 0.f;
+    delay_feedback_value = 0.f;
+    delay_width_value = 0.f;
+    delay_fb_tone_value = 0.f;
+    delay_fb_pan_value = 0.f;
+    delay_mix_value = 0.f;
     dcFbX[0] = dcFbX[1] = dcFbY[0] = dcFbY[1] = 0.f;
     dcOutX[0] = dcOutX[1] = dcOutY[0] = dcOutY[1] = 0.f;
 }
@@ -82,6 +90,9 @@ void delay_t::reset(void) {
     r_rev_crossfade_counter = 0.0;
     dcFbX[0] = dcFbX[1] = dcFbY[0] = dcFbY[1] = 0.f;
     dcOutX[0] = dcOutX[1] = dcOutY[0] = dcOutY[1] = 0.f;
+    lfo_x = 0.f;
+    l_delay_time_filtered = -1.f;
+    r_delay_time_filtered = -1.f;
 }
 
 inline TJBox_Float32 triangle_sample(TJBox_Float32 x) {
@@ -170,9 +181,12 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
 				delay_mix_value = 1.0f;
 			}
 
-			iir_new = 0.01f/(properties->oversampling+1);
+			{
+				float os = (float)(properties->oversampling + 1);
+				iir_new = xfxSmooth(100.f * os, (float)INTERNAL_SAMPLE_RATE);
+				iir_new_time = xfxSmooth(1000.f * os, (float)INTERNAL_SAMPLE_RATE);
+			}
 			iir_old = 1.0f - iir_new;
-			iir_new_time = 0.001f/(properties->oversampling+1);
 			iir_old_time = 1.0f - iir_new_time;
 		}
 		else {
@@ -198,13 +212,13 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
             properties->fx_delay_mode == FX_DELAY_MODE_REVERSE_50PERCENT_SPREAD ||
             properties->fx_delay_mode == FX_DELAY_MODE_REVERSE_75PERCENT_SPREAD ||
             properties->fx_delay_mode == FX_DELAY_MODE_REVERSE_100PERCENT_SPREAD) {
-            if (l_rev_crossfade_counter == 0.0 && r_rev_delay_offset > 2*DELAY_REV_CROSSFADE_SAMPLES) {
+            if (l_rev_crossfade_counter == 0.0 && r_rev_delay_offset > 2*delayRevFadeSamples()) {
                 bool equal = my_fabs(*(int*)&l_delay_time_filtered - *(int*)&r_delay_time_filtered) < 1000;
                 if (equal && rev_time_match == false) {
                     l_delay_time_filtered = r_delay_time_filtered;
                     l_rev_delay_offset_cf = l_rev_delay_offset;
                     l_rev_delay_offset = r_rev_delay_offset;
-                    l_rev_crossfade_counter = DELAY_REV_CROSSFADE_SAMPLES;
+                    l_rev_crossfade_counter = delayRevFadeSamples();
                     rev_time_match = true;
                 }
                 else if (equal) {
@@ -216,7 +230,7 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
                     l_delay_time_filtered = r_delay_time_filtered;
                     l_rev_delay_offset_cf = l_rev_delay_offset;
                     l_rev_delay_offset = r_rev_delay_offset;
-                    l_rev_crossfade_counter = DELAY_REV_CROSSFADE_SAMPLES;
+                    l_rev_crossfade_counter = delayRevFadeSamples();
                 }
                 delay_mod_amt_with_mod_filtered_prev = properties->fx_delay_mod_amt_with_mod_filtered;
             }
@@ -229,8 +243,7 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
 		TJBox_Float32 delay_r;
 		if (properties->fx_delay_mod_amt_with_mod_filtered > 0 && properties->fx_delay_left_time > FX_DELAY_LEFT_TIME_1_128 && properties->fx_delay_right_time > FX_DELAY_RIGHT_TIME_1_128) {
             TJBox_Float32 samples_mod = 0.64f*0.01f*properties->fx_delay_mod_amt_with_mod_filtered*INTERNAL_SAMPLE_RATE;
-            lfo_x += properties->fx_delay_mod_rate_with_mod_value/INTERNAL_SAMPLE_RATE;
-            lfo_x -= (int)lfo_x;
+            lfo_x = xfxAdvancePhase(lfo_x, properties->fx_delay_mod_rate_with_mod_value, (float)INTERNAL_SAMPLE_RATE);
             delay_l = l_delay_samples + triangle_sample(lfo_x)*samples_mod;
             TJBox_Float32 lfo_r_x = lfo_x + 0.5f;
             lfo_r_x -= (int)lfo_r_x;
@@ -238,8 +251,7 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
 		}
         else if (properties->fx_delay_mod_amt_with_mod_filtered > 0) {
             TJBox_Float32 samples_mod = 0.75f*0.01f*properties->fx_delay_mod_amt_with_mod_filtered*INTERNAL_SAMPLE_RATE;
-            lfo_x += properties->fx_delay_mod_rate_with_mod_value/INTERNAL_SAMPLE_RATE;
-            lfo_x -= (int)lfo_x;
+            lfo_x = xfxAdvancePhase(lfo_x, properties->fx_delay_mod_rate_with_mod_value, (float)INTERNAL_SAMPLE_RATE);
             delay_l = l_delay_samples + sin_lookup(lfo_x)*samples_mod;
             TJBox_Float32 lfo_r_x = lfo_x + 0.25f;
             lfo_r_x -= (int)lfo_r_x;
@@ -296,15 +308,15 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
             if (l_rev_delay_offset < 0.0) {
                 l_rev_delay_offset_cf = l_rev_delay_offset;
                 l_rev_delay_offset += delay_l;
-                l_rev_crossfade_counter = DELAY_REV_CROSSFADE_SAMPLES;
+                l_rev_crossfade_counter = delayRevFadeSamples();
             }
             if (r_rev_delay_offset < 0.0) {
                 r_rev_delay_offset_cf = r_rev_delay_offset;
                 r_rev_delay_offset += delay_r;
-                r_rev_crossfade_counter = DELAY_REV_CROSSFADE_SAMPLES;
+                r_rev_crossfade_counter = delayRevFadeSamples();
             }
             if (l_rev_crossfade_counter > 0) {
-                TJBox_Float32 cross_fader = l_rev_crossfade_counter/DELAY_REV_CROSSFADE_SAMPLES;
+                TJBox_Float32 cross_fader = l_rev_crossfade_counter/delayRevFadeSamples();
                 l_delayed = (1.0f - cross_fader)*delay_line_l->delayed(delay_l-l_rev_delay_offset) + cross_fader*delay_line_l->delayed(delay_l-l_rev_delay_offset_cf);
                 l_rev_crossfade_counter -= 1.0f;
             }
@@ -312,7 +324,7 @@ float4x32 delay_t::tick(int enable, float4x32 samples) {
                 l_delayed = delay_line_l->delayed(delay_l-l_rev_delay_offset);
             }
             if (r_rev_crossfade_counter > 0) {
-                TJBox_Float32 cross_fader = r_rev_crossfade_counter/DELAY_REV_CROSSFADE_SAMPLES;
+                TJBox_Float32 cross_fader = r_rev_crossfade_counter/delayRevFadeSamples();
                 r_delayed = (1.0f - cross_fader)*delay_line_r->delayed(delay_r-r_rev_delay_offset) + cross_fader*delay_line_r->delayed(delay_r-r_rev_delay_offset_cf);
                 r_rev_crossfade_counter -= 1.0f;
             }

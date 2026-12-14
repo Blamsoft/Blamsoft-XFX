@@ -36,6 +36,8 @@ distortion_t::distortion_t(data_t const *const properties_init, routing_t *const
     dec_output_2 = zeros;
     fx_dist_tone_1_value_prev = -999;
     fx_dist_tone_2_value_prev = -999;
+    tone_frequency_1 = 1000.f;
+    tone_frequency_2 = 1000.f;
     dcX[0] = dcX[1] = dcY[0] = dcY[1] = 0.f;
 }
 
@@ -60,6 +62,7 @@ void distortion_t::reset(void) {
     vcf_hp_2->reset();
     vcf_lp_1->reset();
     vcf_lp_2->reset();
+    oversampler->reset();
     dec_counter_1 = 0.f;
     dec_counter_2 = 0.f;
     dec_output_1 = zeros;
@@ -68,6 +71,8 @@ void distortion_t::reset(void) {
     amount_2 = 0.f;
     fx_dist_tone_1_value_prev = -999;
     fx_dist_tone_2_value_prev = -999;
+    tone_frequency_1 = 1000.f;
+    tone_frequency_2 = 1000.f;
     dcX[0] = dcX[1] = dcY[0] = dcY[1] = 0.f;
 }
 
@@ -81,10 +86,16 @@ float4x32 distortion_t::tick(int enable, float4x32 input) {
         input[0] = distortionFinite(input[0]);
         input[1] = distortionFinite(input[1]);
         TJBox_Float32 amount_1_new = properties->fx_dist_amount_1_with_mod_filtered;
-        amount_1 = 0.99f*amount_1 + 0.01f*amount_1_new;
+        {
+            float a = xfxSmooth(100.f, (float)INTERNAL_SAMPLE_RATE);
+            amount_1 = (1.f - a)*amount_1 + a*amount_1_new;
+        }
         
         TJBox_Float32 amount_2_new = properties->fx_dist_amount_2_with_mod_filtered;
-        amount_2 = 0.99f*amount_2 + 0.01f*amount_2_new;
+        {
+            float a = xfxSmooth(100.f, (float)INTERNAL_SAMPLE_RATE);
+            amount_2 = (1.f - a)*amount_2 + a*amount_2_new;
+        }
         
         int oversample_factor = 1<<properties->distortion_oversampling;
         in_samples->pushSample(input);
@@ -146,7 +157,11 @@ float4x32 distortion_t::tick(int enable, float4x32 input) {
                             dec_counter_1 -= 1.0f;
                             dec_output_1 = input_up;
                         }
-                        dec_counter_1 += (44100.0f/INTERNAL_SAMPLE_RATE)/(1.0f + amount_1*100)/oversample_factor;
+                        {
+                            float sr = (float)INTERNAL_SAMPLE_RATE;
+                            if (!(sr > 1.f)) sr = 48000.f;
+                            dec_counter_1 += (44100.0f/sr)/((1.0f + amount_1*100.f)*(float)oversample_factor);
+                        }
                         output_up_1 = dec_output_1;
                     }
                     TJBox_Float32 dec_undo = 0.3f*amount_1;
@@ -246,7 +261,11 @@ float4x32 distortion_t::tick(int enable, float4x32 input) {
                             dec_counter_2 -= 1.0f;
                             dec_output_2 = input_up;
                         }
-                        dec_counter_2 += (44100.0f/INTERNAL_SAMPLE_RATE)/(1.0f + amount_2*100)/oversample_factor;;
+                        {
+                            float sr = (float)INTERNAL_SAMPLE_RATE;
+                            if (!(sr > 1.f)) sr = 48000.f;
+                            dec_counter_2 += (44100.0f/sr)/((1.0f + amount_2*100.f)*(float)oversample_factor);
+                        }
                         output_up_2 = dec_output_2;
                     }
                     TJBox_Float32 dec_undo = 0.3f*amount_2;

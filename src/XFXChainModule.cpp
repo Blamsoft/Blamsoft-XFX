@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
+#include <limits>
 #if defined(__SSE__)
 #include <xmmintrin.h>
 #include <pmmintrin.h>
@@ -420,6 +421,11 @@ struct XFXChainModule : Module {
 		oversample = 0;
 		setDefaultChain();
 		refreshCvPorts();
+		// Initialize restores the ENABLE param to on. The crossfade has to
+		// follow it, or a finished bypass fade stays at dry after reset.
+		if (!(APP && APP->engine))
+			params[ENABLE_PARAM].setValue(paramQuantities[ENABLE_PARAM]->defaultValue);
+		enableMix = params[ENABLE_PARAM].getValue() > 0.5f ? 1.f : 0.f;
 	}
 
 	void onSampleRateChange() override {
@@ -664,9 +670,6 @@ struct XFXChainModule : Module {
 	}
 
 	void dspSample(float inL, float inR, float side, float& outL, float& outR) {
-		props.play_pos += kPlayPosUnitsPerBeat * ((double)props.tempo / 60.0) / (double)INTERNAL_SAMPLE_RATE;
-		if (props.play_pos > kPlayPosUnitsPerBeat * kPlayPosWrapBeats)
-			props.play_pos -= kPlayPosUnitsPerBeat * kPlayPosWrapBeats;
 		props.tick(64);
 		float4x32 in = {inL, inR, 0.f, 0.f};
 		float4x32 sc = {side, side, 0.f, 0.f};
@@ -680,14 +683,15 @@ struct XFXChainModule : Module {
 	// a constant-power law would bump the level while they still agree.
 	static constexpr float kEnableFadeSeconds = 0.015f;
 
-	void advancePlayPos() {
-		props.play_pos += kPlayPosUnitsPerBeat * ((double)props.tempo / 60.0) / (double)INTERNAL_SAMPLE_RATE;
+	void advancePlayPos(double sampleTime) {
+		props.play_pos += kPlayPosUnitsPerBeat * ((double)props.tempo / 60.0) * sampleTime;
 		if (props.play_pos > kPlayPosUnitsPerBeat * kPlayPosWrapBeats)
 			props.play_pos -= kPlayPosUnitsPerBeat * kPlayPosWrapBeats;
 	}
 
 	void process(const ProcessArgs& args) override {
 		int host = (int)args.sampleRate;
+		if (host < 1) host = 48000;
 		int dsp = host > 48000 ? 48000 : host;
 		if (dsp != dspRate) {
 			dspRate = dsp;
@@ -695,8 +699,12 @@ struct XFXChainModule : Module {
 			effects->reset();
 		}
 		hostRate = host;
-		stepClock(args.sampleTime);
+		float dt = args.sampleRate >= 1.f ? args.sampleTime : (1.f / (float)host);
+		stepClock(dt);
 		pullParams();
+		// One host sample, enabled or bypassed. Above 48 kHz the effect engine
+		// still runs at 48 kHz, but the beat must not inherit that clock.
+		advancePlayPos((double)dt);
 
 		bool inLCon = inputs[IN_L_INPUT].isConnected();
 		bool inRCon = inputs[IN_R_INPUT].isConnected();
@@ -712,7 +720,7 @@ struct XFXChainModule : Module {
 		// fade, so the tail that is already playing dies out instead of being cut.
 		if (enableMix <= 0.f && target > 0.f)
 			effects->reset();
-		float denom = kEnableFadeSeconds * args.sampleRate;
+		float denom = kEnableFadeSeconds * (float)host;
 		float step = denom > 1.f ? 1.f / denom : 1.f;
 		if (enableMix < target)
 			enableMix = std::min(target, enableMix + step);
@@ -720,7 +728,6 @@ struct XFXChainModule : Module {
 			enableMix = std::max(target, enableMix - step);
 
 		if (enableMix <= 0.f) {
-			advancePlayPos();
 			processBypass(args);
 			return;
 		}
@@ -748,10 +755,12 @@ struct XFXChainModule : Module {
 		float wetL = oL * 5.f;
 		float wetR = oR * 5.f;
 		float g = enableMix;
+		float outL = g * wetL + (1.f - g) * dryL;
+		float outR = g * wetR + (1.f - g) * dryR;
 		outputs[OUT_L_OUTPUT].setChannels(1);
 		outputs[OUT_R_OUTPUT].setChannels(1);
-		outputs[OUT_L_OUTPUT].setVoltage(g * wetL + (1.f - g) * dryL);
-		outputs[OUT_R_OUTPUT].setVoltage(g * wetR + (1.f - g) * dryR);
+		outputs[OUT_L_OUTPUT].setVoltage(outL);
+		outputs[OUT_R_OUTPUT].setVoltage(outR);
 	}
 
 	void processBypass(const ProcessArgs& args) override {
@@ -1961,7 +1970,7 @@ int chainCheckPlayPos() {
 	fails += chainWidgetFail(std::fabs(beats - 260.0) < 1e-3, "play_pos matches elapsed beats");
 
 	// Cross the wrap in a handful of samples. 3360 beats, not 256, lands back near zero.
-	const double step = kPlayPosUnitsPerBeat * (120.0 / 60.0) / 48000.0;
+	const double step = kPlayPosUnitsPerBeat * (120.0 / 60.0) * (double)args.sampleTime;
 	m->props.play_pos = kPlayPosUnitsPerBeat * kPlayPosWrapBeats - 0.1;
 	prev = m->props.play_pos;
 	wraps = 0;
@@ -1977,6 +1986,45 @@ int chainCheckPlayPos() {
 	delete m;
 	if (!fails) std::printf("play_pos ok (%.6f beats, wrap at %.0f)\n", beats, kPlayPosWrapBeats);
 	else std::printf("play_pos beats %.6f wraps %d pos %.6f\n", beats, wraps, prev);
+	return fails;
+}
+
+// Bypass for 60 s above 48 kHz, then enable. Beat phase matches an always-on run.
+int chainCheckBypassBeat() {
+	int fails = 0;
+	const float rates[] = {96000.f, 192000.f};
+	for (float sr : rates) {
+		auto run = [&](bool bypass) {
+			XFXChainModule* m = new XFXChainModule;
+			for (int i = 0; i < 7; i++) m->enabled[i] = 0;
+			m->publishChain();
+			m->params[XFXChainModule::ENABLE_PARAM].setValue(bypass ? 0.f : 1.f);
+			m->enableMix = bypass ? 0.f : 1.f;
+			m->inputs[XFXChainModule::SYNC_INPUT].channels = 1;
+			Module::ProcessArgs args;
+			args.sampleRate = sr;
+			args.sampleTime = 1.f / sr;
+			const int total = (int)(sr * 60.f);
+			const int period = (int)(sr * 0.5f);
+			for (int i = 0; i < total; i++) {
+				if (bypass && i + 1 == total)
+					m->params[XFXChainModule::ENABLE_PARAM].setValue(1.f);
+				float clock = ((i % period) < period / 2) ? 10.f : 0.f;
+				m->inputs[XFXChainModule::SYNC_INPUT].setVoltage(clock);
+				m->process(args);
+			}
+			double pos = m->props.play_pos;
+			delete m;
+			return pos;
+		};
+		double enabled = run(false);
+		double skipped = run(true);
+		double sample = kPlayPosUnitsPerBeat * (120.0 / 60.0) * (1.0 / (double)sr);
+		double err = std::fabs(enabled - skipped);
+		double samples = sample > 0.0 ? err / sample : 1e9;
+		std::printf("bypass beat %.0f kHz err %.3f samples (pos %.6f vs %.6f)\n", sr / 1000.f, samples, enabled, skipped);
+		fails += chainWidgetFail(samples < 1.0, "bypassed beat phase matches the enabled clock");
+	}
 	return fails;
 }
 
@@ -2089,8 +2137,241 @@ int chainCheckEnable() {
 	std::printf("enable fade step %.4f steady %.4f dry at %d samples\n", fadeStep, steady, untilDry);
 	fails += chainWidgetFail(fadeStep < steady + 0.05f, "enable crossfade has no click");
 	fails += chainWidgetFail(untilDry > 200 && untilDry < 800, "enable crossfade lasts about 15 ms");
+	fails += chainWidgetFail(m->enableMix <= 0.f, "enable fade reaches bypass");
+	m->onReset({});
+	fails += chainWidgetFail(m->params[XFXChainModule::ENABLE_PARAM].getValue() > 0.5f, "initialize restores ENABLE");
+	fails += chainWidgetFail(m->enableMix == 1.f, "initialize snaps the enable crossfade on");
+	m->inputs[XFXChainModule::IN_L_INPUT].setVoltage(0.8f, 0);
+	m->process(args);
+	float after = m->outputs[XFXChainModule::OUT_L_OUTPUT].getVoltage();
+	fails += chainWidgetFail(std::fabs(after - 0.8f) > 0.05f, "initialize output is fully enabled");
+	std::printf("enable reset mix %.3f out %.3f\n", m->enableMix, after);
 	delete m;
 	if (!fails) std::printf("enable crossfade ok\n");
+	return fails;
+}
+
+static bool chainSampleBad(float x) {
+	if (!std::isfinite(x)) return true;
+	if (x != 0.f && std::fpclassify(x) == FP_SUBNORMAL) return true;
+	if (std::fabs(x) > 40.f) return true;
+	return false;
+}
+
+// A non-finite input is not rewritten by the plugin. Reset, which is kept,
+// must clear it, and the audio that follows must be finite.
+int chainCheckFinite() {
+	XFXChainModule* m = new XFXChainModule;
+	Module::ProcessArgs args;
+	args.sampleRate = 48000.f;
+	args.sampleTime = 1.f / 48000.f;
+	int fails = 0;
+	for (int i = 0; i < 7; i++) m->enabled[i] = 1;
+	m->publishChain();
+	m->params[XFXChainModule::ENABLE_PARAM].setValue(1.f);
+	m->enableMix = 1.f;
+	m->inputs[XFXChainModule::IN_L_INPUT].channels = 1;
+	m->inputs[XFXChainModule::IN_R_INPUT].channels = 1;
+	m->inputs[XFXChainModule::IN_L_INPUT].setVoltage(0.4f, 0);
+	m->inputs[XFXChainModule::IN_R_INPUT].setVoltage(-0.2f, 0);
+	for (int i = 0; i < 16; i++) m->process(args);
+	float poisons[4] = {
+		std::numeric_limits<float>::quiet_NaN(),
+		std::numeric_limits<float>::infinity(),
+		-std::numeric_limits<float>::infinity(),
+		1e-40f
+	};
+	for (int p = 0; p < 4; p++) {
+		m->inputs[XFXChainModule::IN_L_INPUT].setVoltage(poisons[p], 0);
+		m->inputs[XFXChainModule::IN_R_INPUT].setVoltage(-poisons[p], 0);
+		m->process(args);
+		m->effects->reset();
+		for (int i = 0; i < 32; i++) {
+			m->inputs[XFXChainModule::IN_L_INPUT].setVoltage(0.25f * std::sin(0.05f * i), 0);
+			m->inputs[XFXChainModule::IN_R_INPUT].setVoltage(-0.1f, 0);
+			m->process(args);
+			float y = m->outputs[XFXChainModule::OUT_L_OUTPUT].getVoltage();
+			float yr = m->outputs[XFXChainModule::OUT_R_OUTPUT].getVoltage();
+			if (chainSampleBad(y) || chainSampleBad(yr)) {
+				fails += chainWidgetFail(false, "chain stayed non-finite after reset");
+				break;
+			}
+		}
+	}
+	delete m;
+	if (!fails) std::printf("chain finite output ok\n");
+	return fails;
+}
+
+int chainCheckLowRate() {
+	const float rates[] = {
+		0.f, 8000.f, 11025.f, 22050.f, 24000.f, 32000.f,
+		44100.f, 48000.f, 88200.f, 96000.f, 176400.f, 192000.f
+	};
+	const char* names[] = {"comp", "eq", "chorus", "phaser", "dist", "delay", "reverb"};
+	const int begin[] = {
+		XFXChainModule::COMP_INPUT, XFXChainModule::EQ_LOW_FREQ, XFXChainModule::CHORUS_DELAY,
+		XFXChainModule::PHASER_STAGES, XFXChainModule::DIST_MODE1, XFXChainModule::DEL_MODE,
+		XFXChainModule::REV_MID
+	};
+	const int end[] = {
+		XFXChainModule::COMP_MIX, XFXChainModule::EQ_MIX, XFXChainModule::CHORUS_MIX,
+		XFXChainModule::PHASER_MIX, XFXChainModule::DIST_MIX, XFXChainModule::DEL_MIX,
+		XFXChainModule::REV_MIX
+	};
+	const int mix[] = {
+		XFXChainModule::COMP_MIX, XFXChainModule::EQ_MIX, XFXChainModule::CHORUS_MIX,
+		XFXChainModule::PHASER_MIX, XFXChainModule::DIST_MIX, XFXChainModule::DEL_MIX,
+		XFXChainModule::REV_MIX
+	};
+	XFXChainModule* m = new XFXChainModule;
+	m->params[XFXChainModule::ENABLE_PARAM].setValue(1.f);
+	m->enableMix = 1.f;
+	m->inputs[XFXChainModule::IN_L_INPUT].channels = 1;
+	m->inputs[XFXChainModule::IN_R_INPUT].channels = 1;
+	int fails = 0;
+	unsigned seed = 1u;
+	auto setSpan = [&](int b, int e, int mode) {
+		for (int p = b; p <= e; p++) {
+			float lo = m->paramQuantities[p]->minValue;
+			float hi = m->paramQuantities[p]->maxValue;
+			float v = lo;
+			if (mode == 1) v = hi;
+			else if (mode == 2) {
+				seed = seed * 1664525u + 1013904223u;
+				float u = (float)((seed >> 8) & 0xffffff) / 16777215.f;
+				v = lo + (hi - lo) * u;
+			}
+			else if (mode == 3) v = m->paramQuantities[p]->defaultValue;
+			m->params[p].setValue(v);
+		}
+	};
+	auto run = [&](float sr, int n, int kind, int b, int e, int mode) -> int {
+		Module::ProcessArgs args;
+		float rate = sr >= 1.f ? sr : 48000.f;
+		args.sampleRate = sr >= 1.f ? sr : 0.f;
+		args.sampleTime = 1.f / rate;
+		float sum = 0.f;
+		int counted = 0;
+		for (int i = 0; i < n; i++) {
+			if (mode == 2 && (i % 64) == 0) setSpan(b, e, 2);
+			float x;
+			unsigned s = seed + (unsigned)i * 9781u;
+			if (kind == 1) x = 0.5f;
+			else if (kind == 2) {
+				s = s * 1664525u + 1013904223u;
+				x = ((s >> 8) & 0xffff) / 32768.f - 1.f;
+				x *= 0.25f;
+			}
+			else x = std::sin(6.28318530718f * 220.f * (float)i / rate);
+			m->inputs[XFXChainModule::IN_L_INPUT].setVoltage(x, 0);
+			m->inputs[XFXChainModule::IN_R_INPUT].setVoltage(0.7f * x, 0);
+			m->process(args);
+			float y = m->outputs[XFXChainModule::OUT_L_OUTPUT].getVoltage();
+			float yr = m->outputs[XFXChainModule::OUT_R_OUTPUT].getVoltage();
+			if (chainSampleBad(y) || chainSampleBad(yr)) return 1;
+			if (i > n * 3 / 4) {
+				sum += y * y;
+				counted++;
+			}
+		}
+		if (sr == 0.f && INTERNAL_SAMPLE_RATE != 48000) return 2;
+		(void)sum;
+		(void)counted;
+		return 0;
+	};
+	for (float sr : rates) {
+		int n = (int)((sr >= 1.f ? sr : 48000.f) * 0.02f);
+		if (n < 256) n = 256;
+		if (n > 2048) n = 2048;
+		for (int fx = 0; fx < 7; fx++) {
+			for (int i = 0; i < 7; i++) m->enabled[i] = 0;
+			m->enabled[fx] = 1;
+			m->publishChain();
+			for (int mode = 0; mode < 3; mode++) {
+				setSpan(begin[fx], end[fx], mode);
+				m->effects->reset();
+				for (int kind = 0; kind < 3; kind++) {
+					int rc = run(sr, n, kind, begin[fx], end[fx], mode);
+					if (rc) {
+						std::fprintf(stderr, "FAIL low-rate %s sr %.0f mode %d kind %d\n", names[fx], sr, mode, kind);
+						fails++;
+						if (fails > 8) {
+							delete m;
+							return fails;
+						}
+					}
+				}
+			}
+		}
+		for (int i = 0; i < 7; i++) m->enabled[i] = 1;
+		m->publishChain();
+		for (int fx = 0; fx < 7; fx++) setSpan(begin[fx], end[fx], 2);
+		m->effects->reset();
+		if (run(sr, n, 2, begin[0], end[6], 2)) {
+			std::fprintf(stderr, "FAIL low-rate all-on sr %.0f\n", sr);
+			fails++;
+		}
+	}
+	// 24 kHz, full wet, defaults: the effect must still pass a tone.
+	for (int fx = 0; fx < 7; fx++) {
+		for (int i = 0; i < 7; i++) m->enabled[i] = 0;
+		m->enabled[fx] = 1;
+		m->publishChain();
+		setSpan(begin[fx], end[fx], 3);
+		m->params[mix[fx]].setValue(m->paramQuantities[mix[fx]]->maxValue);
+		if (fx == 5) {
+			m->params[XFXChainModule::DEL_LEFT].setValue(0.15f);
+			m->params[XFXChainModule::DEL_RIGHT].setValue(0.15f);
+		}
+		if (fx == 6) m->params[XFXChainModule::REV_PRE].setValue(0.f);
+		m->oversample = 0;
+		m->effects->reset();
+		Module::ProcessArgs args;
+		args.sampleRate = 24000.f;
+		args.sampleTime = 1.f / 24000.f;
+		double sum = 0.0;
+		int counted = 0;
+		const int n = 8000;
+		for (int i = 0; i < n; i++) {
+			float x = 0.5f * std::sin(6.28318530718f * 220.f * (float)i / 24000.f);
+			m->inputs[XFXChainModule::IN_L_INPUT].setVoltage(x, 0);
+			m->inputs[XFXChainModule::IN_R_INPUT].setVoltage(0.7f * x, 0);
+			m->process(args);
+			float y = m->outputs[XFXChainModule::OUT_L_OUTPUT].getVoltage();
+			float yr = m->outputs[XFXChainModule::OUT_R_OUTPUT].getVoltage();
+			if (chainSampleBad(y) || chainSampleBad(yr)) {
+				std::fprintf(stderr, "FAIL 24 kHz %s non-finite\n", names[fx]);
+				fails++;
+				break;
+			}
+			if (i > n * 3 / 4) {
+				sum += (double)y * (double)y;
+				counted++;
+			}
+		}
+		float rms = counted ? (float)std::sqrt(sum / (double)counted) : 0.f;
+		if (!(rms > 0.02f)) {
+			std::fprintf(stderr, "FAIL 24 kHz %s silent rms %.5f\n", names[fx], rms);
+			fails++;
+		}
+	}
+	// Distortion oversampling at 24 kHz, tone at both ends.
+	for (int os = 0; os <= 2; os++) {
+		for (int i = 0; i < 7; i++) m->enabled[i] = 0;
+		m->enabled[4] = 1;
+		m->publishChain();
+		m->oversample = os;
+		setSpan(XFXChainModule::DIST_MODE1, XFXChainModule::DIST_MIX, 1);
+		m->effects->reset();
+		if (run(24000.f, 1024, 0, XFXChainModule::DIST_MODE1, XFXChainModule::DIST_MIX, 1)) {
+			std::fprintf(stderr, "FAIL distortion oversample %d at 24 kHz\n", os);
+			fails++;
+		}
+	}
+	m->oversample = 0;
+	delete m;
+	if (!fails) std::printf("low sample rate ok\n");
 	return fails;
 }
 

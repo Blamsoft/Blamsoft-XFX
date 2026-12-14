@@ -1,6 +1,6 @@
 # Blamsoft XFX: XFX Chain
 
-Blamsoft XFX is Blamsoft's free, open-source plugin that will hold future free modules. XFX Chain 2.0.2 is a 21 HP tabbed multi-effect for VCV Rack 2. Seven effects — compressor, EQ, chorus, phaser, distortion, delay, and reverb — share one panel. The tab row shows one effect's knobs at a time. The CHAIN display bypasses an effect on click and reorders the chain on drag. The ENABLE switch bypasses the whole chain. Sidechain, clock sync, and three assignable CV inputs stay on the panel.
+Blamsoft XFX is Blamsoft's free, open-source plugin that will hold future free modules. XFX Chain 2.0.5 is a 21 HP tabbed multi-effect for VCV Rack 2. Seven effects — compressor, EQ, chorus, phaser, distortion, delay, and reverb — share one panel. The tab row shows one effect's knobs at a time. The CHAIN display bypasses an effect on click and reorders the chain on drag. The ENABLE switch bypasses the whole chain. Sidechain, clock sync, and three assignable CV inputs stay on the panel.
 
 Product page: https://blamsoft.com/vcv-rack/xfx-chain/
 
@@ -27,6 +27,20 @@ RACK_DIR=/path/to/Rack-SDK sh tests/run_harness.sh
 ```
 
 ## Changelog
+
+### 2.0.5
+
+Chorus spread no longer feeds the anti-phase highpass into both channels when Spread is at 0, so a mono sum keeps its level above 500 Hz. The chorus delay read is a 4-point Hermite interpolator. Delay feedback, and the sample written back into the chorus, use a soft knee that is linear through ±8 V and bends toward ±10 V, so a loop above 100% feedback no longer climbs to the old 15 V ceiling. The beat clock advances by the host sample time while ENABLE is off, including above 48 kHz. Initialize snaps the ENABLE crossfade to on with the switch.
+
+### 2.0.4
+
+Phaser and distortion no longer produce NaN at sample rates below 44.1 kHz. Cutoffs in the compressor, EQ, chorus, phaser, distortion, delay, and reverb are limited to 46% of the sample rate, so a 24 kHz project no longer pushes a filter past Nyquist. Knob smoothers, the chorus silence window, and the delay reverse crossfade follow the sample rate instead of a fixed 44.1 kHz sample count. A host rate below 1 Hz is treated as 48 kHz.
+
+The 2.0.3 checks that replaced a non-finite sample with silence, and muted the phaser when its input or feedback was non-finite, are removed. Those checks hid this sample-rate bug. Filter, allpass, and LFO memory is still initialized to zero and cleared on reset, and tempo and LFO divisions stay clamped away from zero.
+
+### 2.0.3
+
+A non-finite sample in the phaser, the distortion, or any other effect is replaced with silence and that effect's state is cleared, so NaN cannot latch. Allpass, LFO, and filter memory now starts at zero, and divisions by tempo or LFO rate are clamped away from zero.
 
 ### 2.0.2
 

@@ -1,3 +1,5 @@
+#include "dsp.h"
+
 #define PHASER_UPDATE_DIVIDER 1
 
 class apf_t {
@@ -17,15 +19,27 @@ public:
         midi_num_prev = -1.0;
         fc_prev = -1.0;
     }
+    void reset(void) {
+        x1 = x2 = 0.0;
+        y1 = y2 = 0.0;
+        a0 = a1 = a2 = 0.0;
+        b1 = b2 = 0.0;
+        midi_num_prev = -1.0;
+        fc_prev = -1.0;
+    }
     inline TJBox_Float32 tick(int fs, TJBox_Float32 fc, TJBox_Float32 x0) {
         if (fc != fc_prev) {
-            TJBox_Float32 alpha = (tan_lookup(PI*fc/fs) - 1)/(tan_lookup(PI*fc/fs) + 1);
+            TJBox_Float32 requested = fc;
+            if (fs < 1) fs = 48000;
+            fc = xfxCutoffHz(fc, (float)fs);
+            TJBox_Float32 t = tan_lookup(PI*fc/(float)fs);
+            TJBox_Float32 alpha = (t - 1.f)/(t + 1.f);
             a0 = alpha;
             a1 = 1.0f;
             a2 = 0.0;
             b1 = alpha;
             b2 = 0.0;
-            fc_prev = fc;
+            fc_prev = requested;
         }
         // Pirkle Effects page 157
         //TJBox_Float32 y0 = a0*x0 + a1*x1 + a2*x2 - b1*y1 - b2*y2;
@@ -38,8 +52,11 @@ public:
     }
     inline TJBox_Float32 tick_midi(int fs, TJBox_Float32 midi_num, TJBox_Float32 x0) {
         if (midi_num != midi_num_prev) {
+            if (fs < 1) fs = 48000;
             TJBox_Float32 fc = 440*fastpow2((midi_num-69.0f)/12.0f);
-            TJBox_Float32 alpha = (tan_lookup(PI*fc/fs) - 1)/(tan_lookup(PI*fc/fs) + 1);
+            fc = xfxCutoffHz(fc, (float)fs);
+            TJBox_Float32 t = tan_lookup(PI*fc/(float)fs);
+            TJBox_Float32 alpha = (t - 1.f)/(t + 1.f);
             a0 = alpha;
             a1 = 1.0f;
             a2 = 0.0;
@@ -77,7 +94,8 @@ public:
     phaser_lfo_t& operator=(const phaser_lfo_t&) = delete;
     
     void set_x(TJBox_Float32 x_new) {
-        x = x_new;
+        if (!(x_new > -1.0e8f) || !(x_new < 1.0e8f)) x = 0.f;
+        else x = x_new - floorf(x_new);
     }
     
     TJBox_Float32 sin_sample(TJBox_Float32 offset) {
@@ -142,12 +160,14 @@ public:
     }
     
     void tick(int system_sample_rate, TJBox_Float32 freq) {
-        x += freq/system_sample_rate;
-        x -= (int)x;
+        x = xfxAdvancePhase(x, freq, (float)system_sample_rate);
     }
     
     void reset(void) {
         my_rand->reset();
+        x = 0.f;
+        x_prev = 0.f;
+        my_rand_hold = zeros;
     }
 };
 
@@ -190,12 +210,5 @@ public:
     phaser_t(const phaser_t&) = delete;
     phaser_t& operator=(const phaser_t&) = delete;
     float4x32 tick(int enable, float4x32 input);
-    
-    void reset(void) {
-        lfo->reset();
-        dcFbX[0] = dcFbX[1] = dcFbY[0] = dcFbY[1] = 0.f;
-        dcOutX[0] = dcOutX[1] = dcOutY[0] = dcOutY[1] = 0.f;
-        spreadGain = 1.f;
-        feedback_sample = zeros;
-    }
+    void reset(void);
 };

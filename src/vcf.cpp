@@ -12,6 +12,11 @@
 #include "dsp.h"
 #include "sin.h"
 
+static void clampVcf(int& sr, TJBox_Float32& freq) {
+	if (sr < 1) sr = 48000;
+	freq = xfxCutoffHz(freq, (float)sr);
+}
+
 vcf_t::vcf_t(void) : g(0.0), k(0.0), alpha(0.0), alpha_4(0.0), mult_0(0.0), mult_1(0.0), mult_2(0.0), mult_3(0.0), mult_4(0.0) {
     // Previous
     freq_prev = -1;
@@ -99,6 +104,8 @@ vcf_t::~vcf_t() {
 }
 
 float4x32 vcf_t::tick_simd(int system_sample_rate, TJBox_Float32 freq, TJBox_Float32 res, int mode, int oversample_factor, float4x32 input_in) {
+    if (system_sample_rate < 1) system_sample_rate = 48000;
+    if (oversample_factor < 1) oversample_factor = 1;
     if (mode != mode_prev) {
         reset();
     }
@@ -126,19 +133,17 @@ float4x32 vcf_t::tick_simd(int system_sample_rate, TJBox_Float32 freq, TJBox_Flo
             output_up = scale*(resonator_1->tick(oversample_factor*system_sample_rate, 0.95f, dual_reso_freq1, input_up) + resonator_2->tick(oversample_factor*system_sample_rate, 0.95f, dual_reso_freq2, input_up));
         }
         else if (mode == FILTER1_TYPE_COMB_PLUS) {
-            if (freq < 22) {
-                freq = 22;
-            }
+            int combSr = oversample_factor*system_sample_rate;
+            freq = xfxCutoffHz(freq < 22.f ? 22.f : freq, (float)combSr);
             fb_comb_plus->g = 0.25f + 0.7f*res;
-            fb_comb_plus->M = oversample_factor*system_sample_rate/freq;
+            fb_comb_plus->M = combSr/freq;
             output_up = fb_comb_plus->tick(input_up);
         }
         else if (mode == FILTER1_TYPE_COMB_MINUS) {
-            if (freq < 22) {
-                freq = 22;
-            }
+            int combSr = oversample_factor*system_sample_rate;
+            freq = xfxCutoffHz(freq < 22.f ? 22.f : freq, (float)combSr);
             fb_comb_minus->g = 0.25f + 0.7f*res;
-            fb_comb_minus->M = oversample_factor*system_sample_rate/freq;
+            fb_comb_minus->M = combSr/freq;
             output_up = fb_comb_minus->tick(input_up);
         }
         else if (mode == FILTER1_TYPE_STATE_VARIABLE_LOWPASS_12 || mode == FILTER1_TYPE_STATE_VARIABLE_LOWPASS_24 || mode == FILTER1_TYPE_STATE_VARIABLE_BANDPASS_6 || mode == FILTER1_TYPE_STATE_VARIABLE_BANDPASS_12 || mode == FILTER1_TYPE_STATE_VARIABLE_HIGHPASS_12 || mode == FILTER1_TYPE_STATE_VARIABLE_HIGHPASS_24 || mode == FILTER1_TYPE_STATE_VARIABLE_PEAK_12 || mode == FILTER1_TYPE_STATE_VARIABLE_PEAK_24) {
@@ -177,6 +182,7 @@ float4x32 vcf_t::tick_simd(int system_sample_rate, TJBox_Float32 freq, TJBox_Flo
 }
 
 inline float4x32 vcf_t::amplitude_modulation(int system_sample_rate, TJBox_Float32 freq, TJBox_Float32 res, float4x32 input) {
+    clampVcf(system_sample_rate, freq);
     TJBox_Float32 amplitude = 1.0f - res + res*sin_lookup(sin_x);
     sin_x += freq/system_sample_rate;
     sin_x -= (int)sin_x;
@@ -185,6 +191,7 @@ inline float4x32 vcf_t::amplitude_modulation(int system_sample_rate, TJBox_Float
 }
 
 inline float4x32 vcf_t::viking_moog_tick_simd(int system_sample_rate, TJBox_Float32 freq, TJBox_Float32 res, int mode, float4x32 input) {
+    clampVcf(system_sample_rate, freq);
     if (res != res_prev || system_sample_rate != system_sample_rate_prev || mode != mode_prev) {
         k = 3.9f*res;
         float4x32 k_vec_tmp = {k, k, 0.0, 0.0};
@@ -226,6 +233,7 @@ inline float4x32 vcf_t::viking_moog_tick_simd(int system_sample_rate, TJBox_Floa
 }
 
 inline float4x32 vcf_t::viking_moog_centered_tick_simd(int system_sample_rate, TJBox_Float32 freq, TJBox_Float32 res, int mode, float4x32 input) {
+    clampVcf(system_sample_rate, freq);
     if (res != res_prev || system_sample_rate != system_sample_rate_prev || mode != mode_prev) {
         k = 3.9f*res;
         float4x32 k_vec_tmp = {k, k, 0.0, 0.0};
@@ -294,13 +302,14 @@ inline float4x32 vcf_t::viking_moog_centered_tick_simd(int system_sample_rate, T
 
 // ccrma.stanford.edu/~jos/fp/Peaking_Equalizers.html
 float4x32 vcf_t::peaking(int system_sample_rate, TJBox_Float32 freq, TJBox_Float32 res, float4x32 input) {
+    clampVcf(system_sample_rate, freq);
     if (freq != freq_prev || res != res_prev || system_sample_rate != system_sample_rate_prev) {
         TJBox_Float32 gain = powf(10.0f, (8 + 24*res)/20.0f);
         TJBox_Float32 bw = freq/(1e-3f + 0.5f*res*res);
         TJBox_Float32 c = tan_lookup(PI/2 - PI*freq/system_sample_rate);
         TJBox_Float32 cs = c*c;
         TJBox_Float32 csp1 = cs+1;
-        TJBox_Float32 Bc = (bw/INTERNAL_SAMPLE_RATE)*c;
+        TJBox_Float32 Bc = (bw/(float)system_sample_rate)*c;
         TJBox_Float32 gBc = gain*Bc;
         TJBox_Float32 nrm = 1/(csp1 + Bc);
         TJBox_Float32 peaking_b0 =  (csp1 + gBc)*nrm;
@@ -336,6 +345,7 @@ float4x32 vcf_t::peaking(int system_sample_rate, TJBox_Float32 freq, TJBox_Float
 }
 
 inline float4x32 vcf_t::pirkle_sk_lp_tick_simd(int system_sample_rate, TJBox_Float32 freq, TJBox_Float32 res, int mode, float4x32 input) {
+    clampVcf(system_sample_rate, freq);
     if (res != res_prev || system_sample_rate != system_sample_rate_prev || mode != mode_prev) {
         k = 0.01f + 2.02f*powf(res, 0.3f);
         mult_0 = 1.8f*res;
@@ -387,6 +397,7 @@ inline float4x32 vcf_t::pirkle_sk_lp_tick_simd(int system_sample_rate, TJBox_Flo
 }
 
 inline float4x32 vcf_t::pirkle_sk_hp_tick_simd(int system_sample_rate, TJBox_Float32 freq, TJBox_Float32 res, int mode, float4x32 input) {
+    clampVcf(system_sample_rate, freq);
     if (res != res_prev || system_sample_rate != system_sample_rate_prev || mode != mode_prev) {
         k = 0.01f + 2.02f*sqrt(res);
         mult_0 = 1.8f*res;
@@ -439,6 +450,7 @@ inline float4x32 vcf_t::pirkle_sk_hp_tick_simd(int system_sample_rate, TJBox_Flo
 }
 
 inline float4x32 vcf_t::pirkle_sv_tick_simd(int system_sample_rate, TJBox_Float32 freq, TJBox_Float32 res, int mode, float4x32 input) {
+    clampVcf(system_sample_rate, freq);
     if (res != res_prev || freq != freq_prev || system_sample_rate != system_sample_rate_prev || mode != mode_prev) {
         TJBox_Float32 omega_d = 2*PI*freq;
         TJBox_Float32 T = 1.0f/(1*system_sample_rate);
@@ -523,6 +535,7 @@ inline float4x32 vcf_t::pirkle_sv_tick_simd(int system_sample_rate, TJBox_Float3
 }
 
 float4x32 vcf_t::lp_1(int system_sample_rate, TJBox_Float32 freq, float4x32 input) {
+    clampVcf(system_sample_rate, freq);
     if (freq != lp_1_freq_prev || system_sample_rate != lp_1_system_sample_rate_prev) {
         TJBox_Float32 omega_d = 2*PI*freq;
         TJBox_Float32 T = 1.0f/(1*system_sample_rate);
@@ -586,6 +599,7 @@ float4x32 vcf_t::lp_1(int system_sample_rate, TJBox_Float32 freq, float4x32 inpu
 }
 
 float4x32 vcf_t::hp_1(int system_sample_rate, TJBox_Float32 freq, float4x32 input) {
+    clampVcf(system_sample_rate, freq);
     if (freq != hp_1_freq_prev || system_sample_rate != hp_1_system_sample_rate_prev) {
         TJBox_Float32 omega_d = 2*PI*freq;
         TJBox_Float32 T = 1.0f/(1*system_sample_rate);
@@ -650,6 +664,7 @@ float4x32 vcf_t::hp_1(int system_sample_rate, TJBox_Float32 freq, float4x32 inpu
 
 
 inline float4x32 vcf_t::pirkle_f16_tick_simd(int system_sample_rate, bool high_quality, TJBox_Float32 freq, TJBox_Float32 res, int mode, float4x32 input) {
+    clampVcf(system_sample_rate, freq);
     if (freq != freq_prev || system_sample_rate != system_sample_rate_prev || mode != mode_prev) {
 		TJBox_Float32 omega_d = 2*PI*freq;
 		TJBox_Float32 T = 1.0f/(1*system_sample_rate);
