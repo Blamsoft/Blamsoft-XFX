@@ -896,6 +896,17 @@ struct XFXSamplerModule : Module {
 		return add;
 	}
 
+	// Knob plus CV, clamped the same way the audio rate is, before the
+	// near-1 snap. The readout hides when this would print as 1.00x.
+	float effectiveSpeed() {
+		float speed = params[PLAY_SPEED].getValue() + cvOffset(PLAY_SPEED, 4.f);
+		if (speed > 8.f)
+			speed = 8.f;
+		if (speed < -8.f)
+			speed = -8.f;
+		return speed;
+	}
+
 	void beginSwapTo(int target, int fadeFrames) {
 		if (target < 0 || target > 1 || target == store.active)
 			return;
@@ -2366,6 +2377,43 @@ struct BankTab : Widget {
 
 static const char* kCellNames[] = {"REC", "PLAY", "ODUB", "LOAD", "CROP", "REV", "UNDO", "SWAP"};
 
+static bool samplerSpeedText(float speed, char* buf, int n) {
+	if (std::fabs(speed - 1.f) < 0.005f)
+		return false;
+	std::snprintf(buf, n, "%.2fx", speed);
+	return true;
+}
+
+// The function pills leave only 3 px between them, so this readout sits in
+// the open band under the strip, between the VEL and CV 1 labels.
+// Box is panel (119.5, 250.5) size 38.5×15.5. Measured gaps: divider 3.0,
+// VEL label 10.9, CV 1 label 10.7, jack tops 2.5.
+struct SpeedReadout : Widget {
+	XFXSamplerModule* module = NULL;
+	void draw(const DrawArgs& args) override {
+		if (!module)
+			return;
+		char text[16];
+		if (!samplerSpeedText(module->effectiveSpeed(), text, (int)sizeof text))
+			return;
+		NVGcolor col = nvgRGB(0xff, 0xce, 0x3a);
+		nvgBeginPath(args.vg);
+		nvgRoundedRect(args.vg, 0.f, 0.f, box.size.x, box.size.y, box.size.y * 0.25f);
+		nvgStrokeColor(args.vg, col);
+		nvgStrokeWidth(args.vg, 1.f);
+		nvgStroke(args.vg);
+		std::shared_ptr<Font> font;
+		if (APP && APP->window)
+			font = APP->window->loadFont(asset::plugin(pluginInstance, "res/Segment14.ttf"));
+		nvgFontSize(args.vg, 9.f);
+		if (font)
+			nvgFontFaceId(args.vg, font->handle);
+		nvgFillColor(args.vg, col);
+		nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+		nvgText(args.vg, box.size.x * 0.5f, box.size.y * 0.5f + 0.5f, text, NULL);
+	}
+};
+
 struct LcdCell : ParamWidget {
 	int index = 0;
 	void draw(const DrawArgs& args) override {
@@ -2742,6 +2790,11 @@ struct XFXSamplerWidget : ModuleWidget {
 			cell->initParamQuantity();
 			addParam(cell);
 		}
+		SpeedReadout* speed = new SpeedReadout();
+		speed->module = module;
+		speed->box.pos = Vec(119.5f, 250.5f);
+		speed->box.size = Vec(38.5f, 15.5f);
+		addChild(speed);
 	}
 
 	void applyTab(int tab) {
@@ -3956,6 +4009,20 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(engineSwitch && engineSwitch->labels[0] == "OFF" && engineSwitch->labels[1] == "RESAMPLE" && engineSwitch->labels[2] == "STRETCH" && engineSwitch->labels[3] == "GRANULAR", "engine labels are OFF, RESAMPLE, STRETCH, and GRANULAR");
 		fails += samplerFail(engineQ && engineQ->description.find("OFF is varispeed") != std::string::npos && engineQ->description.find("RESAMPLE changes pitch") != std::string::npos, "engine description explains the four settings");
 		fails += samplerFail(fresh->paramQuantities[XFXSamplerModule::PLAY_SPEED]->description.find("varispeed") != std::string::npos && fresh->paramQuantities[XFXSamplerModule::PLAY_SPEED]->description.find("time only") != std::string::npos, "speed tooltip says varispeed in OFF and time only in RESAMPLE and STRETCH");
+		char speedText[16];
+		fails += samplerFail(!samplerSpeedText(fresh->effectiveSpeed(), speedText, (int)sizeof speedText), "speed 1.00x hides the readout");
+		fresh->params[XFXSamplerModule::PLAY_SPEED].setValue(0.8202f);
+		fails += samplerFail(samplerSpeedText(fresh->effectiveSpeed(), speedText, (int)sizeof speedText) && std::string(speedText) == "0.82x", "speed 0.82 shows 0.82x");
+		fresh->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+		fresh->params[XFXSamplerModule::CV_ATTEN1].setValue(1.f);
+		fresh->inputs[XFXSamplerModule::CV1_INPUT].channels = 1;
+		fresh->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(-0.45f, 0);
+		fails += samplerFail(samplerSpeedText(fresh->effectiveSpeed(), speedText, (int)sizeof speedText) && std::string(speedText) == "0.82x", "CV on speed shows the effective value");
+		fresh->params[XFXSamplerModule::CV_ATTEN1].setValue(0.f);
+		fresh->inputs[XFXSamplerModule::CV1_INPUT].channels = 0;
+		fresh->params[XFXSamplerModule::PLAY_SPEED].setValue(1.004f);
+		fails += samplerFail(!samplerSpeedText(fresh->effectiveSpeed(), speedText, (int)sizeof speedText), "speed within 0.005 of 1 stays hidden");
+		fresh->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
 		auto* grainSize = dynamic_cast<XFXSamplerModule::SamplerQuantity*>(fresh->paramQuantities[XFXSamplerModule::GRAIN_SIZE]);
 		fresh->params[XFXSamplerModule::GRAIN_SIZE].setValue(0.f);
 		fails += samplerFail(grainSize && std::fabs(grainSize->getDisplayValue() - 5.f) < 0.05f, "grain size starts at 5 ms");

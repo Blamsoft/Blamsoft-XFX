@@ -215,6 +215,10 @@ def spacing_problems(tab_idx):
         label_box(lab, x, AUD_NUM)
     for lab, x in (('SYNC', AUD_SYNC), ('REC', AUD_REC), ('EOC', AUD_TRIG)):
         label_box(lab, x, AUD_LBL)
+    # Speed readout under the LCD strip, between VEL and CV 1. The function
+    # pills leave only 3 px between them, so it cannot sit in that row.
+    add('speed', (119.5, 250.5, 119.5 + 38.5, 250.5 + 15.5))
+    add('div2 line', (16.0, 246.5, 344.0, 247.5))
     problems = ['knob pitch is not 64 on ' + t for t in problems_pitch]
     for a, b in itertools.combinations(boxes, 2):
         ax0, ay0, ax1, ay1 = a[1]
@@ -265,6 +269,7 @@ if __name__ == '__main__':
     print('left margin %.2f px; right margin %.2f px; play row 2 pitch 64 px' % (left_m, right_m))
     ab_bottom = 35.0 + 15.0
     print('A/B bottom %.2f waveform top %.2f gap %.2f px (was 2.00)' % (ab_bottom, WAVE_Y, WAVE_Y - ab_bottom))
+    print('speed readout (119.50, 250.50) 38.50x15.50')
     eoc_w = text_width('EOC')
     print('EOC label center (%.3f, %.2f) same y as SYNC/REC %.2f font size 10 width %.2f box x %.2f..%.2f y %.2f..%.2f' % (
         AUD_TRIG, AUD_LBL, AUD_LBL, eoc_w, AUD_TRIG - eoc_w / 2, AUD_TRIG + eoc_w / 2, AUD_LBL - 7, AUD_LBL))
