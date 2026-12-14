@@ -4285,11 +4285,33 @@ int samplerCheckAll(const char* pluginDir) {
 			float prevHead = 1.f;
 			int prevWrap = -1;
 			int period = -1;
+			const int win2 = 96;
+			float ring[96];
+			double ringAcc = 0.0;
+			int ringFill = 0;
+			double bodyE = 0.0;
+			int bodyN = 0;
+			float minWrap = 1e9f;
 			for (int i = 0; i < seamN * 3; i++) {
 				seam->process(pargs);
 				float y = seam->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
 				float head = seam->playheadNorm.load(std::memory_order_acquire);
 				peak = std::max(peak, std::fabs(y));
+				if (i >= 800 && i < 2800) {
+					bodyE += (double)y * y;
+					bodyN++;
+				}
+				int slot = ringFill % win2;
+				if (ringFill >= win2)
+					ringAcc -= ring[slot];
+				ring[slot] = y * y;
+				ringAcc += ring[slot];
+				ringFill++;
+				if (ringFill >= win2 && i >= seamN - 500 && i <= seamN + 200) {
+					float r = std::sqrt((float)(ringAcc / (double)win2));
+					if (r < minWrap)
+						minWrap = r;
+				}
 				if (i > 0 && head < prevHead - 0.5f) {
 					if (prevWrap >= 0 && period < 0)
 						period = i - prevWrap;
@@ -4308,7 +4330,9 @@ int samplerCheckAll(const char* pluginDir) {
 				}
 				prev = y;
 			}
-			std::printf("loop seam %s normal %.3f wrap %.3f peak %.3f period %d\n", seamEng[eng], normal, wrapStep, peak, period);
+			float bodyR = bodyN > 0 ? std::sqrt((float)(bodyE / (double)bodyN)) : 0.f;
+			float dipDb = bodyR > 1e-4f && minWrap < 1e8f ? 20.f * std::log10(minWrap / bodyR) : 0.f;
+			std::printf("loop seam %s normal %.3f wrap %.3f peak %.3f period %d dip %.2f dB\n", seamEng[eng], normal, wrapStep, peak, period, dipDb);
 			char msg[140];
 			std::snprintf(msg, sizeof msg, "%s loop wrap step stays near the sine", seamEng[eng]);
 			fails += samplerFail(normal > 0.f && wrapStep <= 2.f * normal, msg);
@@ -4317,6 +4341,7 @@ int samplerCheckAll(const char* pluginDir) {
 			if (eng < 3) {
 				std::snprintf(msg, sizeof msg, "%s loop period equals the length", seamEng[eng]);
 				fails += samplerFail(period == seamN, msg);
+				fails += samplerFail(dipDb > -3.f, "in-loop crossfade dip stays under 3 dB");
 			}
 		}
 		for (int i = 0; i < 8000; i++) {
@@ -4375,10 +4400,34 @@ int samplerCheckAll(const char* pluginDir) {
 			int cycles = 0;
 			float prevY = 0.f;
 			double prevT = -1.0;
+			const int win2 = 96;
+			float ring[96];
+			double ringAcc = 0.0;
+			int ringFill = 0;
+			double bodyE = 0.0;
+			int bodyN = 0;
+			float minWrap = 1e9f;
+			float cutPeak = 0.f;
 			for (int i = 0; i < 48050 * 3; i++) {
 				seam->process(pargs);
 				float y = seam->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+				cutPeak = std::max(cutPeak, std::fabs(y));
 				float head = seam->playheadNorm.load(std::memory_order_acquire);
+				if (i >= 2000 && i < 6000) {
+					bodyE += (double)y * y;
+					bodyN++;
+				}
+				int slot = ringFill % win2;
+				if (ringFill >= win2)
+					ringAcc -= ring[slot];
+				ring[slot] = y * y;
+				ringAcc += ring[slot];
+				ringFill++;
+				if (ringFill >= win2 && i >= 48050 - 500 && i <= 48050 + 200) {
+					float r = std::sqrt((float)(ringAcc / (double)win2));
+					if (r < minWrap)
+						minWrap = r;
+				}
 				if (i > 0 && head < prevHead - 0.5f) {
 					if (prevWrap >= 0 && period < 0)
 						period = i - prevWrap;
@@ -4397,9 +4446,13 @@ int samplerCheckAll(const char* pluginDir) {
 				prevY = y;
 			}
 			float hz = cycles > 8 ? (float)(48000.0 / (sum / (double)cycles)) : 0.f;
-			std::printf("OFF sine cut period %d (length 48050) %.2f Hz\n", period, hz);
+			float bodyR = bodyN > 0 ? std::sqrt((float)(bodyE / (double)bodyN)) : 0.f;
+			float dipDb = bodyR > 1e-4f && minWrap < 1e8f ? 20.f * std::log10(minWrap / bodyR) : 0.f;
+			std::printf("OFF sine cut period %d (length 48050) %.2f Hz dip %.2f dB peak %.3f\n", period, hz, dipDb, cutPeak);
 			fails += samplerFail(period == 48050, "OFF loop period equals the sine-cut length");
 			fails += samplerFail(std::fabs(hz - 220.f) < 0.05f, "OFF loop on the sine cut stays at 220 Hz");
+			fails += samplerFail(dipDb > -3.f, "sine-cut in-loop crossfade dip stays under 3 dB");
+			fails += samplerFail(cutPeak <= 2.5f + 1e-3f, "sine-cut crossfade does not exceed the source peak");
 		}
 		seam->params[XFXSamplerModule::PLAY_START].setValue(0.f);
 		seam->resetTransport();
@@ -4527,6 +4580,193 @@ int samplerCheckAll(const char* pluginDir) {
 		std::printf("granular loop restart rms open %.3f again %.3f live %d aged %d agedPos %.3f\n", open, again, live, aged, agedPos);
 		fails += samplerFail(again < open * 1.25f + 0.15f, "granular loop restart stays near the opening level");
 		delete burst;
+	}
+	{
+		XFXSamplerModule* drum = new XFXSamplerModule;
+		drum->params[XFXSamplerModule::PLAY_ENGINE].setValue(3.f);
+		drum->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+		drum->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+		drum->params[XFXSamplerModule::PLAY_PITCH].setValue(0.f);
+		drum->params[XFXSamplerModule::PLAY_START].setValue(0.f);
+		drum->params[XFXSamplerModule::PLAY_LENGTH].setValue(1.f);
+		drum->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		drum->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+		const int dN = 24000;
+		for (int i = 0; i < dN; i++) {
+			float s = 0.11f * std::sin(2.f * 3.14159265f * 180.f * (float)i / 48000.f);
+			int hit = i - dN * 3 / 10;
+			if (hit >= 0 && hit < 1600)
+				s += 0.55f * std::exp(-(float)hit / 220.f) * std::sin(2.f * 3.14159265f * 70.f * (float)hit / 48000.f);
+			int tail = i - (dN - dN / 25);
+			if (tail >= 0 && tail < 1400)
+				s += 0.55f * std::exp(-(float)tail / 200.f) * std::sin(2.f * 3.14159265f * 90.f * (float)tail / 48000.f);
+			if (s > 0.5f)
+				s = 0.5f;
+			if (s < -0.5f)
+				s = -0.5f;
+			drum->store.write(0, i, s, s);
+		}
+		auto drumNote = [&](int* oldGrains, double* pos) {
+			drum->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+			drum->process(pargs);
+			drum->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+			drum->process(pargs);
+			int old = 0;
+			double p = -1.0;
+			int live = 0;
+			for (int g = 0; g < kSamplerGrains; g++) {
+				if (drum->voices[0].grainLen[g] < 2)
+					continue;
+				live++;
+				if (drum->voices[0].grainAge[g] > 2)
+					old++;
+				if (p < 0.0)
+					p = drum->voices[0].grainPos[g];
+			}
+			if (oldGrains)
+				*oldGrains = old;
+			if (pos)
+				*pos = p;
+			double acc = 0.0;
+			float y = drum->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+			acc += (double)y * y;
+			for (int i = 1; i < 480; i++) {
+				drum->process(pargs);
+				y = drum->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+				acc += (double)y * y;
+			}
+			std::printf("  grains live %d old %d pos %.3f\n", live, old, p / (double)dN);
+			return (float)std::sqrt(acc / 480.0);
+		};
+		int oldA = 0;
+		int oldB = 0;
+		double posA = -1.0;
+		double posB = -1.0;
+		float first = drumNote(&oldA, &posA);
+		for (int i = 0; i < dN + 4000; i++)
+			drum->process(pargs);
+		drum->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		for (int i = 0; i < 2000; i++)
+			drum->process(pargs);
+		float second = drumNote(&oldB, &posB);
+		std::printf("drum restart rms first %.3f second %.3f old %d/%d pos %.3f/%.3f detune %.3f spray %.3f\n", first, second, oldA, oldB, posA / (double)dN, posB / (double)dN, drum->params[XFXSamplerModule::GRAIN_DETUNE].getValue(), drum->params[XFXSamplerModule::GRAIN_SPRAY].getValue());
+		fails += samplerFail(oldB == 0, "drum restart has no grains left from the previous note");
+		fails += samplerFail(posB / (double)dN < 0.05, "drum restart reads the start, not the tail");
+		fails += samplerFail(second < first * 1.35f + 0.08f, "drum restart stays near the first note");
+		drum->params[XFXSamplerModule::PLAY_MODE].setValue(1.f);
+		drum->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.5f);
+		drum->resetTransport();
+		for (int c = 0; c < kSamplerVoices; c++)
+			drum->voices[c].reset();
+		drum->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		drum->process(pargs);
+		drum->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		for (int i = 0; i < 8000; i++)
+			drum->process(pargs);
+		drum->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		for (int i = 0; i < 400; i++)
+			drum->process(pargs);
+		float envNow = drum->voices[0].env;
+		int stageNow = drum->voices[0].envStage;
+		int oldMid = 0;
+		double posMid = -1.0;
+		float mid = drumNote(&oldMid, &posMid);
+		std::printf("drum release restart rms %.3f (first %.3f) env %.3f stage %d old %d pos %.3f\n", mid, first, envNow, stageNow, oldMid, posMid / (double)dN);
+		fails += samplerFail(stageNow == 3 && envNow > 0.05f, "retrigger happens during the release");
+		fails += samplerFail(oldMid == 0, "release retrigger clears the grain pool");
+		fails += samplerFail(posMid / (double)dN < 0.05, "release retrigger reads the start, not the tail");
+		fails += samplerFail(mid < first * 1.35f + 0.08f, "release retrigger does not burst");
+		delete drum;
+	}
+	{
+		auto windowHz = [&](XFXSamplerModule* m, int n) {
+			double sum = 0.0;
+			int cycles = 0;
+			float prev = 0.f;
+			double prevT = -1.0;
+			for (int i = 0; i < n; i++) {
+				m->process(pargs);
+				float y = m->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+				if (i > 0 && prev <= 0.f && y > 0.f) {
+					float den = y - prev;
+					double t = (double)(i - 1) + (den != 0.f ? (double)(-prev / den) : 0.0);
+					if (prevT >= 0.0) {
+						sum += t - prevT;
+						cycles++;
+					}
+					prevT = t;
+				}
+				prev = y;
+			}
+			return cycles > 4 ? (float)(48000.0 / (sum / (double)cycles)) : 0.f;
+		};
+		const int toneN = 48000;
+		for (int pass = 0; pass < 2; pass++) {
+			XFXSamplerModule* tone = new XFXSamplerModule;
+			tone->params[XFXSamplerModule::PLAY_ENGINE].setValue(3.f);
+			tone->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+			tone->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+			tone->params[XFXSamplerModule::PLAY_PITCH].setValue(0.f);
+			tone->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+			if (pass == 1) {
+				tone->params[XFXSamplerModule::GRAIN_SPRAY].setValue(0.f);
+				tone->params[XFXSamplerModule::GRAIN_DETUNE].setValue(0.f);
+			}
+			tone->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+			for (int i = 0; i < toneN; i++) {
+				float a = 0.5f * std::sin(2.f * 3.14159265f * 220.f * (float)i / 48000.f);
+				float b = 0.5f * std::sin(2.f * 3.14159265f * 660.f * (float)i / 48000.f);
+				tone->store.write(0, i, a, a);
+				tone->store.write(1, i, b, b);
+			}
+			tone->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+			for (int i = 0; i < 2000; i++)
+				tone->process(pargs);
+			float lo = 1e9f;
+			float hi = 0.f;
+			double acc = 0.0;
+			int windows = 8;
+			for (int w = 0; w < windows; w++) {
+				float hz = windowHz(tone, 4800);
+				if (hz < lo)
+					lo = hz;
+				if (hz > hi)
+					hi = hz;
+				acc += hz;
+			}
+			float mean = (float)(acc / (double)windows);
+			std::printf("granular default tone pass %d before %.2f Hz windows %.2f..%.2f spray %.2f detune %.2f\n", pass, mean, lo, hi, tone->params[XFXSamplerModule::GRAIN_SPRAY].getValue(), tone->params[XFXSamplerModule::GRAIN_DETUNE].getValue());
+			if (pass == 0)
+				fails += samplerFail(tone->params[XFXSamplerModule::GRAIN_DETUNE].getValue() == 0.f, "granular detune defaults to 0");
+			tone->params[XFXSamplerModule::FN_SWAP].setValue(1.f);
+			for (int i = 0; i < toneN + 2000 && tone->store.active == 0; i++)
+				tone->process(pargs);
+			for (int i = 0; i < 8000; i++)
+				tone->process(pargs);
+			tone->params[XFXSamplerModule::FN_SWAP].setValue(1.f);
+			for (int i = 0; i < toneN + 2000 && tone->store.active == 1; i++)
+				tone->process(pargs);
+			for (int i = 0; i < 2400; i++)
+				tone->process(pargs);
+			lo = 1e9f;
+			hi = 0.f;
+			acc = 0.0;
+			windows = 5;
+			for (int w = 0; w < windows; w++) {
+				float hz = windowHz(tone, 4800);
+				if (hz < lo)
+					lo = hz;
+				if (hz > hi)
+					hi = hz;
+				acc += hz;
+			}
+			float back = (float)(acc / (double)windows);
+			std::printf("granular default tone pass %d after swap %.2f Hz windows %.2f..%.2f active %d\n", pass, back, lo, hi, tone->store.active);
+			if (pass == 1) {
+				fails += samplerFail(std::fabs(mean - 220.f) < 1.f && std::fabs(back - 220.f) < 1.f, "granular without spray stays on 220 Hz");
+			}
+			delete tone;
+		}
 	}
 	{
 		XFXSamplerModule* gr = new XFXSamplerModule;
