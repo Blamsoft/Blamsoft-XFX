@@ -1353,9 +1353,6 @@ struct XFXSamplerModule : Module {
 			params[FN_SWAP].setValue(0.f);
 			len = store.length(store.active);
 		}
-		if (wrapped && !didSwap && swapLeft == 0)
-			armSeam(32);
-
 		float speed = params[PLAY_SPEED].getValue() + cvOffset(PLAY_SPEED, 4.f);
 		if (std::fabs(speed - 1.f) < 0.02f)
 			speed = 1.f;
@@ -4008,7 +4005,9 @@ int samplerCheckAll(const char* pluginDir) {
 		auto centsOf = [](float hz, float expect) {
 			return (float)(1200.0 * std::log(std::max(hz, 1e-6f) / expect) / std::log(2.0));
 		};
-		auto checkTone = [&](int engine, float semis, float speed, const char* name) {
+		const int nTone = 24576;
+		const int skipTone = 1024;
+		auto renderTone = [&](int engine, float semis, float speed, std::vector<float>& y) {
 			lv->resetTransport();
 			for (int c = 0; c < kSamplerVoices; c++)
 				lv->voices[c].reset();
@@ -4018,14 +4017,18 @@ int samplerCheckAll(const char* pluginDir) {
 			lv->params[XFXSamplerModule::PLAY_SPEED].setValue(speed);
 			lv->params[XFXSamplerModule::GRAIN_BLUR].setValue(0.f);
 			lv->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
-			const int n = 16384;
-			const int skip = 2048;
-			std::vector<float> y(n);
-			for (int i = 0; i < n; i++) {
+			y.assign(nTone, 0.f);
+			for (int i = 0; i < nTone; i++) {
 				lv->process(pargs);
 				y[i] = lv->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
 			}
-			float expectHz = 440.f * std::pow(2.f, (engine == 2 ? 0.f : semis) / 12.f);
+		};
+		auto checkTone = [&](int engine, float semis, float speed, float f0, const char* name) {
+			std::vector<float> y;
+			renderTone(engine, semis, speed, y);
+			const int n = nTone;
+			const int skip = skipTone;
+			float expectHz = f0 * std::pow(2.f, (engine == 2 ? 0.f : semis) / 12.f);
 			std::vector<float> cycleCents;
 			double sumPeriod = 0.0;
 			double prevT = -1.0;
@@ -4125,7 +4128,7 @@ int samplerCheckAll(const char* pluginDir) {
 					int center = (int)(h * fundBin + 0.5);
 					if (center >= fftN / 2)
 						break;
-					if (std::abs(bin - center) <= 4) {
+					if (std::abs(bin - center) <= 5) {
 						harmonic = true;
 						break;
 					}
@@ -4140,31 +4143,73 @@ int samplerCheckAll(const char* pluginDir) {
 			}
 			float sideDb = fundMag > 0.0 ? (float)(20.0 * std::log10(std::max(otherMag, 1e-12) / fundMag)) : 0.f;
 			float otherHz = 48000.f * (float)otherBin / (float)fftN;
-			std::printf("%s %.2f Hz mean %+.2f cents, p95 %.1f cents, step %.3f (limit %.3f), sideband %.1f dB at %.0f Hz\n",
-				name, meanHz, meanCents, p95, maxStep, 2.f * cleanStep, sideDb, otherHz);
-			char msg[120];
+			float sideLimit = (engine == 1 && std::fabs(semis + 24.f) < 0.1f) ? -30.f : -40.f;
+			const int envWin = 4800;
+			float envLo = 1e9f;
+			float envHi = 0.f;
+			for (int s0 = skip; s0 + envWin <= n; s0 += envWin / 2) {
+				double acc = 0.0;
+				for (int i = 0; i < envWin; i++)
+					acc += (double)y[s0 + i] * y[s0 + i];
+				float r = (float)std::sqrt(acc / (double)envWin);
+				if (r < envLo)
+					envLo = r;
+				if (r > envHi)
+					envHi = r;
+			}
+			float ripple = (envLo > 1e-8f) ? (float)(20.0 * std::log10(envHi / envLo)) : 99.f;
+			std::printf("%s f0 %.0f %.2f Hz mean %+.2f cents, p95 %.1f cents, step %.3f/%.3f, side %.1f dB at %.0f Hz, ripple %.2f dB\n",
+				name, f0, meanHz, meanCents, p95, maxStep, 2.f * cleanStep, sideDb, otherHz, ripple);
+			char msg[140];
 			std::snprintf(msg, sizeof msg, "%s mean pitch within 5 cents", name);
 			fails += samplerFail(std::fabs(meanCents) <= 5.f, msg);
 			std::snprintf(msg, sizeof msg, "%s 95th percentile cycle within 30 cents", name);
 			fails += samplerFail(p95 <= 30.f, msg);
 			std::snprintf(msg, sizeof msg, "%s sample step stays near the sine", name);
 			fails += samplerFail(cleanStep > 0.f && maxStep <= 2.f * cleanStep, msg);
-			std::snprintf(msg, sizeof msg, "%s sidebands stay 30 dB down", name);
-			fails += samplerFail(sideDb <= -30.f, msg);
+			std::snprintf(msg, sizeof msg, "%s sidebands stay %.0f dB down", name, -sideLimit);
+			fails += samplerFail(sideDb <= sideLimit, msg);
+			std::snprintf(msg, sizeof msg, "%s RMS envelope ripple under 1 dB", name);
+			fails += samplerFail(ripple < 1.f, msg);
 		};
-		const float semis[] = {12.f, -12.f, 24.f, -24.f};
-		for (float s : semis) {
-			char name[64];
-			std::snprintf(name, sizeof name, "resample %+.0f", s);
-			checkTone(1, s, 1.f, name);
-		}
-		const float speeds[] = {0.5f, 2.f};
-		for (float sp : speeds) {
-			char name[64];
-			std::snprintf(name, sizeof name, "stretch %.1fx", sp);
-			checkTone(2, 0.f, sp, name);
+		const float toneHz[] = {110.f, 220.f, 440.f, 880.f};
+		const int nSineLoop = 4800;
+		for (float f0 : toneHz) {
+			for (int i = 0; i < nSineLoop; i++) {
+				float s = 0.5f * std::sin(2.f * 3.14159265f * f0 * (float)i / 48000.f);
+				lv->store.write(0, i, s, s);
+			}
+			std::vector<float> off, resampled, stretched;
+			renderTone(0, 0.f, 1.f, off);
+			renderTone(1, 0.f, 1.f, resampled);
+			renderTone(2, 0.f, 1.f, stretched);
+			float diffR = 0.f;
+			float diffS = 0.f;
+			for (int i = 0; i < nTone; i++) {
+				diffR = std::max(diffR, std::fabs(resampled[i] - off[i]));
+				diffS = std::max(diffS, std::fabs(stretched[i] - off[i]));
+			}
+			std::printf("unity f0 %.0f resample-off %.3e stretch-off %.3e\n", f0, diffR, diffS);
+			char msg[80];
+			std::snprintf(msg, sizeof msg, "resample unity matches OFF at %.0f Hz", f0);
+			fails += samplerFail(diffR < 1e-4f, msg);
+			std::snprintf(msg, sizeof msg, "stretch 1x matches OFF at %.0f Hz", f0);
+			fails += samplerFail(diffS < 1e-4f, msg);
+			const float semis[] = {0.f, 12.f, -12.f, 24.f, -24.f};
+			for (float s : semis) {
+				char name[64];
+				std::snprintf(name, sizeof name, "resample %+.0f", s);
+				checkTone(1, s, 1.f, f0, name);
+			}
+			const float speeds[] = {0.5f, 1.f, 2.f};
+			for (float sp : speeds) {
+				char name[64];
+				std::snprintf(name, sizeof name, "stretch %.1fx", sp);
+				checkTone(2, 0.f, sp, f0, name);
+			}
 		}
 		lv->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+		lv->params[XFXSamplerModule::PLAY_PITCH].setValue(0.f);
 		delete lv;
 	}
 	{

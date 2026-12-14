@@ -76,6 +76,8 @@ void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse) {
 	voice.stretchAge = 0;
 	voice.stretchHasPrev = 0;
 	voice.stretchDry = 1;
+	voice.stretchFrame = 1024;
+	voice.stretchHop = 512;
 	voice.grainTimer = 1000000;
 	voice.grainScanPos = start;
 	voice.blurDryE = 0.f;
@@ -141,27 +143,33 @@ static void renderTape(SamplerVoice& voice, SamplerStore& store, int buffer, int
 	outR = out[1];
 }
 
-// Periodic Hann. At a hop of half the frame, hann(i) + hann(i + hop) is 1,
-// so two overlapped grains sum to a constant and need no extra gain.
-static float olaHann(int i) {
-	return 0.5f - 0.5f * cosf(2.f * kPi * (float)i / (float)kStretchFrame);
+// Periodic Hann over `frame` samples. With a hop of half that length,
+// hann(i) + hann(i + hop) is exactly 1.
+static float olaHann(int i, int frame) {
+	return 0.5f - 0.5f * cosf(2.f * kPi * (float)i / (float)frame);
 }
 
-// Each grain is read at the musical pitch spacing, so the tone inside it is
-// that ratio. SPEED only advances the nominal hop, which sets the length.
-// The next grain is slid by a fraction of a cycle, within a fixed tolerance
-// of that hop, until its first half matches the previous grain's second half.
-// A Hann overlap-add of those two copies is the same waveform, so the join
-// does not click and does not move the pitch. The first hop of a note has no
-// previous grain: it plays the slice start at full level, which is what a
-// seek is for.
+// Pitch ratios under 0.5 make the output period longer than a 1024-sample
+// grain, so the overlap cannot see a whole cycle. Those notes use 2048.
+static int stretchFrameFor(float pitch) {
+	return pitch < 0.5f ? 2048 : 1024;
+}
+
+// Each grain is read at the musical pitch spacing. SPEED only advances the
+// nominal hop, which sets the length. The next grain is placed where a
+// normalized correlation says its first half continues the previous grain
+// at that same spacing. When pitch and speed match, that place is exactly
+// the nominal hop, and the overlap-add is the signal a tape read would
+// produce. The first hop of a note has nothing to overlap, so it plays the
+// slice start at full level.
 static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR) {
 	if (length < 2) {
 		outL = 0.f;
 		outR = 0.f;
 		return;
 	}
-	if (voice.stretchAge <= 0 || voice.stretchAge >= kStretchHop) {
+	int playHop = voice.stretchHop > 1 ? voice.stretchHop : 512;
+	if (voice.stretchAge <= 0 || voice.stretchAge >= playHop) {
 		float pitch = render.pitchRatio;
 		if (pitch < 0.f)
 			pitch = -pitch;
@@ -176,69 +184,91 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 			voice.analysis += len;
 		double nominal = voice.analysis;
 		double step = (double)pitch * dir;
+		int frame = stretchFrameFor(pitch);
+		int hop = frame / 2;
+		int prevHop = voice.stretchHop;
+		int prevFrame = voice.stretchFrame;
 		double frameStart = nominal;
-		const int radius = 200;
-		if (voice.stretchHasPrev) {
-			memcpy(voice.prevL, voice.stretchL, sizeof(float) * kStretchFrame);
-			memcpy(voice.prevR, voice.stretchR, sizeof(float) * kStretchFrame);
+		bool continuous = fabs((double)pitch - speed) < 1e-4;
+		bool canOverlap = voice.stretchHasPrev && prevHop == hop && prevFrame == frame;
+		if (canOverlap) {
+			memcpy(voice.prevL, voice.stretchL, sizeof(float) * (size_t)prevFrame);
+			memcpy(voice.prevR, voice.stretchR, sizeof(float) * (size_t)prevFrame);
 			voice.stretchPrevOrigin = voice.stretchOrigin;
+		}
+		if (canOverlap && continuous) {
+			frameStart = nominal;
+			voice.stretchDry = 0;
+		}
+		else if (canOverlap) {
+			float host = render.sampleRate > 1000.f ? render.sampleRate : 48000.f;
+			int tenMs = (int)(0.010f * host + 0.5f);
+			if (tenMs < 64)
+				tenMs = 64;
+			int radius = (int)((float)tenMs / pitch + 0.5f);
+			if (radius < tenMs)
+				radius = tenMs;
+			if (radius > 4096)
+				radius = 4096;
+			int stride = radius > 512 ? 4 : 1;
 			double best = -1e300;
 			double bestD = 0.0;
-			for (int d = -radius; d <= radius; d++) {
-				double corr = 0.0;
-				double at = nominal + (double)d;
-				for (int k = 0; k < kStretchHop; k++) {
-					float sl, sr;
-					readWrapped(store, buffer, origin, length, at + (double)k * step, render.interp, sl, sr);
-					corr += (double)sl * voice.prevL[kStretchHop + k] + (double)sr * voice.prevR[kStretchHop + k];
-				}
-				// Keep the closest offset when two cycles match equally, so a
-				// unity hop stays on the nominal position.
-				bool closer = corr >= best && fabs((double)d) < fabs(bestD);
-				if (corr > best || closer) {
-					best = corr;
-					bestD = (double)d;
+			for (int pass = 0; pass < 2; pass++) {
+				int d0 = pass == 0 ? -radius : (int)bestD - stride;
+				int d1 = pass == 0 ? radius : (int)bestD + stride;
+				int stepD = pass == 0 ? stride : 1;
+				if (d0 < -radius)
+					d0 = -radius;
+				if (d1 > radius)
+					d1 = radius;
+				for (int d = d0; d <= d1; d += stepD) {
+					double corr = 0.0;
+					double eCand = 0.0;
+					double eTgt = 0.0;
+					double at = nominal + (double)d;
+					for (int k = 0; k < hop; k++) {
+						float sl, sr;
+						// Candidate and target are both the pitch-ratio read.
+						// The target is the previous grain's second half, which
+						// is where this grain's first half will be mixed in.
+						readWrapped(store, buffer, origin, length, at + (double)k * step, render.interp, sl, sr);
+						float tl = voice.prevL[hop + k];
+						float tr = voice.prevR[hop + k];
+						corr += (double)sl * tl + (double)sr * tr;
+						eCand += (double)sl * sl + (double)sr * sr;
+						eTgt += (double)tl * tl + (double)tr * tr;
+					}
+					double ncc = corr / sqrt(eCand * eTgt + 1e-20);
+					bool closer = ncc >= best && fabs((double)d) < fabs(bestD);
+					if (ncc > best || closer) {
+						best = ncc;
+						bestD = (double)d;
+					}
 				}
 			}
-			auto corrAt = [&](double d) -> double {
-				double corr = 0.0;
-				double at = nominal + d;
-				for (int k = 0; k < kStretchHop; k++) {
-					float sl, sr;
-					readWrapped(store, buffer, origin, length, at + (double)k * step, render.interp, sl, sr);
-					corr += (double)sl * voice.prevL[kStretchHop + k] + (double)sr * voice.prevR[kStretchHop + k];
-				}
-				return corr;
-			};
-			double c0 = corrAt(bestD - 1.0);
-			double c1 = best;
-			double c2 = corrAt(bestD + 1.0);
-			double denom = c0 - 2.0 * c1 + c2;
-			double delta = 0.0;
-			if (fabs(denom) > 1e-12)
-				delta = 0.5 * (c0 - c2) / denom;
-			if (delta > 1.0)
-				delta = 1.0;
-			if (delta < -1.0)
-				delta = -1.0;
-			frameStart = nominal + bestD + delta;
+			frameStart = nominal + bestD;
 			voice.stretchDry = 0;
 		}
 		else {
 			voice.stretchDry = 1;
 		}
-		for (int i = 0; i < kStretchFrame; i++) {
+		for (int i = 0; i < frame; i++) {
 			float l, r;
 			readWrapped(store, buffer, origin, length, frameStart + (double)i * step, render.interp, l, r);
 			voice.stretchL[i] = l;
 			voice.stretchR[i] = r;
 		}
 		voice.stretchOrigin = frameStart;
-		voice.analysis = nominal + (double)kStretchHop * speed * dir;
+		voice.stretchFrame = frame;
+		voice.stretchHop = hop;
+		voice.analysis = nominal + (double)hop * speed * dir;
 		voice.stretchHasPrev = 1;
 		voice.stretchAge = 0;
+		playHop = hop;
 	}
 	int age = voice.stretchAge;
+	int hop = voice.stretchHop > 1 ? voice.stretchHop : playHop;
+	int frame = voice.stretchFrame > 1 ? voice.stretchFrame : hop * 2;
 	double dirNow = render.timeRate < 0.f ? -1.0 : 1.0;
 	float pitchNow = render.pitchRatio;
 	if (pitchNow < 0.f)
@@ -253,9 +283,11 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 		voice.readPos = voice.stretchOrigin + (double)age * stepNow;
 	}
 	else {
-		int tail = kStretchHop + age;
-		float rise = olaHann(age);
-		float fall = olaHann(tail);
+		int tail = hop + age;
+		if (tail >= frame)
+			tail = frame - 1;
+		float rise = olaHann(age, frame);
+		float fall = olaHann(tail, frame);
 		float sum = rise + fall;
 		if (sum < 1e-5f)
 			sum = 1.f;

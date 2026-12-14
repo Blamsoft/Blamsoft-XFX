@@ -12,8 +12,8 @@
 static const int kSamplerVoices = 16;
 static const int kSamplerZones = 16;
 static const int kSamplerGrains = 16;
-static const int kStretchFrame = 1024;
-static const int kStretchHop = 512;
+static const int kStretchFrame = 2048;
+static const int kStretchHop = 1024;
 static const int kBlurSize = 512;
 static const int kTargetRedo = 64;
 static const int kTargetDivide = 65;
@@ -48,6 +48,8 @@ struct SamplerVoice {
 	// has a real previous frame to fade from.
 	int stretchHasPrev;
 	int stretchDry;
+	int stretchFrame;
+	int stretchHop;
 	int seek;
 	float stretchL[kStretchFrame];
 	float stretchR[kStretchFrame];
@@ -104,6 +106,8 @@ struct SamplerVoice {
 		stretchAge = 0;
 		stretchHasPrev = 0;
 		stretchDry = 1;
+		stretchFrame = 1024;
+		stretchHop = 512;
 		seek = 0;
 		grainTimer = 0;
 		grainScanPos = 0.0;
