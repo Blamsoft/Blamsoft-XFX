@@ -20,12 +20,13 @@
 #define my_fabs(a) (((a) < 0) ? -(a) : (a))
 
 float delay_feedback_saturate(float x) {
-	// Match value and slope of y = x at ±2, then bend toward ±3.
-	if (x > 2.f)
-		return 3.f - expf(2.f - x);
-	if (x < -2.f)
-		return -3.f + expf(2.f + x);
-	return x;
+	const float k = 1.6f;
+	const float c = 2.0f;
+	float ax = x < 0.f ? -x : x;
+	if (ax <= k)
+		return x;
+	float y = k + (c - k) * (1.f - expf(-(ax - k) / (c - k)));
+	return x < 0.f ? -y : y;
 } 
 
 delay_t::delay_t(data_t const *const properties_init, routing_t *const routing_init) : properties(properties_init), routing(routing_init) {

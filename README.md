@@ -1,6 +1,6 @@
 # Blamsoft XFX: XFX Chain
 
-Blamsoft XFX is Blamsoft's free, open-source plugin that will hold future free modules. XFX Chain 2.0.4 is a 21 HP tabbed multi-effect for VCV Rack 2. Seven effects — compressor, EQ, chorus, phaser, distortion, delay, and reverb — share one panel. The tab row shows one effect's knobs at a time. The CHAIN display bypasses an effect on click and reorders the chain on drag. The ENABLE switch bypasses the whole chain. Sidechain, clock sync, and three assignable CV inputs stay on the panel.
+Blamsoft XFX is Blamsoft's free, open-source plugin that will hold future free modules. XFX Chain 2.0.5 is a 21 HP tabbed multi-effect for VCV Rack 2. Seven effects — compressor, EQ, chorus, phaser, distortion, delay, and reverb — share one panel. The tab row shows one effect's knobs at a time. The CHAIN display bypasses an effect on click and reorders the chain on drag. The ENABLE switch bypasses the whole chain. Sidechain, clock sync, and three assignable CV inputs stay on the panel.
 
 Product page: https://blamsoft.com/vcv-rack/xfx-chain/
 
@@ -11,6 +11,10 @@ The effect code is Blamsoft's own, brought over from Expanse (compressor, EQ, ph
 Poly cables on IN L, IN R, SIDE, and the CV inputs are summed to one channel; the module is not polyphonic.
 
 ## Changelog
+
+### 2.0.5
+
+Chorus spread no longer feeds the anti-phase highpass into both channels when Spread is at 0, so a mono sum keeps its level above 500 Hz. The chorus delay read is a 4-point Hermite interpolator. Delay feedback, and the sample written back into the chorus, use a soft knee that is linear through ±8 V and bends toward ±10 V, so a loop above 100% feedback no longer climbs to the old 15 V ceiling. The beat clock advances by the host sample time while ENABLE is off, including above 48 kHz. Initialize snaps the ENABLE crossfade to on with the switch.
 
 ### 2.0.4
 

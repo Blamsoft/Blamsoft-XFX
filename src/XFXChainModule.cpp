@@ -421,6 +421,11 @@ struct XFXChainModule : Module {
 		oversample = 0;
 		setDefaultChain();
 		refreshCvPorts();
+		// Initialize restores the ENABLE param to on. The crossfade has to
+		// follow it, or a finished bypass fade stays at dry after reset.
+		if (!(APP && APP->engine))
+			params[ENABLE_PARAM].setValue(paramQuantities[ENABLE_PARAM]->defaultValue);
+		enableMix = params[ENABLE_PARAM].getValue() > 0.5f ? 1.f : 0.f;
 	}
 
 	void onSampleRateChange() override {
@@ -665,9 +670,6 @@ struct XFXChainModule : Module {
 	}
 
 	void dspSample(float inL, float inR, float side, float& outL, float& outR) {
-		props.play_pos += kPlayPosUnitsPerBeat * ((double)props.tempo / 60.0) / (double)INTERNAL_SAMPLE_RATE;
-		if (props.play_pos > kPlayPosUnitsPerBeat * kPlayPosWrapBeats)
-			props.play_pos -= kPlayPosUnitsPerBeat * kPlayPosWrapBeats;
 		props.tick(64);
 		float4x32 in = {inL, inR, 0.f, 0.f};
 		float4x32 sc = {side, side, 0.f, 0.f};
@@ -681,8 +683,8 @@ struct XFXChainModule : Module {
 	// a constant-power law would bump the level while they still agree.
 	static constexpr float kEnableFadeSeconds = 0.015f;
 
-	void advancePlayPos() {
-		props.play_pos += kPlayPosUnitsPerBeat * ((double)props.tempo / 60.0) / (double)INTERNAL_SAMPLE_RATE;
+	void advancePlayPos(double sampleTime) {
+		props.play_pos += kPlayPosUnitsPerBeat * ((double)props.tempo / 60.0) * sampleTime;
 		if (props.play_pos > kPlayPosUnitsPerBeat * kPlayPosWrapBeats)
 			props.play_pos -= kPlayPosUnitsPerBeat * kPlayPosWrapBeats;
 	}
@@ -700,6 +702,9 @@ struct XFXChainModule : Module {
 		float dt = args.sampleRate >= 1.f ? args.sampleTime : (1.f / (float)host);
 		stepClock(dt);
 		pullParams();
+		// One host sample, enabled or bypassed. Above 48 kHz the effect engine
+		// still runs at 48 kHz, but the beat must not inherit that clock.
+		advancePlayPos((double)dt);
 
 		bool inLCon = inputs[IN_L_INPUT].isConnected();
 		bool inRCon = inputs[IN_R_INPUT].isConnected();
@@ -723,7 +728,6 @@ struct XFXChainModule : Module {
 			enableMix = std::max(target, enableMix - step);
 
 		if (enableMix <= 0.f) {
-			advancePlayPos();
 			processBypass(args);
 			return;
 		}
@@ -1952,7 +1956,7 @@ int chainCheckPlayPos() {
 	fails += chainWidgetFail(std::fabs(beats - 260.0) < 1e-3, "play_pos matches elapsed beats");
 
 	// Cross the wrap in a handful of samples. 3360 beats, not 256, lands back near zero.
-	const double step = kPlayPosUnitsPerBeat * (120.0 / 60.0) / 48000.0;
+	const double step = kPlayPosUnitsPerBeat * (120.0 / 60.0) * (double)args.sampleTime;
 	m->props.play_pos = kPlayPosUnitsPerBeat * kPlayPosWrapBeats - 0.1;
 	prev = m->props.play_pos;
 	wraps = 0;
@@ -1968,6 +1972,45 @@ int chainCheckPlayPos() {
 	delete m;
 	if (!fails) std::printf("play_pos ok (%.6f beats, wrap at %.0f)\n", beats, kPlayPosWrapBeats);
 	else std::printf("play_pos beats %.6f wraps %d pos %.6f\n", beats, wraps, prev);
+	return fails;
+}
+
+// Bypass for 60 s above 48 kHz, then enable. Beat phase matches an always-on run.
+int chainCheckBypassBeat() {
+	int fails = 0;
+	const float rates[] = {96000.f, 192000.f};
+	for (float sr : rates) {
+		auto run = [&](bool bypass) {
+			XFXChainModule* m = new XFXChainModule;
+			for (int i = 0; i < 7; i++) m->enabled[i] = 0;
+			m->publishChain();
+			m->params[XFXChainModule::ENABLE_PARAM].setValue(bypass ? 0.f : 1.f);
+			m->enableMix = bypass ? 0.f : 1.f;
+			m->inputs[XFXChainModule::SYNC_INPUT].channels = 1;
+			Module::ProcessArgs args;
+			args.sampleRate = sr;
+			args.sampleTime = 1.f / sr;
+			const int total = (int)(sr * 60.f);
+			const int period = (int)(sr * 0.5f);
+			for (int i = 0; i < total; i++) {
+				if (bypass && i + 1 == total)
+					m->params[XFXChainModule::ENABLE_PARAM].setValue(1.f);
+				float clock = ((i % period) < period / 2) ? 10.f : 0.f;
+				m->inputs[XFXChainModule::SYNC_INPUT].setVoltage(clock);
+				m->process(args);
+			}
+			double pos = m->props.play_pos;
+			delete m;
+			return pos;
+		};
+		double enabled = run(false);
+		double skipped = run(true);
+		double sample = kPlayPosUnitsPerBeat * (120.0 / 60.0) * (1.0 / (double)sr);
+		double err = std::fabs(enabled - skipped);
+		double samples = sample > 0.0 ? err / sample : 1e9;
+		std::printf("bypass beat %.0f kHz err %.3f samples (pos %.6f vs %.6f)\n", sr / 1000.f, samples, enabled, skipped);
+		fails += chainWidgetFail(samples < 1.0, "bypassed beat phase matches the enabled clock");
+	}
 	return fails;
 }
 
@@ -2080,6 +2123,15 @@ int chainCheckEnable() {
 	std::printf("enable fade step %.4f steady %.4f dry at %d samples\n", fadeStep, steady, untilDry);
 	fails += chainWidgetFail(fadeStep < steady + 0.05f, "enable crossfade has no click");
 	fails += chainWidgetFail(untilDry > 200 && untilDry < 800, "enable crossfade lasts about 15 ms");
+	fails += chainWidgetFail(m->enableMix <= 0.f, "enable fade reaches bypass");
+	m->onReset({});
+	fails += chainWidgetFail(m->params[XFXChainModule::ENABLE_PARAM].getValue() > 0.5f, "initialize restores ENABLE");
+	fails += chainWidgetFail(m->enableMix == 1.f, "initialize snaps the enable crossfade on");
+	m->inputs[XFXChainModule::IN_L_INPUT].setVoltage(0.8f, 0);
+	m->process(args);
+	float after = m->outputs[XFXChainModule::OUT_L_OUTPUT].getVoltage();
+	fails += chainWidgetFail(std::fabs(after - 0.8f) > 0.05f, "initialize output is fully enabled");
+	std::printf("enable reset mix %.3f out %.3f\n", m->enableMix, after);
 	delete m;
 	if (!fails) std::printf("enable crossfade ok\n");
 	return fails;

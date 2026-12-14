@@ -10,8 +10,9 @@ inline int delayRevFadeSamples() {
 	return n;
 }
 
-// Feedback-loop saturator. Identity through ±2 (10 V), then a C1 exponential knee
-// toward ±3 (15 V). Levels inside ±2 never touch a transcendental.
+// Feedback-loop saturator. Identity through ±1.6 (8 V). Above that, an odd
+// soft knee k + (c-k)*(1-exp(-(x-k)/(c-k))) with k = 1.6 and c = 2.0 (10 V),
+// matching value and slope at the knee. Levels inside ±1.6 never touch a transcendental.
 float delay_feedback_saturate(float x);
 
 class delay_t {
