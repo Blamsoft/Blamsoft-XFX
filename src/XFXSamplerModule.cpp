@@ -478,12 +478,13 @@ struct XFXSamplerModule : Module {
 		stepped(LOOP_REC_MODE, 0.f, 2.f, 0.f, "Loop - Record Mode");
 
 		configParam(PLAY_SPEED, -2.f, 2.f, 1.f, "Play - Speed", "x");
+		paramQuantities[PLAY_SPEED]->description = "In OFF, Speed is varispeed: pitch and time change together. In RESAMPLE and STRETCH, Speed sets time only.";
 		configParam(PLAY_PITCH, -24.f, 24.f, 0.f, "Play - Pitch", " semitones");
 		lin(PLAY_START, 0.f, "Play - Start", "%", 0.f, 100.f);
 		lin(PLAY_LENGTH, 1.f, "Play - Length", "%", 0.f, 100.f);
 		lin(PLAY_GLIDE, 0.f, "Play - Glide", "", 0.f, 1.f);
 		configSwitch(PLAY_ENGINE, 0.f, 3.f, 0.f, "Engine", {"OFF", "RESAMPLE", "STRETCH", "GRANULAR"});
-		paramQuantities[PLAY_ENGINE]->description = "OFF plays at the V/Oct pitch, the same ratio as RESAMPLE, and Speed does not varispeed it. RESAMPLE changes pitch without changing length. STRETCH changes speed without changing pitch. GRANULAR plays grains.";
+		paramQuantities[PLAY_ENGINE]->description = "OFF is varispeed: Speed changes pitch and time together. RESAMPLE changes pitch without changing length, and Speed sets time only. STRETCH changes speed without changing pitch. GRANULAR plays grains.";
 		stepped(PLAY_SLICES, 0.f, 63.f, 0.f, "Play - Slices");
 		stepped(PLAY_SLICE, 0.f, 63.f, 0.f, "Play - Slice");
 		stepped(PLAY_DIRECTION, 0.f, 2.f, 0.f, "Play - Direction");
@@ -1954,15 +1955,14 @@ struct XFXSamplerModule : Module {
 				glidePitch[c] = ratio;
 			float musical = glidePitch[c];
 			float pitched = musical < 0.001f ? 0.001f : musical;
-			float dir = speed < 0.f ? -1.f : 1.f;
 			SamplerRender render;
 			render.engine = engine;
-			// OFF used to multiply Speed into the read, so an unpatched V/Oct
-			// still played flat whenever Speed was not 1. RESAMPLE keeps Speed
-			// as time and the musical ratio as pitch. OFF now uses that ratio.
+			// OFF is tape: the read rate is Speed times the musical ratio, so
+			// pitch and time move together. RESAMPLE and STRETCH keep Speed as
+			// time and the musical ratio as pitch.
 			if (engine == 0) {
-				render.timeRate = std::fabs(speed) < 1e-4f ? 0.f : dir * pitched;
-				render.pitchRatio = 1.f;
+				render.timeRate = usedSpeed;
+				render.pitchRatio = ratio;
 			}
 			else if (engine == 1) {
 				render.timeRate = speed;
@@ -2051,7 +2051,7 @@ struct XFXSamplerModule : Module {
 				seamPhase[c] += (double)speed;
 			}
 			if (playMode != kModeLoop && voices[c].envStage != 0 && win >= 2) {
-				float step = engine == 0 ? pitched : (engine == 1 ? std::fabs(speed) : std::fabs(usedSpeed));
+				float step = engine == 0 ? std::fabs(usedRate) : (engine == 1 ? std::fabs(speed) : std::fabs(usedSpeed));
 				if (step < 1e-4f)
 					step = 1e-4f;
 				voices[c].played += (double)step;
@@ -3954,7 +3954,8 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(engineQ && engineQ->name == "Engine", "engine name");
 		fails += samplerFail(engineSwitch && engineSwitch->labels.size() == 4, "engine has four labels");
 		fails += samplerFail(engineSwitch && engineSwitch->labels[0] == "OFF" && engineSwitch->labels[1] == "RESAMPLE" && engineSwitch->labels[2] == "STRETCH" && engineSwitch->labels[3] == "GRANULAR", "engine labels are OFF, RESAMPLE, STRETCH, and GRANULAR");
-		fails += samplerFail(engineQ && engineQ->description.find("same ratio as RESAMPLE") != std::string::npos && engineQ->description.find("RESAMPLE changes pitch") != std::string::npos, "engine description explains the four settings");
+		fails += samplerFail(engineQ && engineQ->description.find("OFF is varispeed") != std::string::npos && engineQ->description.find("RESAMPLE changes pitch") != std::string::npos, "engine description explains the four settings");
+		fails += samplerFail(fresh->paramQuantities[XFXSamplerModule::PLAY_SPEED]->description.find("varispeed") != std::string::npos && fresh->paramQuantities[XFXSamplerModule::PLAY_SPEED]->description.find("time only") != std::string::npos, "speed tooltip says varispeed in OFF and time only in RESAMPLE and STRETCH");
 		auto* grainSize = dynamic_cast<XFXSamplerModule::SamplerQuantity*>(fresh->paramQuantities[XFXSamplerModule::GRAIN_SIZE]);
 		fresh->params[XFXSamplerModule::GRAIN_SIZE].setValue(0.f);
 		fails += samplerFail(grainSize && std::fabs(grainSize->getDisplayValue() - 5.f) < 0.05f, "grain size starts at 5 ms");
@@ -5591,10 +5592,11 @@ int samplerCheckAll(const char* pluginDir) {
 			for (int i = 0; i < 1500; i++)
 				mod->process(pargs);
 			float hz = hzOf(mod, 0, 4000);
+			float expect = engine == 0 ? 440.f * 0.8202f : 440.f;
 			std::printf("  %s %.2f Hz\n", engName[engine], hz);
-			char msg[80];
-			std::snprintf(msg, sizeof msg, "%s at speed 0.82 stays on the recorded pitch", engName[engine]);
-			fails += samplerFail(std::fabs(hz - 440.f) / 440.f < 0.005f, msg);
+			char msg[96];
+			std::snprintf(msg, sizeof msg, "%s at speed 0.82", engName[engine]);
+			fails += samplerFail(std::fabs(hz - expect) / expect < 0.005f, msg);
 			delete mod;
 		}
 		const float volts[] = {0.f, 1.f, -1.f};
