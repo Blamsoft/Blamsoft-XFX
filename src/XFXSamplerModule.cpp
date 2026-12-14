@@ -1759,7 +1759,9 @@ struct XFXSamplerModule : Module {
 				sampleR = orr * voices[c].level * fadeOut + sampleR * fadeIn;
 				swapPhase[c] += (double)speed;
 			}
-			if (play && seamLeft > 0 && seamLen >= 2) {
+			// The seam blends the raw loop point back in. Tape is reading that
+			// point; a pitched or stretched voice is not, and the blend clicks.
+			if (engine == 0 && play && seamLeft > 0 && seamLen >= 2) {
 				double pos = seamPhase[c];
 				double slen = (double)seamLen;
 				while (pos >= slen)
@@ -4003,7 +4005,10 @@ int samplerCheckAll(const char* pluginDir) {
 		int downDur = durationOf(1, -12.f);
 		std::printf("resample duration off0 %d up12 %d down12 %d\n", offDur, upDur, downDur);
 		fails += samplerFail(std::abs(upDur - offDur) < 1024 && std::abs(downDur - offDur) < 1024, "resample duration matches unity pitch");
-		auto pitchOf = [&](int engine, float semis, float speed) {
+		auto centsOf = [](float hz, float expect) {
+			return (float)(1200.0 * std::log(std::max(hz, 1e-6f) / expect) / std::log(2.0));
+		};
+		auto checkTone = [&](int engine, float semis, float speed, const char* name) {
 			lv->resetTransport();
 			for (int c = 0; c < kSamplerVoices; c++)
 				lv->voices[c].reset();
@@ -4014,16 +4019,15 @@ int samplerCheckAll(const char* pluginDir) {
 			lv->params[XFXSamplerModule::GRAIN_BLUR].setValue(0.f);
 			lv->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
 			const int n = 16384;
-			const int skip = 4096;
+			const int skip = 2048;
 			std::vector<float> y(n);
 			for (int i = 0; i < n; i++) {
 				lv->process(pargs);
 				y[i] = lv->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
 			}
-			// Positive-going zero crossings, averaged over the cycles that agree
-			// with the median. A splice can stretch one cycle; the rest of a
-			// frame is the tone, and a lag search locks onto the splice instead.
-			std::vector<double> periods;
+			float expectHz = 440.f * std::pow(2.f, (engine == 2 ? 0.f : semis) / 12.f);
+			std::vector<float> cycleCents;
+			double sumPeriod = 0.0;
 			double prevT = -1.0;
 			for (int i = skip + 1; i < n; i++) {
 				if (y[i - 1] <= 0.f && y[i] > 0.f) {
@@ -4031,54 +4035,134 @@ int samplerCheckAll(const char* pluginDir) {
 					double t = (double)(i - 1);
 					if (den != 0.f)
 						t += (double)(-y[i - 1] / den);
-					if (prevT >= 0.0)
-						periods.push_back(t - prevT);
+					if (prevT >= 0.0) {
+						double dt = t - prevT;
+						sumPeriod += dt;
+						float hz = dt > 1.0 ? (float)(48000.0 / dt) : 0.f;
+						cycleCents.push_back(centsOf(hz, expectHz));
+					}
 					prevT = t;
 				}
 			}
-			if (periods.size() < 8)
-				return 0.f;
-			std::sort(periods.begin(), periods.end());
-			double med = periods[periods.size() / 2];
-			double sum = 0.0;
-			int kept = 0;
-			for (double dt : periods) {
-				if (dt > med * 0.98 && dt < med * 1.02) {
-					sum += dt;
-					kept++;
+			float meanHz = 0.f;
+			float meanCents = 0.f;
+			float p95 = 999.f;
+			if (cycleCents.size() >= 8 && sumPeriod > 0.0) {
+				meanHz = (float)(48000.0 / (sumPeriod / (double)cycleCents.size()));
+				meanCents = centsOf(meanHz, expectHz);
+				std::vector<float> absC = cycleCents;
+				for (size_t i = 0; i < absC.size(); i++)
+					absC[i] = std::fabs(absC[i]);
+				std::sort(absC.begin(), absC.end());
+				p95 = absC[(size_t)(0.95 * (double)(absC.size() - 1))];
+			}
+			float maxStep = 0.f;
+			for (int i = skip + 1; i < n; i++) {
+				float d = std::fabs(y[i] - y[i - 1]);
+				if (d > maxStep)
+					maxStep = d;
+			}
+			float amp = 2.5f;
+			float cleanStep = 2.f * amp * std::fabs(std::sin(3.14159265f * expectHz / 48000.f));
+			const int fftN = 8192;
+			std::vector<double> re(fftN), im(fftN);
+			for (int i = 0; i < fftN; i++) {
+				double p = (double)i / (double)fftN;
+				double w = 0.35875 - 0.48829 * std::cos(2.0 * 3.141592653589793 * p) + 0.14128 * std::cos(4.0 * 3.141592653589793 * p) - 0.01168 * std::cos(6.0 * 3.141592653589793 * p);
+				re[i] = (double)y[skip + i] * w;
+				im[i] = 0.0;
+			}
+			for (int i = 1, j = 0; i < fftN; i++) {
+				int bit = fftN >> 1;
+				for (; j & bit; bit >>= 1)
+					j ^= bit;
+				j ^= bit;
+				if (i < j) {
+					std::swap(re[i], re[j]);
+					std::swap(im[i], im[j]);
 				}
 			}
-			std::printf("  crossings %d kept %d median %.2f\n", (int)periods.size(), kept, med);
-			// A real tone has most cycles on the median. -24 only has a few
-			// dozen cycles in the window, so allow the splice to take some.
-			if (kept < 8 || kept * 5 < (int)periods.size() * 2)
-				return 0.f;
-			double period = sum / (double)kept;
-			if (period < 1.0)
-				period = med;
-			return (float)(48000.0 / period);
-		};
-		auto centsOf = [](float hz, float expect) {
-			return (float)(1200.0 * std::log(std::max(hz, 1e-6f) / expect) / std::log(2.0));
+			for (int len = 2; len <= fftN; len <<= 1) {
+				double ang = -2.0 * 3.141592653589793 / (double)len;
+				double wRe = std::cos(ang);
+				double wIm = std::sin(ang);
+				for (int i = 0; i < fftN; i += len) {
+					double curRe = 1.0;
+					double curIm = 0.0;
+					int half = len >> 1;
+					for (int k = 0; k < half; k++) {
+						int a = i + k;
+						int b = a + half;
+						double vr = re[b] * curRe - im[b] * curIm;
+						double vi = re[b] * curIm + im[b] * curRe;
+						re[b] = re[a] - vr;
+						im[b] = im[a] - vi;
+						re[a] += vr;
+						im[a] += vi;
+						double nextRe = curRe * wRe - curIm * wIm;
+						curIm = curRe * wIm + curIm * wRe;
+						curRe = nextRe;
+					}
+				}
+			}
+			auto magAt = [&](int bin) {
+				return std::sqrt(re[bin] * re[bin] + im[bin] * im[bin]);
+			};
+			int fundBin = 1;
+			double fundMag = 0.0;
+			for (int bin = 1; bin < fftN / 2; bin++) {
+				double m = magAt(bin);
+				if (m > fundMag) {
+					fundMag = m;
+					fundBin = bin;
+				}
+			}
+			double otherMag = 0.0;
+			int otherBin = 0;
+			for (int bin = 2; bin < fftN / 2; bin++) {
+				bool harmonic = false;
+				for (int h = 1; h < 24; h++) {
+					int center = (int)(h * fundBin + 0.5);
+					if (center >= fftN / 2)
+						break;
+					if (std::abs(bin - center) <= 4) {
+						harmonic = true;
+						break;
+					}
+				}
+				if (harmonic)
+					continue;
+				double m = magAt(bin);
+				if (m > otherMag) {
+					otherMag = m;
+					otherBin = bin;
+				}
+			}
+			float sideDb = fundMag > 0.0 ? (float)(20.0 * std::log10(std::max(otherMag, 1e-12) / fundMag)) : 0.f;
+			float otherHz = 48000.f * (float)otherBin / (float)fftN;
+			std::printf("%s %.2f Hz mean %+.2f cents, p95 %.1f cents, step %.3f (limit %.3f), sideband %.1f dB at %.0f Hz\n",
+				name, meanHz, meanCents, p95, maxStep, 2.f * cleanStep, sideDb, otherHz);
+			char msg[120];
+			std::snprintf(msg, sizeof msg, "%s mean pitch within 5 cents", name);
+			fails += samplerFail(std::fabs(meanCents) <= 5.f, msg);
+			std::snprintf(msg, sizeof msg, "%s 95th percentile cycle within 30 cents", name);
+			fails += samplerFail(p95 <= 30.f, msg);
+			std::snprintf(msg, sizeof msg, "%s sample step stays near the sine", name);
+			fails += samplerFail(cleanStep > 0.f && maxStep <= 2.f * cleanStep, msg);
+			std::snprintf(msg, sizeof msg, "%s sidebands stay 30 dB down", name);
+			fails += samplerFail(sideDb <= -30.f, msg);
 		};
 		const float semis[] = {12.f, -12.f, 24.f, -24.f};
 		for (float s : semis) {
-			float hz = pitchOf(1, s, 1.f);
-			float expect = 440.f * std::pow(2.f, s / 12.f);
-			float cents = centsOf(hz, expect);
-			std::printf("resample pitch %+.0f %.2f Hz (expect %.1f, %+.2f cents)\n", s, hz, expect, cents);
-			char msg[80];
-			std::snprintf(msg, sizeof msg, "resample %+.0f stays within 5 cents", s);
-			fails += samplerFail(std::fabs(cents) <= 5.f, msg);
+			char name[64];
+			std::snprintf(name, sizeof name, "resample %+.0f", s);
+			checkTone(1, s, 1.f, name);
 		}
 		const float speeds[] = {0.5f, 2.f};
 		for (float sp : speeds) {
-			float hz = pitchOf(2, 0.f, sp);
-			float cents = centsOf(hz, 440.f);
-			std::printf("stretch speed %.1f %.2f Hz (%+.2f cents)\n", sp, hz, cents);
-			char msg[80];
-			std::snprintf(msg, sizeof msg, "stretch speed %.1f stays at 440", sp);
-			fails += samplerFail(std::fabs(cents) <= 5.f, msg);
+			char name[64];
+			std::snprintf(name, sizeof name, "stretch %.1fx", sp);
+			checkTone(2, 0.f, sp, name);
 		}
 		lv->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
 		delete lv;

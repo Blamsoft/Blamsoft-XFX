@@ -42,6 +42,7 @@ struct SamplerVoice {
 	float level;
 	double analysis;
 	double stretchOrigin;
+	double stretchPrevOrigin;
 	int stretchAge;
 	// 0 until the first analysis frame of this note exists. The overlap then
 	// has a real previous frame to fade from.
@@ -99,6 +100,7 @@ struct SamplerVoice {
 		level = 1.f;
 		analysis = 0.0;
 		stretchOrigin = 0.0;
+		stretchPrevOrigin = 0.0;
 		stretchAge = 0;
 		stretchHasPrev = 0;
 		stretchDry = 1;
