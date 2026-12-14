@@ -79,7 +79,7 @@ struct SamplerVoice {
 	float blurDryE;
 	float blurWetE;
 	// Sampler play state. 0 idle, 1 attack, 2 sustain, 3 release.
-	// LOOP mode ignores these and keeps the shared loop clock.
+	// Mono Loop ignores these. Polyphonic Loop uses release so a gate drop fades.
 	int envStage;
 	float env;
 	int gateWas;

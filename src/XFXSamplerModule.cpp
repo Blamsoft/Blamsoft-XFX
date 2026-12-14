@@ -327,7 +327,7 @@ struct XFXSamplerModule : Module {
 		stepped(PLAY_SLICE, 0.f, 63.f, 0.f, "Play - Slice");
 		stepped(PLAY_DIRECTION, 0.f, 2.f, 0.f, "Play - Direction");
 		configSwitch(PLAY_MODE, 0.f, 3.f, 0.f, "Play - Mode", {"One-shot", "One-shot gated", "Loop", "Loop gated"});
-		paramQuantities[PLAY_MODE]->description = "One-shot plays once and ignores gate low. One-shot gated releases when the gate goes low. Loop keeps cycling until the next trigger, stop, or a mode change. Loop gated cycles while the gate is high.";
+		paramQuantities[PLAY_MODE]->description = "One-shot plays once and ignores gate low. One-shot gated releases when the gate goes low. Loop keeps cycling until the next trigger, stop, or a mode change. A gate that is already high when Loop starts raises Play. With several gate channels, each voice releases when its gate goes low. Loop gated cycles while the gate is high.";
 		configParam<SamplerQuantity>(PLAY_ROOT, 0.f, 127.f, 60.f, "Play - Root");
 		((SamplerQuantity*)paramQuantities[PLAY_ROOT])->kind = SamplerQuantity::NOTE;
 		paramQuantities[PLAY_ROOT]->snapEnabled = true;
@@ -1014,8 +1014,18 @@ struct XFXSamplerModule : Module {
 		// One gate cable still toggles Loop, matching a mono patch. Several gate
 		// channels each start and stop their own voice.
 		bool multiGate = inputs[GATE_INPUT].isConnected() && inputs[GATE_INPUT].channels > 1;
+		bool becameLoop = playMode == kModeLoop && lastPlayMode != kModeLoop;
 		if (playMode == kModeLoop && inputs[GATE_INPUT].isConnected() && !multiGate) {
-			if (playGate.process(inputs[GATE_INPUT].getVoltage(), 0.1f, 2.f))
+			float gv = inputs[GATE_INPUT].getVoltage();
+			if (!samplerFinite(gv))
+				gv = 0.f;
+			// The Schmitt trigger does not fire when it first sees a gate that is
+			// already high. Entering Loop, including the first sample after load,
+			// starts playback instead of waiting for a new rising edge.
+			bool edge = playGate.process(gv, 0.1f, 2.f);
+			if (becameLoop && gv >= 2.f)
+				params[FN_PLAY].setValue(1.f);
+			else if (edge)
 				params[FN_PLAY].setValue(params[FN_PLAY].getValue() > 0.5f ? 0.f : 1.f);
 		}
 
@@ -1568,6 +1578,15 @@ struct XFXSamplerModule : Module {
 			atkN = 1;
 		if (relN < 1)
 			relN = 1;
+		// A polyphonic Loop release uses the Release knob, and never shorter
+		// than the 15 ms declick used by the monitor crossfade.
+		int polyRelN = relN;
+		int declickN = (int)(0.015f * args.sampleRate + 0.5f);
+		if (declickN < 1)
+			declickN = 1;
+		if (polyRelN < declickN)
+			polyRelN = declickN;
+		bool polyLoop = playMode == kModeLoop && multiGate;
 		float velAmt = params[SAMPLE_VEL].getValue();
 		if (velAmt < 0.f)
 			velAmt = 0.f;
@@ -1642,6 +1661,22 @@ struct XFXSamplerModule : Module {
 				}
 				if ((playMode == kModeOneShotGate || playMode == kModeLoopGate) && falling && voices[c].envStage != 0 && voices[c].envStage != 3)
 					voices[c].envStage = 3;
+				// Polyphonic Loop plays at full level while the gate is held, including
+				// a gate that was already high when Loop became active. A falling gate
+				// takes the same release ramp as Loop gated, so the voice is not cut.
+				if (polyLoop && gate && voices[c].envStage != 3) {
+					if (voices[c].envStage == 0) {
+						voices[c].seek = 1;
+						voices[c].played = 0.0;
+					}
+					voices[c].env = 1.f;
+					voices[c].envStage = 2;
+				}
+				if (polyLoop && falling && voices[c].envStage != 0) {
+					if (voices[c].env < 0.001f)
+						voices[c].env = 1.f;
+					voices[c].envStage = 3;
+				}
 			}
 			float vel = voices[c].noteVel;
 			if (playMode == kModeLoop) {
@@ -1746,8 +1781,8 @@ struct XFXSamplerModule : Module {
 				render.holdPhase = 1;
 			}
 			bool runVoice = false;
-			if (playMode == kModeLoop && multiGate)
-				runVoice = c < numChannels && gate && audible && win >= 2;
+			if (polyLoop)
+				runVoice = audible && win >= 2 && ((c < numChannels && gate) || voices[c].envStage == 3);
 			else if (playMode == kModeLoop)
 				runVoice = play && audible && win >= 2;
 			else
@@ -1853,6 +1888,20 @@ struct XFXSamplerModule : Module {
 					voices[c].tailLeft--;
 				}
 			}
+			if (polyLoop && voices[c].envStage == 3 && win >= 2) {
+				voices[c].env -= 1.f / (float)polyRelN;
+				if (voices[c].env <= 0.f) {
+					voices[c].env = 0.f;
+					voices[c].envStage = 0;
+					for (int g = 0; g < kSamplerGrains; g++) {
+						voices[c].grainLen[g] = 0;
+						voices[c].grainAge[g] = 0;
+					}
+					voices[c].grainTimer = 0;
+				}
+				sampleL *= voices[c].env;
+				sampleR *= voices[c].env;
+			}
 			voices[c].lastL = sampleL;
 			voices[c].lastR = sampleR;
 			if (!samplerFinite(sampleL))
@@ -1893,8 +1942,9 @@ struct XFXSamplerModule : Module {
 				}
 				playheadCh[c].store(norm, std::memory_order_relaxed);
 			}
-			playheadBuffer.store(shown, std::memory_order_relaxed);
 			playheadNorm.store(primary, std::memory_order_release);
+			// Release after the channel stores so the display's acquire sees them.
+			playheadBuffer.store(shown, std::memory_order_release);
 		}
 		armSeek = 0;
 		if (swapLeft > 0)
@@ -2206,10 +2256,9 @@ struct WaveDisplay : Widget {
 		for (int c = 0; c < kSamplerVoices; c++)
 			headCh[c] = -1.f;
 		if (module) {
-			headBuffer = module->playheadBuffer.load(std::memory_order_relaxed);
+			headBuffer = module->playheadBuffer.load(std::memory_order_acquire);
 			if (headBuffer < 0 || headBuffer > 1)
 				headBuffer = module->store.active;
-			(void)module->playheadNorm.load(std::memory_order_acquire);
 			for (int c = 0; c < kSamplerVoices; c++)
 				headCh[c] = module->playheadCh[c].load(std::memory_order_relaxed);
 		}
@@ -2787,6 +2836,114 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(held > 5.f, "a held gate keeps its voice");
 		fails += samplerFail(released < held * 0.15f, "a released gate silences only that voice");
 		delete poly;
+	}
+
+	// Polyphonic Loop fades a released voice. A hard cut would jump by about the sample itself.
+	{
+		XFXSamplerModule* loop = new XFXSamplerModule;
+		loop->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		loop->params[XFXSamplerModule::PLAY_ENGINE].setValue(0.f);
+		loop->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		loop->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+		loop->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+		const int nLoop = 4800;
+		for (int i = 0; i < nLoop; i++) {
+			float s = 0.5f * std::sin(2.f * 3.14159265f * 220.f * (float)i / 48000.f);
+			loop->store.write(0, i, s, s);
+		}
+		loop->inputs[XFXSamplerModule::VOCT_INPUT].channels = 4;
+		loop->inputs[XFXSamplerModule::GATE_INPUT].channels = 4;
+		for (int c = 0; c < 4; c++) {
+			loop->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(0.f, c);
+			loop->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, c);
+		}
+		for (int i = 0; i < 1000; i++)
+			loop->process(args);
+		float prev = loop->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(1);
+		float steady = 0.f;
+		for (int i = 0; i < 2000; i++) {
+			loop->process(args);
+			float y = loop->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(1);
+			float d = std::fabs(y - prev);
+			if (d > steady)
+				steady = d;
+			prev = y;
+		}
+		loop->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 1);
+		float released = 0.f;
+		float tail = 0.f;
+		float held = 0.f;
+		for (int i = 0; i < 2000; i++) {
+			loop->process(args);
+			float y = loop->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(1);
+			float d = std::fabs(y - prev);
+			if (d > released)
+				released = d;
+			prev = y;
+			held += std::fabs(loop->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+			if (i >= 1600)
+				tail += std::fabs(y);
+		}
+		std::printf("poly loop release steady %.4f release %.4f ratio %.3f tail %.3f held %.3f\n", steady, released, steady > 0.f ? released / steady : 0.f, tail, held);
+		fails += samplerFail(steady > 0.02f, "poly loop steady slope is audible");
+		fails += samplerFail(released <= steady * 1.2f, "poly loop release stays within the signal slope");
+		fails += samplerFail(tail < 1.f, "poly loop release reaches silence");
+		fails += samplerFail(held > 50.f, "a held poly loop voice keeps playing");
+		delete loop;
+	}
+
+	// A gate that is already high when Loop becomes active starts on that sample.
+	{
+		XFXSamplerModule* held = new XFXSamplerModule;
+		held->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		held->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		held->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
+		for (int i = 0; i < 64; i++)
+			held->store.write(0, i, 0.5f, 0.5f);
+		held->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+		held->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		held->process(args);
+		float mono = held->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+		std::printf("loop gate already high mono %.3f play %.0f\n", mono, held->params[XFXSamplerModule::FN_PLAY].getValue());
+		fails += samplerFail(held->params[XFXSamplerModule::FN_PLAY].getValue() > 0.5f, "a held gate raises play when loop starts");
+		fails += samplerFail(std::fabs(mono) > 1.f, "a held gate starts loop playback within one sample");
+		held->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		held->process(args);
+		held->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		held->process(args);
+		fails += samplerFail(held->params[XFXSamplerModule::FN_PLAY].getValue() < 0.5f, "the next rising edge still toggles loop play");
+		delete held;
+
+		XFXSamplerModule* switched = new XFXSamplerModule;
+		switched->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+		switched->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		for (int i = 0; i < 64; i++)
+			switched->store.write(0, i, 0.5f, 0.5f);
+		switched->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+		switched->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		switched->process(args);
+		switched->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		switched->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
+		switched->process(args);
+		fails += samplerFail(switched->params[XFXSamplerModule::FN_PLAY].getValue() > 0.5f, "switching to loop with a held gate raises play");
+		fails += samplerFail(std::fabs(switched->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0)) > 1.f, "switching to loop starts on that sample");
+		delete switched;
+
+		XFXSamplerModule* polyHeld = new XFXSamplerModule;
+		polyHeld->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		polyHeld->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		polyHeld->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
+		for (int i = 0; i < 64; i++)
+			polyHeld->store.write(0, i, 0.5f, 0.5f);
+		polyHeld->inputs[XFXSamplerModule::GATE_INPUT].channels = 2;
+		polyHeld->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		polyHeld->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 1);
+		polyHeld->process(args);
+		float a = polyHeld->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+		float b = polyHeld->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(1);
+		std::printf("loop gate already high poly %.3f %.3f\n", a, b);
+		fails += samplerFail(std::fabs(a) > 1.f && std::fabs(b) > 1.f, "each held poly gate starts its voice within one sample");
+		delete polyHeld;
 	}
 
 	m->zoneCount = 1;
