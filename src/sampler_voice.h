@@ -43,12 +43,18 @@ struct SamplerVoice {
 	double analysis;
 	double stretchOrigin;
 	int stretchAge;
+	// 0 until the first analysis frame of this note exists. The overlap then
+	// has a real previous frame to fade from.
+	int stretchHasPrev;
+	int stretchDry;
+	int seek;
 	float stretchL[kStretchFrame];
 	float stretchR[kStretchFrame];
 	float prevL[kStretchFrame];
 	float prevR[kStretchFrame];
 	uint32_t rng;
 	int grainTimer;
+	double grainScanPos;
 	double grainPos[kSamplerGrains];
 	float grainInc[kSamplerGrains];
 	int grainAge[kSamplerGrains];
@@ -62,6 +68,9 @@ struct SamplerVoice {
 	float blurMixR[kBlurSize];
 	int blurFill;
 	int blurHop;
+	int blurReady;
+	float blurDryE;
+	float blurWetE;
 	// Sampler play state. 0 idle, 1 attack, 2 sustain, 3 release.
 	// LOOP mode ignores these and keeps the shared loop clock.
 	int envStage;
@@ -91,9 +100,16 @@ struct SamplerVoice {
 		analysis = 0.0;
 		stretchOrigin = 0.0;
 		stretchAge = 0;
+		stretchHasPrev = 0;
+		stretchDry = 1;
+		seek = 0;
 		grainTimer = 0;
+		grainScanPos = 0.0;
 		blurFill = 0;
 		blurHop = 0;
+		blurReady = 0;
+		blurDryE = 0.f;
+		blurWetE = 0.f;
 		envStage = 0;
 		env = 0.f;
 		gateWas = 0;
@@ -202,6 +218,10 @@ inline float samplerZoneGain(const SamplerZone& zone, float vel) {
 	return 1.f;
 }
 
-// One voice. Engine 0 is tape, 1 is stretch, 2 is grain. BLUR is applied after
-// the engine and is a straight copy when the amount is 0.
+// Place every read head at the start of this play. Reverse starts on the last
+// sample of the window so the first read is the end of the slice.
+void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse);
+
+// One voice. Engine 0 is tape, 1 is resample, 2 is stretch, 3 is grain.
+// BLUR is applied after the engine and is a straight copy when the amount is 0.
 void samplerVoiceRender(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR);

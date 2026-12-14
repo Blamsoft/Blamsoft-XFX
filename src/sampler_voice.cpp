@@ -63,6 +63,48 @@ static void readWrapped(SamplerStore& store, int buffer, int origin, int length,
 	r = h0 * rsm[0] + h1 * rsm[1] + h2 * rsm[2] + h3 * rsm[3];
 }
 
+void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse) {
+	if (length < 1)
+		length = 1;
+	double start = reverse ? (double)(length - 1) : 0.0;
+	voice.phase = start;
+	voice.analysis = start;
+	voice.stretchOrigin = start;
+	voice.readPos = start;
+	voice.readValid = 0;
+	voice.stretchAge = 0;
+	voice.stretchHasPrev = 0;
+	voice.stretchDry = 1;
+	voice.grainTimer = 1000000;
+	voice.grainScanPos = start;
+	voice.blurDryE = 0.f;
+	voice.blurWetE = 0.f;
+	voice.played = 0.0;
+	voice.blurFill = 0;
+	voice.blurHop = 0;
+	voice.blurReady = 0;
+	voice.seek = 0;
+	for (int i = 0; i < kStretchFrame; i++) {
+		voice.stretchL[i] = 0.f;
+		voice.stretchR[i] = 0.f;
+		voice.prevL[i] = 0.f;
+		voice.prevR[i] = 0.f;
+	}
+	for (int i = 0; i < kSamplerGrains; i++) {
+		voice.grainPos[i] = start;
+		voice.grainAge[i] = 0;
+		voice.grainLen[i] = 0;
+	}
+	for (int i = 0; i < kBlurSize; i++) {
+		voice.blurL[i] = 0.f;
+		voice.blurR[i] = 0.f;
+		voice.blurMagL[i] = 0.f;
+		voice.blurMagR[i] = 0.f;
+		voice.blurMixL[i] = 0.f;
+		voice.blurMixR[i] = 0.f;
+	}
+}
+
 static void renderTape(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR) {
 	float4x32 out = {0.f, 0.f, 0.f, 0.f};
 	if (length < 2) {
@@ -71,13 +113,10 @@ static void renderTape(SamplerVoice& voice, SamplerStore& store, int buffer, int
 		return;
 	}
 	float rate = render.timeRate * render.pitchRatio;
-	if (!render.holdPhase) {
-		if (rate == 0.f) {
-			outL = 0.f;
-			outR = 0.f;
-			return;
-		}
-		voice.phase += (double)rate;
+	if (!render.holdPhase && rate == 0.f) {
+		outL = 0.f;
+		outR = 0.f;
+		return;
 	}
 	double len = (double)length;
 	while (voice.phase >= len)
@@ -88,6 +127,13 @@ static void renderTape(SamplerVoice& voice, SamplerStore& store, int buffer, int
 	voice.readValid = 1;
 	float l, r;
 	readWrapped(store, buffer, origin, length, voice.phase, render.interp, l, r);
+	if (!render.holdPhase) {
+		voice.phase += (double)rate;
+		while (voice.phase >= len)
+			voice.phase -= len;
+		while (voice.phase < 0.0)
+			voice.phase += len;
+	}
 	out[0] = l * voice.level;
 	out[1] = r * voice.level;
 	outL = out[0];
@@ -100,22 +146,33 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 		outR = 0.f;
 		return;
 	}
+	// RESAMPLE (engine 1) reads the frame at the pitch ratio and hops through the
+	// buffer at SPEED, so the note stays as long as OFF at unity pitch.
+	// STRETCH (engine 2) is the same split: SPEED moves the hop, the pitch ratio
+	// only spaces samples inside the frame, so speed does not change pitch.
 	if (voice.stretchAge <= 0 || voice.stretchAge >= kStretchHop) {
-		memcpy(voice.prevL, voice.stretchL, sizeof(float) * kStretchFrame);
-		memcpy(voice.prevR, voice.stretchR, sizeof(float) * kStretchFrame);
+		int fresh = !voice.stretchHasPrev;
+		if (!fresh) {
+			memcpy(voice.prevL, voice.stretchL, sizeof(float) * kStretchFrame);
+			memcpy(voice.prevR, voice.stretchR, sizeof(float) * kStretchFrame);
+		}
+		voice.stretchDry = fresh;
 		float pitch = render.pitchRatio;
 		if (pitch < 0.f)
 			pitch = -pitch;
 		if (pitch < 0.001f)
 			pitch = 0.001f;
+		double dir = render.timeRate < 0.f ? -1.0 : 1.0;
+		double speed = render.timeRate < 0.f ? -(double)render.timeRate : (double)render.timeRate;
 		double frameStart = voice.analysis;
+		double step = (double)pitch * dir;
 		for (int i = 0; i < kStretchFrame; i++) {
 			float l, r;
-			readWrapped(store, buffer, origin, length, frameStart + (double)i * (double)pitch, render.interp, l, r);
+			readWrapped(store, buffer, origin, length, frameStart + (double)i * step, render.interp, l, r);
 			voice.stretchL[i] = l;
 			voice.stretchR[i] = r;
 		}
-		double hop = (double)kStretchHop * (double)(render.timeRate < 0.f ? -render.timeRate : render.timeRate);
+		double hop = (double)kStretchHop * speed * dir;
 		voice.stretchOrigin = frameStart;
 		voice.analysis += hop;
 		double len = (double)length;
@@ -123,20 +180,34 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 			voice.analysis -= len;
 		while (voice.analysis < 0.0)
 			voice.analysis += len;
+		voice.stretchHasPrev = 1;
 		voice.stretchAge = 0;
 	}
 	int age = voice.stretchAge;
-	float fade = (float)age / (float)kStretchHop;
-	if (fade < 0.f)
-		fade = 0.f;
-	if (fade > 1.f)
-		fade = 1.f;
 	int prevIndex = age + kStretchHop;
 	if (prevIndex >= kStretchFrame)
 		prevIndex = kStretchFrame - 1;
-	float l = voice.prevL[prevIndex] * (1.f - fade) + voice.stretchL[age] * fade;
-	float r = voice.prevR[prevIndex] * (1.f - fade) + voice.stretchR[age] * fade;
-	voice.readPos = voice.stretchOrigin + (double)age * (double)(render.pitchRatio < 0.f ? -render.pitchRatio : render.pitchRatio);
+	float l, r;
+	// The first hop of a note has no previous frame. Playing it dry is what
+	// puts the first samples on the slice start instead of the last note.
+	if (voice.stretchDry) {
+		l = voice.stretchL[age];
+		r = voice.stretchR[age];
+	}
+	else {
+		float fade = (float)age / (float)kStretchHop;
+		if (fade < 0.f)
+			fade = 0.f;
+		if (fade > 1.f)
+			fade = 1.f;
+		l = voice.prevL[prevIndex] * (1.f - fade) + voice.stretchL[age] * fade;
+		r = voice.prevR[prevIndex] * (1.f - fade) + voice.stretchR[age] * fade;
+	}
+	double dirNow = render.timeRate < 0.f ? -1.0 : 1.0;
+	float pitchNow = render.pitchRatio;
+	if (pitchNow < 0.f)
+		pitchNow = -pitchNow;
+	voice.readPos = voice.stretchOrigin + (double)age * (double)pitchNow * dirNow;
 	voice.readValid = 1;
 	voice.stretchAge++;
 	outL = l * voice.level;
@@ -184,17 +255,40 @@ static void renderGrain(SamplerVoice& voice, SamplerStore& store, int buffer, in
 			if (scan > -0.02f && scan < 0.02f)
 				scan = 1.f;
 			float detune = (unitRand(voice.rng) - 0.5f) * render.grainDetune * 0.1f;
+			float dir = render.timeRate < 0.f ? -1.f : 1.f;
+			// New grains join the scan head, so an overlap reads one place in the
+			// buffer instead of a stack of unrelated phases.
+			start = voice.grainScanPos + (double)(pos + spray) * (double)length;
+			if (dir < 0.f && pos == 0.f && spray == 0.f)
+				start = voice.grainScanPos;
+			while (start < 0.0)
+				start += (double)length;
+			while (start >= (double)length)
+				start -= (double)length;
 			voice.grainPos[g] = start;
-			voice.grainInc[g] = render.pitchRatio * scan * (1.f + detune);
+			voice.grainInc[g] = render.pitchRatio * scan * (1.f + detune) * dir;
 			voice.grainAge[g] = 0;
 			voice.grainLen[g] = grainLen;
 			voice.grainPan[g] = render.grainSpread * unitRand(voice.rng) + (1.f - render.grainSpread) * 0.5f;
 			break;
 		}
 	}
+	{
+		float scanRate = render.grainScan;
+		if (scanRate > -0.02f && scanRate < 0.02f)
+			scanRate = 1.f;
+		float dir = render.timeRate < 0.f ? -1.f : 1.f;
+		voice.grainScanPos += (double)render.pitchRatio * (double)scanRate * (double)dir;
+		double len = (double)length;
+		while (voice.grainScanPos >= len)
+			voice.grainScanPos -= len;
+		while (voice.grainScanPos < 0.0)
+			voice.grainScanPos += len;
+	}
 	float sumL = 0.f;
 	float sumR = 0.f;
-	int active = 0;
+	float weightL = 0.f;
+	float weightR = 0.f;
 	double scanPos = -1.0;
 	float scanWeight = -1.f;
 	for (int g = 0; g < kSamplerGrains; g++) {
@@ -210,26 +304,36 @@ static void renderGrain(SamplerVoice& voice, SamplerStore& store, int buffer, in
 			shape = 1.f;
 		float window = 0.5f - 0.5f * cosf(2.f * kPi * phase);
 		window = window * (1.f - shape) + shape;
+		// Center pan is unity on both channels, matching OFF and STRETCH.
+		// Hard pan keeps that channel at unity and the other at zero.
 		float pan = voice.grainPan[g];
-		sumL += l * window * (1.f - pan);
-		sumR += r * window * pan;
+		float gL = 1.f - (pan > 0.5f ? (pan - 0.5f) * 2.f : 0.f);
+		float gR = 1.f - (pan < 0.5f ? (0.5f - pan) * 2.f : 0.f);
+		sumL += l * window * gL;
+		sumR += r * window * gR;
+		weightL += window * gL;
+		weightR += window * gR;
 		if (window >= scanWeight) {
 			scanWeight = window;
 			scanPos = voice.grainPos[g];
 		}
 		voice.grainPos[g] += (double)voice.grainInc[g];
 		voice.grainAge[g]++;
-		active++;
 	}
 	if (scanPos >= 0.0) {
 		voice.readPos = scanPos;
 		voice.readValid = 1;
 	}
-	if (active > 1) {
-		float scale = 1.f / (float)active;
-		sumL *= scale;
-		sumR *= scale;
-	}
+	// Divide by the windows actually sounding. One grain stays at the source
+	// level, and stacked grains cannot add past it.
+	if (weightL > 1e-5f)
+		sumL /= weightL;
+	else
+		sumL = 0.f;
+	if (weightR > 1e-5f)
+		sumR /= weightR;
+	else
+		sumR = 0.f;
 	outL = sumL * voice.level;
 	outR = sumR * voice.level;
 }
@@ -313,16 +417,32 @@ static void applyBlur(SamplerVoice& voice, float blur, float inL, float inR, flo
 		}
 		fftRadix(reL, imL, kBlurSize, -1);
 		fftRadix(reR, imR, kBlurSize, -1);
+		float energyIn = 0.f;
+		float energySm = 0.f;
+		float smL[kBlurSize];
+		float smR[kBlurSize];
+		float coeff = voice.blurReady ? blur : 0.f;
 		for (int i = 0; i < kBlurSize; i++) {
 			float magL = sqrtf(reL[i] * reL[i] + imL[i] * imL[i]);
 			float magR = sqrtf(reR[i] * reR[i] + imR[i] * imR[i]);
-			float keep = voice.blurMagL[i] == 0.f && voice.blurMagR[i] == 0.f ? 0.f : blur;
-			float smL = voice.blurMagL[i] * keep + magL * (1.f - keep);
-			float smR = voice.blurMagR[i] * keep + magR * (1.f - keep);
-			voice.blurMagL[i] = smL;
-			voice.blurMagR[i] = smR;
-			float scaleL = magL > 1e-12f ? smL / magL : 0.f;
-			float scaleR = magR > 1e-12f ? smR / magR : 0.f;
+			smL[i] = voice.blurMagL[i] * coeff + magL * (1.f - coeff);
+			smR[i] = voice.blurMagR[i] * coeff + magR * (1.f - coeff);
+			energyIn += magL * magL + magR * magR;
+			energySm += smL[i] * smL[i] + smR[i] * smR[i];
+		}
+		voice.blurReady = 1;
+		// The smoothed spectrum keeps its shape, then matches this frame's energy
+		// so blur at 100% cannot freeze the first quiet grain and drop the level.
+		float match = energySm > 1e-20f ? sqrtf(energyIn / energySm) : 0.f;
+		for (int i = 0; i < kBlurSize; i++) {
+			float magL = sqrtf(reL[i] * reL[i] + imL[i] * imL[i]);
+			float magR = sqrtf(reR[i] * reR[i] + imR[i] * imR[i]);
+			float outLmag = smL[i] * match;
+			float outRmag = smR[i] * match;
+			voice.blurMagL[i] = smL[i];
+			voice.blurMagR[i] = smR[i];
+			float scaleL = magL > 1e-12f ? outLmag / magL : 0.f;
+			float scaleR = magR > 1e-12f ? outRmag / magR : 0.f;
 			reL[i] *= scaleL;
 			imL[i] *= scaleL;
 			reR[i] *= scaleR;
@@ -335,22 +455,36 @@ static void applyBlur(SamplerVoice& voice, float blur, float inL, float inR, flo
 			int index = voice.blurFill + i;
 			if (index >= kBlurSize)
 				index -= kBlurSize;
-			float window = hann512(i);
-			voice.blurMixL[index] += reL[i] * norm * window;
-			voice.blurMixR[index] += reR[i] * norm * window;
+			// One Hann window. A second one would square it, and the overlap of
+			// the square is not flat, so the wet path would sit several dB down.
+			voice.blurMixL[index] += reL[i] * norm;
+			voice.blurMixR[index] += reR[i] * norm;
 		}
 		voice.blurHop = 0;
 	}
-	outL = inL * (1.f - blur) + wetL * blur;
-	outR = inR * (1.f - blur) + wetR * blur;
+	float mixL = inL * (1.f - blur) + wetL * blur;
+	float mixR = inR * (1.f - blur) + wetR * blur;
+	float inP = 0.5f * (inL * inL + inR * inR);
+	float mixP = 0.5f * (mixL * mixL + mixR * mixR);
+	voice.blurDryE = voice.blurDryE * 0.995f + inP * 0.005f;
+	voice.blurWetE = voice.blurWetE * 0.995f + mixP * 0.005f;
+	float g = 1.f;
+	if (voice.blurWetE > 1e-12f && voice.blurDryE > 1e-12f)
+		g = sqrtf(voice.blurDryE / voice.blurWetE);
+	if (!(g > 0.25f))
+		g = 0.25f;
+	if (g > 2.f)
+		g = 2.f;
+	outL = mixL * g;
+	outR = mixR * g;
 }
 
 void samplerVoiceRender(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR) {
 	float dryL = 0.f;
 	float dryR = 0.f;
-	if (render.engine == 1)
+	if (render.engine == 1 || render.engine == 2)
 		renderStretch(voice, store, buffer, origin, length, render, dryL, dryR);
-	else if (render.engine == 2)
+	else if (render.engine == 3)
 		renderGrain(voice, store, buffer, origin, length, render, dryL, dryR);
 	else
 		renderTape(voice, store, buffer, origin, length, render, dryL, dryR);

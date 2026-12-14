@@ -123,6 +123,11 @@ struct XFXSamplerModule : Module {
 	int lastSlice;
 	double seamPhase[kSamplerVoices];
 	float glideRate[kSamplerVoices];
+	float glidePitch[kSamplerVoices];
+	int lastEngine;
+	int lastPlayMode;
+	unsigned heardGen;
+	int armSeek;
 	std::atomic<int> statusCode;
 	std::string patchDir;
 	std::thread loadThread;
@@ -312,8 +317,8 @@ struct XFXSamplerModule : Module {
 		lin(PLAY_START, 0.f, "Play - Start", "%", 0.f, 100.f);
 		lin(PLAY_LENGTH, 1.f, "Play - Length", "%", 0.f, 100.f);
 		lin(PLAY_GLIDE, 0.f, "Play - Glide", "", 0.f, 1.f);
-		configSwitch(PLAY_ENGINE, 0.f, 2.f, 0.f, "Engine", {"OFF", "STRETCH", "GRANULAR"});
-		paramQuantities[PLAY_ENGINE]->description = "OFF plays like tape, so pitch follows speed; STRETCH changes speed without changing pitch; GRANULAR plays grains.";
+		configSwitch(PLAY_ENGINE, 0.f, 3.f, 0.f, "Engine", {"OFF", "RESAMPLE", "STRETCH", "GRANULAR"});
+		paramQuantities[PLAY_ENGINE]->description = "OFF plays like tape, so pitch follows speed; RESAMPLE changes pitch without changing length; STRETCH changes speed without changing pitch; GRANULAR plays grains.";
 		stepped(PLAY_SLICES, 0.f, 63.f, 0.f, "Play - Slices");
 		stepped(PLAY_SLICE, 0.f, 63.f, 0.f, "Play - Slice");
 		stepped(PLAY_DIRECTION, 0.f, 2.f, 0.f, "Play - Direction");
@@ -424,6 +429,9 @@ struct XFXSamplerModule : Module {
 		lastWinOrigin = -1;
 		lastWinLen = -1;
 		lastSlice = -1;
+		lastEngine = -1;
+		lastPlayMode = -1;
+		armSeek = 0;
 		odubOn = 0;
 		multOn = 0;
 		insOn = 0;
@@ -458,7 +466,12 @@ struct XFXSamplerModule : Module {
 			swapPhase[c] = 0.0;
 			seamPhase[c] = 0.0;
 			glideRate[c] = 1.f;
+			glidePitch[c] = 1.f;
 		}
+		lastEngine = -1;
+		lastPlayMode = -1;
+		heardGen = 0;
+		armSeek = 0;
 		statusCode.store(0);
 		for (int i = 0; i < kCvCount; i++)
 			cvHigh[i] = 0;
@@ -685,6 +698,7 @@ struct XFXSamplerModule : Module {
 		swapTotal = fadeFrames;
 		swapLeft = fadeFrames;
 		loopClock = 0.0;
+		armSeek = 1;
 		for (int c = 0; c < kSamplerVoices; c++)
 			voices[c].phase = 0.0;
 	}
@@ -1254,10 +1268,9 @@ struct XFXSamplerModule : Module {
 
 		int play = params[FN_PLAY].getValue() > 0.5f ? 1 : 0;
 		if (play && !playOn) {
-			for (int c = 0; c < kSamplerVoices; c++)
-				voices[c].phase = 0.0;
-			loopClock = 0.0;
-			pongSign = 1;
+		armSeek = 1;
+		loopClock = 0.0;
+		pongSign = 1;
 		}
 		playOn = play;
 
@@ -1416,6 +1429,20 @@ struct XFXSamplerModule : Module {
 			armSeam(32);
 		lastSlice = sliceNow;
 		int engine = (int)(params[PLAY_ENGINE].getValue() + 0.5f);
+		if (engine < 0)
+			engine = 0;
+		if (engine > 3)
+			engine = 3;
+		if (engine != lastEngine || playMode != lastPlayMode) {
+			armSeek = 1;
+			lastEngine = engine;
+			lastPlayMode = playMode;
+		}
+		unsigned genNow = store.gen[store.active].load();
+		if (genNow != heardGen) {
+			heardGen = genNow;
+			armSeek = 1;
+		}
 		float blur = params[GRAIN_BLUR].getValue() + cvOffset(GRAIN_BLUR, 1.f);
 		if (blur < 0.f)
 			blur = 0.f;
@@ -1603,12 +1630,10 @@ struct XFXSamplerModule : Module {
 						voices[c].tailL = voices[c].lastL;
 						voices[c].tailR = voices[c].lastR;
 					}
-					voices[c].phase = 0.0;
+					voices[c].seek = 1;
 					voices[c].played = 0.0;
 					voices[c].env = 0.f;
 					voices[c].envStage = 1;
-					voices[c].stretchAge = 0;
-					voices[c].grainTimer = 0;
 				}
 				if ((playMode == kModeOneShotGate || playMode == kModeLoopGate) && falling && voices[c].envStage != 0 && voices[c].envStage != 3)
 					voices[c].envStage = 3;
@@ -1674,10 +1699,20 @@ struct XFXSamplerModule : Module {
 			glideRate[c] += (targetRate - glideRate[c]) * follow;
 			float usedRate = glide <= 0.001f ? targetRate : glideRate[c];
 			float usedSpeed = ratio != 0.f ? usedRate / ratio : usedRate;
+			float usedPitch = ratio;
+			if (engine == 1) {
+				if (glide > 0.001f)
+					glidePitch[c] += (ratio - glidePitch[c]) * follow;
+				else
+					glidePitch[c] = ratio;
+				usedPitch = glidePitch[c];
+				if (usedPitch < 0.001f)
+					usedPitch = 0.001f;
+			}
 			SamplerRender render;
 			render.engine = engine;
-			render.timeRate = usedSpeed;
-			render.pitchRatio = ratio;
+			render.timeRate = engine == 1 ? speed : usedSpeed;
+			render.pitchRatio = engine == 1 ? usedPitch : ratio;
 			render.interp = interp;
 			render.sampleRate = args.sampleRate;
 			render.blur = blur;
@@ -1690,6 +1725,8 @@ struct XFXSamplerModule : Module {
 			render.grainDetune = params[GRAIN_DETUNE].getValue();
 			render.grainSpread = params[GRAIN_SPREAD].getValue();
 			render.holdPhase = 0;
+			if ((voices[c].seek || armSeek) && win >= 2)
+				samplerVoiceSeek(voices[c], win, playSign < 0);
 			if (phasorOn && win >= 2) {
 				voices[c].phase = (double)(phasorVolt[c] / 10.f) * (double)win;
 				render.holdPhase = 1;
@@ -1742,7 +1779,7 @@ struct XFXSamplerModule : Module {
 				seamPhase[c] += (double)speed;
 			}
 			if (playMode != kModeLoop && voices[c].envStage != 0 && win >= 2) {
-				float step = engine == 0 ? std::fabs(usedRate) : std::fabs(usedSpeed);
+				float step = engine == 0 ? std::fabs(usedRate) : (engine == 1 ? std::fabs(speed) : std::fabs(usedSpeed));
 				if (step < 1e-4f)
 					step = 1e-4f;
 				voices[c].played += (double)step;
@@ -1833,6 +1870,7 @@ struct XFXSamplerModule : Module {
 			playheadBuffer.store(shown, std::memory_order_relaxed);
 			playheadNorm.store(norm, std::memory_order_release);
 		}
+		armSeek = 0;
 		if (swapLeft > 0)
 			swapLeft--;
 		if (seamLeft > 0)
@@ -1997,7 +2035,7 @@ struct BankTab : Widget {
 		std::shared_ptr<Font> font;
 		if (APP && APP->window)
 			font = APP->window->loadFont(asset::plugin(pluginInstance, "res/fonts/Barlow-ExtraBold.ttf"));
-		nvgFontSize(args.vg, 9.f);
+		nvgFontSize(args.vg, 10.f);
 		if (font)
 			nvgFontFaceId(args.vg, font->handle);
 		nvgFillColor(args.vg, on ? nvgRGB(0x20, 0x20, 0x20) : nvgRGB(0xf4, 0xf4, 0xe6));
@@ -2240,9 +2278,9 @@ struct WaveDisplay : Widget {
 			int engine = (int)(module->params[XFXSamplerModule::PLAY_ENGINE].getValue() + 0.5f);
 			if (engine < 0)
 				engine = 0;
-			if (engine > 2)
-				engine = 2;
-			static const char* kEngineLcd[] = {"OFF", "STRETCH", "GRANULAR"};
+			if (engine > 3)
+				engine = 3;
+			static const char* kEngineLcd[] = {"OFF", "RESAMPLE", "STRETCH", "GRANULAR"};
 			int root = (int)(module->params[XFXSamplerModule::PLAY_ROOT].getValue() + 0.5f);
 			char right[32];
 			std::snprintf(right, sizeof(right), "%s  ROOT %s", module->store.active ? "B" : "A", samplerNoteName(root));
@@ -2894,7 +2932,7 @@ int samplerCheckAll(const char* pluginDir) {
 	}
 	loop->params[XFXSamplerModule::FN_REC].setValue(0.f);
 	loop->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
-	loop->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+	loop->params[XFXSamplerModule::PLAY_ENGINE].setValue(2.f);
 	float stretchE = 0.f;
 	bool stretchFinite = true;
 	for (int i = 0; i < 300; i++) {
@@ -2905,7 +2943,7 @@ int samplerCheckAll(const char* pluginDir) {
 			stretchFinite = false;
 	}
 	fails += samplerFail(stretchFinite && stretchE > 1.f, "stretch plays the loop");
-	loop->params[XFXSamplerModule::PLAY_ENGINE].setValue(2.f);
+	loop->params[XFXSamplerModule::PLAY_ENGINE].setValue(3.f);
 	float grainE = 0.f;
 	bool grainFinite = true;
 	for (int i = 0; i < 400; i++) {
@@ -3107,7 +3145,7 @@ int samplerCheckAll(const char* pluginDir) {
 	}
 	loop->params[XFXSamplerModule::FN_REC].setValue(0.f);
 	loop->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
-	loop->params[XFXSamplerModule::PLAY_ENGINE].setValue(2.f);
+	loop->params[XFXSamplerModule::PLAY_ENGINE].setValue(3.f);
 	loop->params[XFXSamplerModule::GRAIN_SIZE].setValue(1.f);
 	loop->params[XFXSamplerModule::GRAIN_DENSITY].setValue(1.f);
 	int grainLen = 0;
@@ -3141,8 +3179,8 @@ int samplerCheckAll(const char* pluginDir) {
 	};
 	double blur1 = timeVoices(1, 0, 1.f);
 	double blur16 = timeVoices(16, 0, 1.f);
-	double grain1 = timeVoices(1, 2, 0.f);
-	double grain16 = timeVoices(16, 2, 0.f);
+	double grain1 = timeVoices(1, 3, 0.f);
+	double grain16 = timeVoices(16, 3, 0.f);
 	std::printf("cpu blur 1 voice %.2f us/sample, 16 voices %.2f us/sample\n", blur1, blur16);
 	std::printf("cpu grain 1 voice %.2f us/sample, 16 voices %.2f us/sample\n", grain1, grain16);
 	fails += samplerFail(blur16 < 80.0 && grain16 < 80.0, "16 voices stay under 80 us per sample");
@@ -3424,9 +3462,9 @@ int samplerCheckAll(const char* pluginDir) {
 		auto* engineQ = fresh->paramQuantities[XFXSamplerModule::PLAY_ENGINE];
 		auto* engineSwitch = dynamic_cast<SwitchQuantity*>(engineQ);
 		fails += samplerFail(engineQ && engineQ->name == "Engine", "engine name");
-		fails += samplerFail(engineSwitch && engineSwitch->labels.size() == 3, "engine has three labels");
-		fails += samplerFail(engineSwitch && engineSwitch->labels[0] == "OFF" && engineSwitch->labels[1] == "STRETCH" && engineSwitch->labels[2] == "GRANULAR", "engine labels are OFF, STRETCH, and GRANULAR");
-		fails += samplerFail(engineQ && engineQ->description.find("pitch follows speed") != std::string::npos, "engine description explains the three settings");
+		fails += samplerFail(engineSwitch && engineSwitch->labels.size() == 4, "engine has four labels");
+		fails += samplerFail(engineSwitch && engineSwitch->labels[0] == "OFF" && engineSwitch->labels[1] == "RESAMPLE" && engineSwitch->labels[2] == "STRETCH" && engineSwitch->labels[3] == "GRANULAR", "engine labels are OFF, RESAMPLE, STRETCH, and GRANULAR");
+		fails += samplerFail(engineQ && engineQ->description.find("pitch follows speed") != std::string::npos && engineQ->description.find("RESAMPLE changes pitch") != std::string::npos, "engine description explains the four settings");
 		auto* grainSize = dynamic_cast<XFXSamplerModule::SamplerQuantity*>(fresh->paramQuantities[XFXSamplerModule::GRAIN_SIZE]);
 		fresh->params[XFXSamplerModule::GRAIN_SIZE].setValue(0.f);
 		fails += samplerFail(grainSize && std::fabs(grainSize->getDisplayValue() - 5.f) < 0.05f, "grain size starts at 5 ms");
@@ -3515,8 +3553,8 @@ int samplerCheckAll(const char* pluginDir) {
 		ph->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
 		ph->params[XFXSamplerModule::GRAIN_SIZE].setValue(0.f);
 		ph->params[XFXSamplerModule::GRAIN_DENSITY].setValue(1.f);
-		const char* engName[] = {"OFF", "STRETCH", "GRANULAR"};
-		for (int engine = 0; engine < 3; engine++) {
+		const char* engName[] = {"OFF", "RESAMPLE", "STRETCH", "GRANULAR"};
+		for (int engine = 0; engine < 4; engine++) {
 			ph->params[XFXSamplerModule::PLAY_ENGINE].setValue((float)engine);
 			ph->voices[0].phase = 0.0;
 			ph->voices[0].analysis = 0.0;
@@ -3761,6 +3799,247 @@ int samplerCheckAll(const char* pluginDir) {
 		crop->process(pargs);
 		fails += samplerFail(crop->store.length(0) == before, "undo restores the uncropped buffer");
 		delete crop;
+	}
+	{
+		XFXSamplerModule* rt = new XFXSamplerModule;
+		rt->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		rt->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+		rt->params[XFXSamplerModule::PLAY_PITCH].setValue(0.f);
+		rt->params[XFXSamplerModule::PLAY_START].setValue(0.f);
+		rt->params[XFXSamplerModule::PLAY_LENGTH].setValue(1.f);
+		rt->params[XFXSamplerModule::GRAIN_POSITION].setValue(0.f);
+		rt->params[XFXSamplerModule::GRAIN_SPRAY].setValue(0.f);
+		rt->params[XFXSamplerModule::GRAIN_SHAPE].setValue(1.f);
+		rt->params[XFXSamplerModule::GRAIN_SIZE].setValue(0.25f);
+		rt->params[XFXSamplerModule::GRAIN_DENSITY].setValue(0.5f);
+		rt->params[XFXSamplerModule::GRAIN_SCAN].setValue(1.f);
+		rt->params[XFXSamplerModule::GRAIN_BLUR].setValue(0.f);
+		rt->params[XFXSamplerModule::SAMPLE_VEL].setValue(0.f);
+		rt->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		const int nBuf = 2000;
+		for (int i = 0; i < nBuf; i++)
+			rt->store.write(0, i, i < 100 ? 0.25f : -0.35f, 0.f);
+		const char* engines[] = {"OFF", "RESAMPLE", "STRETCH", "GRANULAR"};
+		const char* modes[] = {"one-shot", "one-shot gated", "loop", "loop gated"};
+		for (int eng = 0; eng < 4; eng++) {
+			for (int mode = 0; mode < 4; mode++) {
+				rt->resetTransport();
+				for (int c = 0; c < kSamplerVoices; c++)
+					rt->voices[c].reset();
+				rt->params[XFXSamplerModule::PLAY_ENGINE].setValue((float)eng);
+				rt->params[XFXSamplerModule::PLAY_MODE].setValue((float)mode);
+				rt->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
+				rt->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+				rt->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+				if (mode == 2) {
+					rt->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+					for (int i = 0; i < 500; i++)
+						rt->process(pargs);
+					rt->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
+					rt->process(pargs);
+					rt->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+				}
+				else {
+					rt->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+					for (int i = 0; i < 500; i++)
+						rt->process(pargs);
+					rt->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+					rt->process(pargs);
+					rt->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+				}
+				rt->process(pargs);
+				float head = rt->playheadNorm.load(std::memory_order_acquire);
+				for (int i = 0; i < 40; i++)
+					rt->process(pargs);
+				float y = rt->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+				char msg[160];
+				std::snprintf(msg, sizeof msg, "%s %s restarts at the slice start (head %.3f out %.3f)", engines[eng], modes[mode], head, y);
+				bool headOk = head >= 0.f && head < 0.04f;
+				bool levelOk = y > 0.4f;
+				fails += samplerFail(headOk && levelOk, msg);
+			}
+		}
+		rt->params[XFXSamplerModule::PLAY_DIRECTION].setValue(1.f);
+		rt->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		for (int eng = 0; eng < 4; eng++) {
+			rt->resetTransport();
+			for (int c = 0; c < kSamplerVoices; c++)
+				rt->voices[c].reset();
+			rt->params[XFXSamplerModule::PLAY_ENGINE].setValue((float)eng);
+			rt->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
+			rt->process(pargs);
+			rt->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+			rt->process(pargs);
+			float head = rt->playheadNorm.load(std::memory_order_acquire);
+			char msg[120];
+			std::snprintf(msg, sizeof msg, "%s reverse starts at the end of the slice (head %.3f)", engines[eng], head);
+			fails += samplerFail(head > 0.9f, msg);
+		}
+		delete rt;
+	}
+	{
+		XFXSamplerModule* lv = new XFXSamplerModule;
+		lv->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		lv->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		lv->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+		lv->params[XFXSamplerModule::PLAY_START].setValue(0.f);
+		lv->params[XFXSamplerModule::PLAY_LENGTH].setValue(1.f);
+		lv->params[XFXSamplerModule::SAMPLE_VEL].setValue(0.f);
+		lv->params[XFXSamplerModule::GRAIN_POSITION].setValue(0.f);
+		lv->params[XFXSamplerModule::GRAIN_SPRAY].setValue(0.f);
+		lv->params[XFXSamplerModule::GRAIN_SCAN].setValue(1.f);
+		lv->params[XFXSamplerModule::GRAIN_DETUNE].setValue(0.f);
+		lv->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		lv->outputs[XFXSamplerModule::OUT_R_OUTPUT].channels = 1;
+		const int nSine = 4800;
+		for (int i = 0; i < nSine; i++)
+			lv->store.write(0, i, 0.5f, 0.5f);
+		auto measure = [&](int engine, float pitch, float blur, float size, float density, float shape, float spread, int n, float& peakOut) {
+			lv->resetTransport();
+			for (int c = 0; c < kSamplerVoices; c++)
+				lv->voices[c].reset();
+			lv->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+			lv->params[XFXSamplerModule::PLAY_ENGINE].setValue((float)engine);
+			lv->params[XFXSamplerModule::PLAY_PITCH].setValue(pitch);
+			lv->params[XFXSamplerModule::GRAIN_BLUR].setValue(blur);
+			lv->params[XFXSamplerModule::GRAIN_SIZE].setValue(size);
+			lv->params[XFXSamplerModule::GRAIN_DENSITY].setValue(density);
+			lv->params[XFXSamplerModule::GRAIN_SHAPE].setValue(shape);
+			lv->params[XFXSamplerModule::GRAIN_SPREAD].setValue(spread);
+			double acc = 0.0;
+			float peak = 0.f;
+			int count = 0;
+			for (int i = 0; i < n; i++) {
+				lv->process(pargs);
+				if (i < n / 5)
+					continue;
+				float l = lv->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+				float r = lv->outputs[XFXSamplerModule::OUT_R_OUTPUT].getVoltage(0);
+				acc += 0.5 * ((double)l * l + (double)r * r);
+				peak = std::max(peak, std::max(std::fabs(l), std::fabs(r)));
+				count++;
+			}
+			float rms = count ? (float)std::sqrt(acc / (double)count) : 0.f;
+			peakOut = peak;
+			return rms;
+		};
+		float offPeak = 0.f;
+		float offRms = measure(0, 0.f, 0.f, 0.3f, 0.4f, 0.f, 0.f, 3000, offPeak);
+		std::printf("level OFF rms %.3f peak %.3f\n", offRms, offPeak);
+		const char* engName[] = {"OFF", "RESAMPLE", "STRETCH", "GRANULAR"};
+		for (int eng = 1; eng <= 3; eng++) {
+			float sizes[] = {0.f, 0.5f, 1.f};
+			float dens[] = {0.f, 0.5f, 1.f};
+			float shapes[] = {0.f, 1.f};
+			float spreads[] = {0.f, 1.f};
+			int nSize = eng == 3 ? 3 : 1;
+			int nDen = eng == 3 ? 3 : 1;
+			int nShape = eng == 3 ? 2 : 1;
+			int nSpread = eng == 3 ? 2 : 1;
+			for (int is = 0; is < nSize; is++) {
+				for (int id = 0; id < nDen; id++) {
+					for (int ih = 0; ih < nShape; ih++) {
+						for (int ip = 0; ip < nSpread; ip++) {
+							float peak = 0.f;
+							float rms = measure(eng, 0.f, 0.f, sizes[is], dens[id], shapes[ih], spreads[ip], 2500, peak);
+							float db = 20.f * std::log10(std::max(rms, 1e-8f) / std::max(offRms, 1e-8f));
+							std::printf("level %s size %.1f dens %.1f shape %.0f spread %.0f rms %.3f peak %.3f (%+.2f dB)\n",
+								engName[eng], sizes[is], dens[id], shapes[ih], spreads[ip], rms, peak, db);
+							char msg[160];
+							std::snprintf(msg, sizeof msg, "%s level within 1.5 dB", engName[eng]);
+							fails += samplerFail(std::fabs(db) <= 1.5f && peak < 3.4f, msg);
+						}
+					}
+				}
+			}
+		}
+		for (int i = 0; i < nSine; i++) {
+			float s = 0.5f * std::sin(2.f * 3.14159265f * 440.f * (float)i / 48000.f);
+			lv->store.write(0, i, s, s);
+		}
+		float sinePeak = 0.f;
+		float sineRms = measure(0, 0.f, 0.f, 0.3f, 0.4f, 0.f, 0.f, 3000, sinePeak);
+		std::printf("level OFF sine rms %.3f peak %.3f\n", sineRms, sinePeak);
+		for (int eng : {2, 3}) {
+			for (float blur : {0.f, 0.5f, 1.f}) {
+				float peak = 0.f;
+				float rms = measure(eng, 0.f, blur, 0.3f, 0.35f, 0.f, 0.f, 4000, peak);
+				float db = 20.f * std::log10(std::max(rms, 1e-8f) / std::max(sineRms, 1e-8f));
+				std::printf("blur %s %.0f%% rms %.3f peak %.3f (%+.2f dB)\n", engName[eng], blur * 100.f, rms, peak, db);
+				char msg[120];
+				std::snprintf(msg, sizeof msg, "%s blur %.0f%% keeps the level", engName[eng], blur * 100.f);
+				fails += samplerFail(std::fabs(db) <= 1.5f, msg);
+			}
+		}
+		auto durationOf = [&](int engine, float pitch) {
+			lv->resetTransport();
+			for (int c = 0; c < kSamplerVoices; c++)
+				lv->voices[c].reset();
+			lv->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+			lv->params[XFXSamplerModule::PLAY_ENGINE].setValue((float)engine);
+			lv->params[XFXSamplerModule::PLAY_PITCH].setValue(pitch);
+			lv->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
+			lv->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+			lv->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+			lv->process(pargs);
+			lv->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+			int heard = 0;
+			int total = 0;
+			for (int i = 0; i < 20000; i++) {
+				lv->process(pargs);
+				total++;
+				float y = lv->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+				if (std::fabs(y) > 0.02f)
+					heard = total;
+				if (heard > 100 && lv->voices[0].envStage == 0 && total > heard + 200)
+					break;
+			}
+			return heard;
+		};
+		int offDur = durationOf(0, 0.f);
+		int upDur = durationOf(1, 12.f);
+		int downDur = durationOf(1, -12.f);
+		std::printf("resample duration off0 %d up12 %d down12 %d\n", offDur, upDur, downDur);
+		fails += samplerFail(std::abs(upDur - offDur) < 1024 && std::abs(downDur - offDur) < 1024, "resample duration matches unity pitch");
+		auto pitchOf = [&](float semis) {
+			lv->resetTransport();
+			for (int c = 0; c < kSamplerVoices; c++)
+				lv->voices[c].reset();
+			lv->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+			lv->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+			lv->params[XFXSamplerModule::PLAY_PITCH].setValue(semis);
+			lv->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+			const int n = 4096;
+			const int skip = 1024;
+			std::vector<float> y(n);
+			for (int i = 0; i < n; i++) {
+				lv->process(pargs);
+				y[i] = lv->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+			}
+			int bestLag = 0;
+			double best = -1.0;
+			int lag0 = semis > 0.f ? 40 : 140;
+			int lag1 = semis > 0.f ? 80 : 280;
+			for (int lag = lag0; lag <= lag1; lag++) {
+				double acc = 0.0;
+				int count = 0;
+				for (int i = skip; i + lag < n; i++) {
+					acc += (double)y[i] * y[i + lag];
+					count++;
+				}
+				if (count && acc > best) {
+					best = acc;
+					bestLag = lag;
+				}
+			}
+			return bestLag > 0 ? 48000.f / (float)bestLag : 0.f;
+		};
+		float fUp = pitchOf(12.f);
+		float fDown = pitchOf(-12.f);
+		std::printf("resample pitch +12 %.1f Hz, -12 %.1f Hz\n", fUp, fDown);
+		fails += samplerFail(fUp > 800.f && fUp < 1100.f, "resample +12 is about an octave up");
+		fails += samplerFail(fDown > 190.f && fDown < 260.f, "resample -12 is about an octave down");
+		delete lv;
 	}
 	{
 		XFXSamplerModule* envm = new XFXSamplerModule;

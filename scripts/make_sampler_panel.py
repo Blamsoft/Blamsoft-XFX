@@ -121,7 +121,7 @@ def build(tab_idx, artwork=True, lit=('PLAY',)):
         x = ab_x0 + i * (ab_w + ab_gap)
         on = i == 0
         e.append(f'<rect x="{x:.2f}" y="{ab_y:.2f}" width="{ab_w:.2f}" height="{ab_h:.2f}" rx="3" style="fill: {ACCENT if on else DISP};stroke: {CREAM};stroke-miterlimit: 10"/>')
-        e.append(text(lab, x + ab_w / 2, ab_y + ab_h / 2 + 3.2, fill=BG if on else CREAM, size=9))
+        e.append(text(lab, x + ab_w / 2, ab_y + ab_h / 2 + 3.5, fill=BG if on else CREAM, size=10))
     line = f'fill: none;stroke: {CREAM};stroke-miterlimit: 10'
     # Performance jacks share one edge gap. Each CV jack and its trim is a unit,
     # with a wider gap between those units, and a still wider gap before CV 1.
