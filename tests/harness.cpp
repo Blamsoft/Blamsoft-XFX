@@ -12,6 +12,8 @@
 #include "simd.h"
 #include "effects.h"
 #include "delay.h"
+#include "chorus.h"
+#include "circular_mono.h"
 #include "circular.h"
 #include "oversample.h"
 #include "resample.h"
@@ -218,16 +220,17 @@ static void test_delay_feedback_loop() {
 	props.fx_delay_feedback_with_mod_value = 110.f;
 	delay_t delay(&props, &routing);
 
-	float knee = delay_feedback_saturate(1.5f);
-	float knee_neg = delay_feedback_saturate(-1.5f);
-	if (knee != 1.5f || knee_neg != -1.5f) fail("saturator is not transparent inside ±2");
+	float knee = delay_feedback_saturate(1.6f);
+	float knee_neg = delay_feedback_saturate(-1.6f);
+	float inside = delay_feedback_saturate(1.5f);
+	if (knee != 1.6f || knee_neg != -1.6f || inside != 1.5f) fail("saturator is not transparent inside ±1.6");
 	float h = 1e-3f;
-	float slope_lo = (delay_feedback_saturate(2.f) - delay_feedback_saturate(2.f - h)) / h;
-	float slope_hi = (delay_feedback_saturate(2.f + h) - delay_feedback_saturate(2.f)) / h;
-	if (std::fabs(slope_lo - 1.f) > 0.02f || std::fabs(slope_hi - 1.f) > 0.02f)
-		fail("saturator slope is not continuous at 2");
+	float slope_lo = (delay_feedback_saturate(1.6f) - delay_feedback_saturate(1.6f - h)) / h;
+	float slope_hi = (delay_feedback_saturate(1.6f + h) - delay_feedback_saturate(1.6f)) / h;
+	if (std::fabs(slope_lo - 1.f) > 0.02f || std::fabs(slope_hi - 1.f) > 0.05f)
+		fail("saturator slope is not continuous at 1.6");
 	float ceiling = delay_feedback_saturate(8.f);
-	if (!(ceiling > 2.99f && ceiling < 3.f)) fail("saturator does not approach 3");
+	if (!(ceiling > 1.99f && ceiling <= 2.f)) fail("saturator does not approach 2");
 
 	// Gain is applied before this saturator, so the stored peak solves y = sat(1.10*y).
 	float fixed = 0.5f;
@@ -238,7 +241,7 @@ static void test_delay_feedback_loop() {
 	if (osc < 0.f) return;
 	// The feedback DC blocker shifts the exact saturator fixed point. The loop must
 	// still self-oscillate and stay under the saturator ceiling.
-	if (osc < 2.4f || osc > 2.92f)
+	if (osc < 1.4f || osc > 2.05f)
 		fail("110% feedback did not settle into stable self-oscillation");
 
 	props.fx_delay_feedback_with_mod_value = 80.f;
@@ -1088,6 +1091,174 @@ static void poisonOne(const char* name, int which, bool phaserTempoZero, int sr)
 	if (g_fails == before) std::printf("%s poison ok\n", name);
 }
 
+static void setupChorus(data_t& props, float spread, float depth, float delayMs, float feedbackPct) {
+	props.prime();
+	props.fx_chorus_mix_filtered = 1.f;
+	props.fx_chorus_spread = spread;
+	props.fx_chorus_spread_filtered = spread;
+	props.fx_chorus_depth_filtered = depth;
+	props.fx_chorus_delay_filtered = delayMs / 30.f;
+	props.fx_chorus_delay_value = delayMs;
+	props.fx_chorus_feedback_filtered = (feedbackPct + 90.f) / 180.f;
+	props.fx_chorus_feedback_value = feedbackPct;
+	props.fx_chorus_rate_value = 0.35f;
+	props.fx_chorus_rate_filtered_prev = props.fx_chorus_rate_filtered;
+}
+
+static void test_chorus_spread_level() {
+	INTERNAL_SAMPLE_RATE = 48000;
+	const int sr = 48000;
+	const int n = sr;
+	const int skip = sr / 2;
+	const float freqs[] = {220.f, 1000.f, 5000.f, 0.f};
+	const char* names[] = {"220 Hz", "1 kHz", "5 kHz", "noise"};
+	for (int k = 0; k < 4; k++) {
+		data_t wideProps, monoProps;
+		setupChorus(wideProps, 1.f, 0.9f, 15.f, 0.f);
+		setupChorus(monoProps, 0.f, 0.9f, 15.f, 0.f);
+		chorus_t wide(&wideProps);
+		chorus_t mono(&monoProps);
+		double wE = 0, mE = 0, diff = 0;
+		int count = 0;
+		unsigned noise = 1u;
+		for (int i = 0; i < n; i++) {
+			float s;
+			if (freqs[k] == 0.f) {
+				noise = noise * 1664525u + 1013904223u;
+				s = ((noise >> 8) & 0xffff) / 32768.f - 1.f;
+			}
+			else
+				s = std::sin(2.f * 3.14159265f * freqs[k] * i / sr);
+			float4x32 in = {s, s, 0.f, 0.f};
+			float4x32 w = wide.tick(1, in);
+			float4x32 m = mono.tick(1, in);
+			if (i < skip) continue;
+			wE += 0.5 * ((double)w[0] * w[0] + (double)w[1] * w[1]);
+			mE += 0.5 * ((double)m[0] * m[0] + (double)m[1] * m[1]);
+			diff = std::max(diff, (double)std::fabs(m[0] - m[1]));
+			count++;
+		}
+		float wR = (float)std::sqrt(wE / count);
+		float mR = (float)std::sqrt(mE / count);
+		float db = 20.f * std::log10((mR + 1e-12f) / (wR + 1e-12f));
+		std::printf("chorus spread %s  %.2f dB (0: %.3f Vrms, 1: %.3f Vrms) L-R %.4f\n", names[k], db, mR * 5.f, wR * 5.f, diff * 5.f);
+		if (std::fabs(db) > 3.f) fail("chorus spread 0 vs 1 level is outside 3 dB");
+		if (diff > 1e-3) fail("chorus spread 0 is not mono");
+	}
+}
+
+static void test_chorus_cubic() {
+	INTERNAL_SAMPLE_RATE = 48000;
+	const int sr = 48000;
+	const float freqs[] = {8000.f, 16000.f};
+	for (float freq : freqs) {
+		circular_buffer_mono_t line(false);
+		double eLin = 0, eCub = 0, eSig = 0;
+		int count = 0;
+		const int n = sr / 2;
+		for (int i = 0; i < n; i++) {
+			float x = std::sin(2.f * 3.14159265f * freq * i / sr);
+			line.pushSample(x);
+			line.popSample();
+			float d = 24.f + 6.f * std::sin(2.f * 3.14159265f * 5.f * i / sr);
+			if (i < 200) continue;
+			float lin = line.delayed(d);
+			float cub = line.delayed_cubic(d);
+			float ref = std::sin(2.f * 3.14159265f * freq * ((float)i - d) / sr);
+			eLin += (double)(lin - ref) * (lin - ref);
+			eCub += (double)(cub - ref) * (cub - ref);
+			eSig += (double)ref * ref;
+			count++;
+		}
+		float linDb = 10.f * std::log10((float)(eLin / eSig));
+		float cubDb = 10.f * std::log10((float)(eCub / eSig));
+		std::printf("chorus interp %.0f Hz linear %.1f dB cubic %.1f dB\n", freq, linDb, cubDb);
+		if (freq < 10000.f) {
+			if (!(cubDb < -30.f)) fail("8 kHz cubic interpolation is not about -33 dB");
+		}
+		else if (!(cubDb < -12.f))
+			fail("16 kHz cubic interpolation is not about -13 dB");
+		if (!(cubDb < linDb - 2.f)) fail("cubic interpolation did not beat linear");
+	}
+}
+
+static void test_delay_ceiling() {
+	INTERNAL_SAMPLE_RATE = 48000;
+	data_t props;
+	routing_t routing;
+	props.fx_delay_mode = FX_DELAY_MODE_NORMAL_100PERCENT_SPREAD;
+	props.fx_delay_left_sync = 0;
+	props.fx_delay_right_sync = 0;
+	props.fx_delay_left_free = 0.01f;
+	props.fx_delay_right_free = 0.01f;
+	props.fx_delay_mod_amt_with_mod_filtered = 0.f;
+	props.fx_delay_tone_with_mod_value = 0.f;
+	props.fx_delay_width = 1.f;
+	props.fx_delay_mix_with_mod_filtered = 1.f;
+	props.fx_delay_feedback_with_mod_value = 110.f;
+	delay_t delay(&props, &routing);
+	const int sr = 48000;
+	const int attack = sr / 2;
+	const int total = sr * 2;
+	float peak = 0.f;
+	bool finite = true;
+	for (int i = 0; i < total; i++) {
+		float env = i < attack ? (float)i / (float)attack : 1.f;
+		float s = env * std::sin(2.f * 3.14159265f * 220.f * i / sr);
+		float4x32 in = {s, s, 0.f, 0.f};
+		float4x32 o = delay.tick(1, in);
+		if (!std::isfinite(o[0]) || !std::isfinite(o[1])) finite = false;
+		peak = std::max(peak, std::fabs(o[0]));
+		peak = std::max(peak, std::fabs(o[1]));
+	}
+	std::printf("delay 110%% slow 220 Hz peak %.2f V\n", peak * 5.f);
+	if (!finite) fail("delay ceiling run was not finite");
+	if (peak * 5.f > 10.5f) fail("110% feedback peak is above about 10 V");
+
+	props.fx_delay_feedback_with_mod_value = 99.f;
+	delay_t quiet(&props, &routing);
+	float quietPeak = 0.f;
+	for (int i = 0; i < sr; i++) {
+		float s = 0.2f * std::sin(2.f * 3.14159265f * 220.f * i / sr);
+		float4x32 in = {s, s, 0.f, 0.f};
+		float4x32 o = quiet.tick(1, in);
+		quietPeak = std::max(quietPeak, std::fabs(o[0]));
+	}
+	std::printf("delay 99%% modest peak %.2f V\n", quietPeak * 5.f);
+	if (quietPeak * 5.f > 8.f) fail("99% feedback with a modest tone left the linear region");
+	if (delay_feedback_saturate(1.2f) != 1.2f || delay_feedback_saturate(-0.4f) != -0.4f)
+		fail("feedback below 8 V is not bit-identical");
+}
+
+static void test_chorus_feedback_ceiling() {
+	INTERNAL_SAMPLE_RATE = 48000;
+	data_t props;
+	setupChorus(props, 1.f, 1.f, 0.f, 90.f);
+	chorus_t chorus(&props);
+	const int sr = 48000;
+	float peak = 0.f;
+	double energy = 0;
+	int n = 0;
+	bool finite = true;
+	for (int i = 0; i < sr; i++) {
+		float s = std::sin(2.f * 3.14159265f * 440.f * i / sr);
+		float4x32 in = {s, s, 0.f, 0.f};
+		float4x32 o = chorus.tick(1, in);
+		if (!std::isfinite(o[0]) || !std::isfinite(o[1])) finite = false;
+		peak = std::max(peak, std::fabs(o[0]));
+		peak = std::max(peak, std::fabs(o[1]));
+		if (i > sr / 2) {
+			energy += (double)o[0] * o[0];
+			n++;
+		}
+	}
+	float rmsV = (float)std::sqrt(energy / n) * 5.f;
+	std::printf("chorus feedback +90%% peak %.2f V rms %.2f V\n", peak * 5.f, rmsV);
+	if (!finite) fail("chorus feedback run was not finite");
+	if (peak * 5.f > 10.5f) fail("chorus feedback peak is above about 10 V");
+	if (delay_feedback_saturate(1.f) != 1.f) fail("chorus knee changes samples below 8 V");
+}
+
 int main() {
 	extern int chainCheckLeaks();
 	if (std::getenv("LEAK_ONLY")) {
@@ -1112,6 +1283,10 @@ int main() {
 	}
 	test_play_pos_wrap();
 	test_spread_dc();
+	test_chorus_spread_level();
+	test_chorus_cubic();
+	test_delay_ceiling();
+	test_chorus_feedback_ceiling();
 	// The module's own accumulator is checked with the self-tests.
 	// tiny input must not come back as a denormal
 	{
@@ -1123,7 +1298,7 @@ int main() {
 		if (bad(o[0]) || bad(o[1])) fail("denormal escaped the chain");
 		else std::printf("denormal flush ok (%.3g)\n", o[0]);
 	}
-	for (int sr : {24000, 48000}) {
+	for (int sr : {24000, 44100, 96000}) {
 		poisonOne("comp", 0, false, sr);
 		poisonOne("eq", 1, false, sr);
 		poisonOne("chorus", 2, false, sr);
@@ -1211,6 +1386,8 @@ int main() {
 	if (chainCheckEnable()) return 1;
 	if (chainCheckFinite()) return 1;
 	extern int chainCheckLowRate();
+	extern int chainCheckBypassBeat();
+	if (chainCheckBypassBeat()) return 1;
 	if (chainCheckLowRate()) return 1;
 	if (chainCheckLeaks()) return 1;
 	std::printf("all checks passed\n");
