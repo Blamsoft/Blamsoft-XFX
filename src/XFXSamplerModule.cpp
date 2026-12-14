@@ -2384,36 +2384,6 @@ static bool samplerSpeedText(float speed, char* buf, int n) {
 	return true;
 }
 
-// The function pills leave only 3 px between them, so this readout sits in
-// the open band under the strip, between the VEL and CV 1 labels.
-// Box is panel (119.5, 250.5) size 38.5×15.5. Measured gaps: divider 3.0,
-// VEL label 10.9, CV 1 label 10.7, jack tops 2.5.
-struct SpeedReadout : Widget {
-	XFXSamplerModule* module = NULL;
-	void draw(const DrawArgs& args) override {
-		if (!module)
-			return;
-		char text[16];
-		if (!samplerSpeedText(module->effectiveSpeed(), text, (int)sizeof text))
-			return;
-		NVGcolor col = nvgRGB(0xff, 0xce, 0x3a);
-		nvgBeginPath(args.vg);
-		nvgRoundedRect(args.vg, 0.f, 0.f, box.size.x, box.size.y, box.size.y * 0.25f);
-		nvgStrokeColor(args.vg, col);
-		nvgStrokeWidth(args.vg, 1.f);
-		nvgStroke(args.vg);
-		std::shared_ptr<Font> font;
-		if (APP && APP->window)
-			font = APP->window->loadFont(asset::plugin(pluginInstance, "res/Segment14.ttf"));
-		nvgFontSize(args.vg, 9.f);
-		if (font)
-			nvgFontFaceId(args.vg, font->handle);
-		nvgFillColor(args.vg, col);
-		nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
-		nvgText(args.vg, box.size.x * 0.5f, box.size.y * 0.5f + 0.5f, text, NULL);
-	}
-};
-
 struct LcdCell : ParamWidget {
 	int index = 0;
 	void draw(const DrawArgs& args) override {
@@ -2648,9 +2618,36 @@ struct WaveDisplay : Widget {
 			nvgText(args.vg, 6.f, 1.f, modeName, NULL);
 			nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_TOP);
 			nvgText(args.vg, box.size.x * 0.5f, 1.f, kEngineLcd[engine], NULL);
+			char speedText[16];
+			bool showSpeed = samplerSpeedText(module->effectiveSpeed(), speedText, (int)sizeof speedText);
+			// 4 px inset. The badge sits on the caption row, to the right of the
+			// root text, and is drawn after the playheads so a line does not cut
+			// the digits. The rest of each playhead stays visible below it.
+			float badgeW = 0.f;
+			if (showSpeed)
+				badgeW = 8.f * 0.65f * (float)std::strlen(speedText) + 8.f;
+			float rootRight = showSpeed ? (box.size.x - 4.f - badgeW - 4.f) : (box.size.x - 6.f);
 			nvgFillColor(args.vg, nvgRGB(0xc6, 0xc6, 0xc6));
 			nvgTextAlign(args.vg, NVG_ALIGN_RIGHT | NVG_ALIGN_TOP);
-			nvgText(args.vg, box.size.x - 6.f, 1.f, right, NULL);
+			nvgText(args.vg, rootRight, 1.f, right, NULL);
+			if (showSpeed) {
+				float x = box.size.x - 4.f - badgeW;
+				float y = 4.f;
+				float h = 12.f;
+				nvgBeginPath(args.vg);
+				nvgRoundedRect(args.vg, x, y, badgeW, h, 2.f);
+				nvgFillColor(args.vg, nvgRGB(0x20, 0x20, 0x20));
+				nvgFill(args.vg);
+				std::shared_ptr<Font> font;
+				if (APP && APP->window)
+					font = APP->window->loadFont(asset::plugin(pluginInstance, "res/Segment14.ttf"));
+				nvgFontSize(args.vg, 8.f);
+				if (font)
+					nvgFontFaceId(args.vg, font->handle);
+				nvgFillColor(args.vg, nvgRGB(0xff, 0xce, 0x3a));
+				nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+				nvgText(args.vg, x + badgeW * 0.5f, y + h * 0.5f + 0.5f, speedText, NULL);
+			}
 		}
 	}
 };
@@ -2790,11 +2787,6 @@ struct XFXSamplerWidget : ModuleWidget {
 			cell->initParamQuantity();
 			addParam(cell);
 		}
-		SpeedReadout* speed = new SpeedReadout();
-		speed->module = module;
-		speed->box.pos = Vec(119.5f, 250.5f);
-		speed->box.size = Vec(38.5f, 15.5f);
-		addChild(speed);
 	}
 
 	void applyTab(int tab) {
