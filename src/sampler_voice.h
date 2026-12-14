@@ -198,7 +198,8 @@ inline int samplerVoiceCount(int pitchChannels, int gateChannels) {
 
 // XFX Wave: midi = 60 + 12 * pitch volts. 0 V is MIDI 60, the unity pitch.
 inline int samplerNote(float volts) {
-	int note = (int)(60.f + 12.f * volts + (volts >= 0.f ? 0.5f : -0.5f));
+	// Truncating toward zero made -1 V land on 47 instead of 48.
+	int note = (int)floorf(60.f + 12.f * volts + 0.5f);
 	if (note < 0)
 		note = 0;
 	if (note > 127)

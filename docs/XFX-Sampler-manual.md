@@ -18,7 +18,7 @@ Playback follows XFX Wave and XFX F-35.
 - The right-click item "Sum outputs to mono" adds the voices into one stereo pair. XFX Wave and XFX F-35 do not have this switch. It is here because a sampler patch often wants a single output.
 - The recorder is shared. Polyphonic cables on IN I and IN II are summed. They are not one loop per channel.
 
-0 V on V/OCT is MIDI note 60. Playback ratio is `2^((note - ROOT + PITCH) / 12)`. ROOT defaults to C4, which is note 60, so 0 V is unity before the Pitch knob. 1 V is one octave up. With V/OCT unplugged, the voice plays at ROOT. A matching key zone's root and tracking replace ROOT.
+0 V on V/OCT is MIDI note 60. Playback ratio is `2^((note - ROOT + PITCH) / 12)`. ROOT defaults to C4, which is note 60, so 0 V is unity before the Pitch knob. 1 V is one octave up. With V/OCT unplugged, every voice is 0 V, so the ratio is 1 and the buffer plays at the pitch it was recorded. ENGINE OFF uses that ratio and does not varispeed with the Speed knob. A matching key zone's root and tracking replace ROOT.
 
 ## Key zones
 
@@ -66,7 +66,7 @@ The screen shows the mode, the engine, the bank, the root note, the waveform, an
 
 ## Engines
 
-The Engine knob, on the GRAIN tab, is OFF, STRETCH, or GRANULAR. The same words are the tooltip and the center of the display. OFF plays like tape, so pitch follows speed. STRETCH changes speed without changing pitch. GRANULAR plays grains. The printed knob label stays ENGINE.
+The Engine knob, on the GRAIN tab, is OFF, RESAMPLE, STRETCH, or GRANULAR. OFF plays at the V/Oct pitch, the same ratio as RESAMPLE, and Speed does not varispeed it. RESAMPLE changes pitch without changing length. STRETCH changes speed without changing pitch. GRANULAR plays grains. The printed knob label stays ENGINE.
 
 OFF is a linear read, or cubic from the right-click menu. STRETCH is an overlap-add of 1024-sample frames with a hop of 512, so time and pitch can move separately. GRANULAR runs 16 grains per voice. Grain size runs from 5 ms to 500 ms. Grain density is how often a new grain starts, in grains per second, and it also follows the grain size. Start position is where in the buffer a grain begins. Position spray is a random offset, up to the shown percent of the buffer on either side of that start. Scan speed is how fast a grain moves, in multiples of the pitch, and a negative value plays backwards. A scan value within ±0.02 still plays at 1x. Grain window shape runs from a smooth Hann window at 0 percent to a sharp rectangle at 100 percent. Random detune is the peak random pitch of a grain, in cents. Stereo spread at 0 percent keeps every grain centered, and at 100 percent pans each grain at random. The grain starts come from an xorshift generator seeded per voice, not from Rack's random source. Blur is applied after the engine. It mixes the dry engine with a 512-point FFT smear that uses a Hann window and 50 percent overlap. At 0 percent, Blur is a straight copy of the engine output.
 

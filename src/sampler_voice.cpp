@@ -468,6 +468,23 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 		outR = 0.f;
 		return;
 	}
+	float pitchAbs = render.pitchRatio < 0.f ? -render.pitchRatio : render.pitchRatio;
+	float speedAbs = render.timeRate < 0.f ? -render.timeRate : render.timeRate;
+	// No time-stretch: the read is the same tape path as ENGINE OFF, so a
+	// ratio of 1 is the recorded signal rather than a splice.
+	if (pitchAbs > 0.001f && fabsf(pitchAbs - speedAbs) < 1e-3f) {
+		voice.phase = voice.analysis;
+		SamplerRender tape = render;
+		float dir = render.timeRate < 0.f ? -1.f : 1.f;
+		tape.timeRate = dir * pitchAbs;
+		tape.pitchRatio = 1.f;
+		tape.engine = 0;
+		renderTape(voice, store, buffer, origin, length, tape, outL, outR);
+		voice.analysis = voice.phase;
+		voice.stretchAge = 0;
+		voice.stretchHasPrev = 0;
+		return;
+	}
 	int playHop = voice.stretchHop > 1 ? voice.stretchHop : 512;
 	if (voice.stretchAge <= 0 || voice.stretchAge >= playHop) {
 		float pitch = render.pitchRatio;

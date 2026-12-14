@@ -20,6 +20,163 @@
 #include <pmmintrin.h>
 #endif
 
+static const char kSamplerB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static std::string samplerBase64(const uint8_t* data, size_t n) {
+	std::string out;
+	out.reserve(((n + 2) / 3) * 4);
+	for (size_t i = 0; i < n; i += 3) {
+		unsigned v = (unsigned)data[i] << 16;
+		int have = 1;
+		if (i + 1 < n) {
+			v |= (unsigned)data[i + 1] << 8;
+			have++;
+		}
+		if (i + 2 < n) {
+			v |= (unsigned)data[i + 2];
+			have++;
+		}
+		out.push_back(kSamplerB64[(v >> 18) & 63]);
+		out.push_back(kSamplerB64[(v >> 12) & 63]);
+		out.push_back(have > 1 ? kSamplerB64[(v >> 6) & 63] : '=');
+		out.push_back(have > 2 ? kSamplerB64[v & 63] : '=');
+	}
+	return out;
+}
+
+static int samplerB64Val(char c) {
+	if (c >= 'A' && c <= 'Z')
+		return c - 'A';
+	if (c >= 'a' && c <= 'z')
+		return c - 'a' + 26;
+	if (c >= '0' && c <= '9')
+		return c - '0' + 52;
+	if (c == '+')
+		return 62;
+	if (c == '/')
+		return 63;
+	return -1;
+}
+
+static bool samplerUnbase64(const char* text, std::vector<uint8_t>& out) {
+	out.clear();
+	if (!text)
+		return false;
+	unsigned acc = 0;
+	int bits = 0;
+	for (const char* p = text; *p; p++) {
+		if (*p == '=' || *p == '\n' || *p == '\r' || *p == ' ')
+			continue;
+		int v = samplerB64Val(*p);
+		if (v < 0)
+			return false;
+		acc = (acc << 6) | (unsigned)v;
+		bits += 6;
+		if (bits >= 8) {
+			bits -= 8;
+			out.push_back((uint8_t)((acc >> bits) & 0xff));
+		}
+	}
+	return true;
+}
+
+// 16-bit stereo with a peak, so a restored buffer matches the ear and a
+// two-minute take stays about half the size of raw float32. Rack deletes
+// the module storage directory on remove, so undo cannot read bufferA.wav.
+static json_t* samplerBufferToJson(SamplerStore& store, int buffer, int rate) {
+	json_t* o = json_object();
+	int frames = store.length(buffer);
+	if (frames < 0)
+		frames = 0;
+	json_object_set_new(o, "frames", json_integer(frames));
+	json_object_set_new(o, "rate", json_integer(rate > 0 ? rate : 48000));
+	if (frames < 1)
+		return o;
+	float peak = 0.f;
+	for (int i = 0; i < frames; i++) {
+		float l = 0.f, r = 0.f;
+		store.read(buffer, i, l, r);
+		float a = std::fabs(l) > std::fabs(r) ? std::fabs(l) : std::fabs(r);
+		if (a > peak)
+			peak = a;
+	}
+	if (!(peak > 0.f))
+		peak = 1.f;
+	std::vector<uint8_t> pcm((size_t)frames * 4);
+	for (int i = 0; i < frames; i++) {
+		float l = 0.f, r = 0.f;
+		store.read(buffer, i, l, r);
+		auto q = [&](float s) -> int {
+			float x = s / peak * 32767.f;
+			if (x > 32767.f)
+				x = 32767.f;
+			if (x < -32767.f)
+				x = -32767.f;
+			return (int)std::floor(x + (x >= 0.f ? 0.5f : -0.5f));
+		};
+		int sl = q(l);
+		int sr = q(r);
+		size_t at = (size_t)i * 4;
+		pcm[at] = (uint8_t)(sl & 0xff);
+		pcm[at + 1] = (uint8_t)((sl >> 8) & 0xff);
+		pcm[at + 2] = (uint8_t)(sr & 0xff);
+		pcm[at + 3] = (uint8_t)((sr >> 8) & 0xff);
+	}
+	json_object_set_new(o, "peak", json_real(peak));
+	std::string b64 = samplerBase64(pcm.data(), pcm.size());
+	json_object_set_new(o, "pcm", json_string(b64.c_str()));
+	return o;
+}
+
+static bool samplerBufferFromJson(json_t* o, std::vector<float>& left, std::vector<float>& right) {
+	left.clear();
+	right.clear();
+	if (!o)
+		return false;
+	json_t* pcm = json_object_get(o, "pcm");
+	if (!pcm || !json_is_string(pcm))
+		return false;
+	std::vector<uint8_t> raw;
+	if (!samplerUnbase64(json_string_value(pcm), raw) || raw.size() < 4 || (raw.size() % 4) != 0)
+		return false;
+	float peak = 1.f;
+	json_t* pk = json_object_get(o, "peak");
+	if (pk)
+		peak = (float)json_number_value(pk);
+	if (!(peak > 0.f))
+		peak = 1.f;
+	int frames = (int)(raw.size() / 4);
+	left.resize((size_t)frames);
+	right.resize((size_t)frames);
+	for (int i = 0; i < frames; i++) {
+		size_t at = (size_t)i * 4;
+		int sl = (int)raw[at] | ((int)raw[at + 1] << 8);
+		int sr = (int)raw[at + 2] | ((int)raw[at + 3] << 8);
+		if (sl & 0x8000)
+			sl -= 65536;
+		if (sr & 0x8000)
+			sr -= 65536;
+		left[(size_t)i] = (float)sl / 32767.f * peak;
+		right[(size_t)i] = (float)sr / 32767.f * peak;
+	}
+	return true;
+}
+
+static void samplerReleaseTake(SamplerTake* take) {
+	if (!take)
+		return;
+	for (int i = 0; i < take->ownedCount; i++) {
+		if (!take->owned[i])
+			continue;
+		delete[] take->owned[i]->left;
+		delete[] take->owned[i]->right;
+		delete take->owned[i];
+		take->owned[i] = 0;
+	}
+	take->ownedCount = 0;
+	delete take;
+}
+
 // Shared recorder plus up to 16 playback voices.
 // Polyphony matches XFX Wave (src/XFXWaveModule.cpp: channel count from the
 // pitch input, floor of 1, one voice struct per channel, midi = 60 + 12*V)
@@ -131,6 +288,10 @@ struct XFXSamplerModule : Module {
 	int armSeek;
 	std::atomic<int> statusCode;
 	std::string patchDir;
+	// Bit 0/1: that buffer was restored from JSON, so onAdd must not replace it
+	// with a patch-storage WAV Rack is about to delete.
+	int jsonAudio;
+	std::string loadedPath[2];
 	std::thread loadThread;
 	std::thread saveThread;
 	std::atomic<int> ioStop;
@@ -322,7 +483,7 @@ struct XFXSamplerModule : Module {
 		lin(PLAY_LENGTH, 1.f, "Play - Length", "%", 0.f, 100.f);
 		lin(PLAY_GLIDE, 0.f, "Play - Glide", "", 0.f, 1.f);
 		configSwitch(PLAY_ENGINE, 0.f, 3.f, 0.f, "Engine", {"OFF", "RESAMPLE", "STRETCH", "GRANULAR"});
-		paramQuantities[PLAY_ENGINE]->description = "OFF plays like tape, so pitch follows speed; RESAMPLE changes pitch without changing length; STRETCH changes speed without changing pitch; GRANULAR plays grains.";
+		paramQuantities[PLAY_ENGINE]->description = "OFF plays at the V/Oct pitch, the same ratio as RESAMPLE, and Speed does not varispeed it. RESAMPLE changes pitch without changing length. STRETCH changes speed without changing pitch. GRANULAR plays grains.";
 		stepped(PLAY_SLICES, 0.f, 63.f, 0.f, "Play - Slices");
 		stepped(PLAY_SLICE, 0.f, 63.f, 0.f, "Play - Slice");
 		stepped(PLAY_DIRECTION, 0.f, 2.f, 0.f, "Play - Direction");
@@ -403,6 +564,9 @@ struct XFXSamplerModule : Module {
 		cropFlash = 0;
 		cropThresholdDb = -60.f;
 		monitorMix = 0.f;
+		jsonAudio = 0;
+		loadedPath[0].clear();
+		loadedPath[1].clear();
 		bankPick.store(0);
 		playheadNorm.store(-1.f);
 		playheadBuffer.store(0);
@@ -560,6 +724,15 @@ struct XFXSamplerModule : Module {
 		for (int i = 0; i < kCvCount; i++)
 			json_array_append_new(c, json_integer(cvAssign[i]));
 		json_object_set_new(root, "cvAssign", c);
+		int rate = sampleRateHeld > 0 ? sampleRateHeld : 48000;
+		json_t* audio = json_array();
+		for (int b = 0; b < 2; b++) {
+			json_t* one = samplerBufferToJson(store, b, rate);
+			if (!loadedPath[b].empty())
+				json_object_set_new(one, "path", json_string(loadedPath[b].c_str()));
+			json_array_append_new(audio, one);
+		}
+		json_object_set_new(root, "audio", audio);
 		return root;
 	}
 
@@ -629,6 +802,37 @@ struct XFXSamplerModule : Module {
 				if (v < -1 || (v >= NUM_PARAMS && v != kTargetVelocity && v != kTargetPhasor && v != kTargetRedo && v != kTargetDivide))
 					v = -1;
 				cvAssign[i] = v;
+			}
+		}
+		jsonAudio = 0;
+		json_t* audio = json_object_get(root, "audio");
+		if (audio) {
+			for (int b = 0; b < 2 && b < (int)json_array_size(audio); b++) {
+				json_t* one = json_array_get(audio, b);
+				if (!one)
+					continue;
+				std::vector<float> left;
+				std::vector<float> right;
+				bool queued = false;
+				if (samplerBufferFromJson(one, left, right) && !left.empty()) {
+					SamplerTake* take = samplerTakeFromFrames(b, left, right);
+					if (take) {
+						SamplerTake* expected = 0;
+						if (store.loadSlot[b].compare_exchange_strong(expected, take))
+							queued = true;
+						else
+							samplerReleaseTake(take);
+					}
+				}
+				json_t* path = json_object_get(one, "path");
+				if (path && json_is_string(path))
+					loadedPath[b] = json_string_value(path);
+				if (!queued && path && json_is_string(path)) {
+					requestLoad(b, loadedPath[b]);
+					if (loadThread.joinable())
+						loadThread.join();
+				}
+				jsonAudio |= 1 << b;
 			}
 		}
 		for (int i = 0; i < 8; i++)
@@ -799,6 +1003,7 @@ struct XFXSamplerModule : Module {
 			return;
 		if (loadThread.joinable())
 			loadThread.join();
+		loadedPath[buffer] = path;
 		loadThread = std::thread([this, buffer, path]() {
 			std::vector<float> left;
 			std::vector<float> right;
@@ -893,10 +1098,12 @@ struct XFXSamplerModule : Module {
 				return;
 			}
 		}
-		requestLoad(0, dir + "/bufferA.wav");
+		if ((jsonAudio & 1) == 0)
+			requestLoad(0, dir + "/bufferA.wav");
 		if (loadThread.joinable())
 			loadThread.join();
-		requestLoad(1, dir + "/bufferB.wav");
+		if ((jsonAudio & 2) == 0)
+			requestLoad(1, dir + "/bufferB.wav");
 	}
 
 	void onSampleRateChange(const SampleRateChangeEvent& e) override {
@@ -1093,6 +1300,8 @@ struct XFXSamplerModule : Module {
 		int len = store.length(store.active);
 		int recLen = store.length(recBuffer);
 		bool wantRec = recLatched != 0;
+		if (wantRec && recBuffer >= 0 && recBuffer <= 1)
+			loadedPath[recBuffer].clear();
 		if (mode == 2 && wantRec && !recAway) {
 			float level = std::fabs(L) > std::fabs(R) ? std::fabs(L) : std::fabs(R);
 			float db = -60.f + 60.f * params[LOOP_THRESHOLD].getValue();
@@ -1739,20 +1948,30 @@ struct XFXSamplerModule : Module {
 			glideRate[c] += (targetRate - glideRate[c]) * follow;
 			float usedRate = glide <= 0.001f ? targetRate : glideRate[c];
 			float usedSpeed = ratio != 0.f ? usedRate / ratio : usedRate;
-			float usedPitch = ratio;
-			if (engine == 1) {
-				if (glide > 0.001f)
-					glidePitch[c] += (ratio - glidePitch[c]) * follow;
-				else
-					glidePitch[c] = ratio;
-				usedPitch = glidePitch[c];
-				if (usedPitch < 0.001f)
-					usedPitch = 0.001f;
-			}
+			if (glide > 0.001f)
+				glidePitch[c] += (ratio - glidePitch[c]) * follow;
+			else
+				glidePitch[c] = ratio;
+			float musical = glidePitch[c];
+			float pitched = musical < 0.001f ? 0.001f : musical;
+			float dir = speed < 0.f ? -1.f : 1.f;
 			SamplerRender render;
 			render.engine = engine;
-			render.timeRate = engine == 1 ? speed : usedSpeed;
-			render.pitchRatio = engine == 1 ? usedPitch : ratio;
+			// OFF used to multiply Speed into the read, so an unpatched V/Oct
+			// still played flat whenever Speed was not 1. RESAMPLE keeps Speed
+			// as time and the musical ratio as pitch. OFF now uses that ratio.
+			if (engine == 0) {
+				render.timeRate = std::fabs(speed) < 1e-4f ? 0.f : dir * pitched;
+				render.pitchRatio = 1.f;
+			}
+			else if (engine == 1) {
+				render.timeRate = speed;
+				render.pitchRatio = pitched;
+			}
+			else {
+				render.timeRate = usedSpeed;
+				render.pitchRatio = musical;
+			}
 			render.interp = interp;
 			render.sampleRate = args.sampleRate;
 			render.blur = blur;
@@ -1832,7 +2051,7 @@ struct XFXSamplerModule : Module {
 				seamPhase[c] += (double)speed;
 			}
 			if (playMode != kModeLoop && voices[c].envStage != 0 && win >= 2) {
-				float step = engine == 0 ? std::fabs(usedRate) : (engine == 1 ? std::fabs(speed) : std::fabs(usedSpeed));
+				float step = engine == 0 ? pitched : (engine == 1 ? std::fabs(speed) : std::fabs(usedSpeed));
 				if (step < 1e-4f)
 					step = 1e-4f;
 				voices[c].played += (double)step;
@@ -2980,6 +3199,7 @@ int samplerCheckAll(const char* pluginDir) {
 	fails += samplerFail(samplerVoiceCount(20, 1) == 16, "voice count caps at 16");
 	fails += samplerFail(samplerNote(0.f) == 60, "0 V is MIDI 60");
 	fails += samplerFail(samplerNote(1.f) == 72, "1 V is MIDI 72");
+	fails += samplerFail(samplerNote(-1.f) == 48, "-1 V is MIDI 48");
 	fails += samplerFail(m->store.allocsInProcess.load() == 0, "record and play allocate nothing on the audio thread");
 	fails += samplerFail(kMaxPages * kPageFrames >= 120 * 96000, "page table covers 120 seconds at 96 kHz");
 
@@ -3734,7 +3954,7 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(engineQ && engineQ->name == "Engine", "engine name");
 		fails += samplerFail(engineSwitch && engineSwitch->labels.size() == 4, "engine has four labels");
 		fails += samplerFail(engineSwitch && engineSwitch->labels[0] == "OFF" && engineSwitch->labels[1] == "RESAMPLE" && engineSwitch->labels[2] == "STRETCH" && engineSwitch->labels[3] == "GRANULAR", "engine labels are OFF, RESAMPLE, STRETCH, and GRANULAR");
-		fails += samplerFail(engineQ && engineQ->description.find("pitch follows speed") != std::string::npos && engineQ->description.find("RESAMPLE changes pitch") != std::string::npos, "engine description explains the four settings");
+		fails += samplerFail(engineQ && engineQ->description.find("same ratio as RESAMPLE") != std::string::npos && engineQ->description.find("RESAMPLE changes pitch") != std::string::npos, "engine description explains the four settings");
 		auto* grainSize = dynamic_cast<XFXSamplerModule::SamplerQuantity*>(fresh->paramQuantities[XFXSamplerModule::GRAIN_SIZE]);
 		fresh->params[XFXSamplerModule::GRAIN_SIZE].setValue(0.f);
 		fails += samplerFail(grainSize && std::fabs(grainSize->getDisplayValue() - 5.f) < 0.05f, "grain size starts at 5 ms");
@@ -5291,6 +5511,299 @@ int samplerCheckAll(const char* pluginDir) {
 		std::printf("granular 0.5 s after swap %.2f Hz (%+.2f cents, %d cycles)\n", lateHz, lateCents, cycles);
 		fails += samplerFail(std::fabs(lateCents) <= 5.f, "granular pitch after SWAP stays on the source");
 		delete gr;
+	}
+	{
+		auto hzOf = [&](XFXSamplerModule* mod, int ch, int n) {
+			double sum = 0.0;
+			int cycles = 0;
+			float prev = 0.f;
+			double prevT = -1.0;
+			for (int i = 0; i < n; i++) {
+				mod->process(pargs);
+				float y = mod->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(ch);
+				if (i > 0 && prev <= 0.f && y > 0.f) {
+					float den = y - prev;
+					double t = (double)(i - 1) + (den != 0.f ? (double)(-prev / den) : 0.0);
+					if (prevT >= 0.0) {
+						sum += t - prevT;
+						cycles++;
+					}
+					prevT = t;
+				}
+				prev = y;
+			}
+			return cycles > 2 ? (float)(48000.0 / (sum / (double)cycles)) : 0.f;
+		};
+		auto prep = [&](XFXSamplerModule* mod, int mode, int engine, float speed, float semis) {
+			mod->params[XFXSamplerModule::PLAY_MODE].setValue((float)mode);
+			mod->params[XFXSamplerModule::PLAY_ENGINE].setValue((float)engine);
+			mod->params[XFXSamplerModule::PLAY_SPEED].setValue(speed);
+			mod->params[XFXSamplerModule::PLAY_PITCH].setValue(semis);
+			mod->params[XFXSamplerModule::PLAY_START].setValue(0.f);
+			mod->params[XFXSamplerModule::PLAY_LENGTH].setValue(1.f);
+			mod->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+			mod->params[XFXSamplerModule::GRAIN_SPRAY].setValue(0.f);
+			mod->params[XFXSamplerModule::GRAIN_DETUNE].setValue(0.f);
+			mod->params[XFXSamplerModule::GRAIN_SCAN].setValue(1.f);
+			mod->params[XFXSamplerModule::GRAIN_SHAPE].setValue(1.f);
+			mod->params[XFXSamplerModule::GRAIN_BLUR].setValue(0.f);
+			mod->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+			mod->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+			mod->params[XFXSamplerModule::FN_PLAY].setValue(mode == 2 ? 1.f : 0.f);
+			mod->resetTransport();
+			for (int c = 0; c < kSamplerVoices; c++)
+				mod->voices[c].reset();
+		};
+		const int toneN = 48000;
+		auto fill440 = [&](XFXSamplerModule* mod) {
+			for (int i = 0; i < toneN; i++) {
+				float s = 0.5f * std::sin(2.f * 3.14159265f * 440.f * (float)i / 48000.f);
+				mod->store.write(0, i, s, s);
+			}
+		};
+		const char* engName[] = {"OFF", "RESAMPLE", "STRETCH", "GRANULAR"};
+		std::printf("unpatched V/Oct, speed 1\n");
+		for (int mode = 0; mode <= 2; mode += 2) {
+			for (int engine = 0; engine < 4; engine++) {
+				XFXSamplerModule* mod = new XFXSamplerModule;
+				fill440(mod);
+				prep(mod, mode, engine, 1.f, 0.f);
+				mod->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+				mod->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+				for (int i = 0; i < 1000; i++)
+					mod->process(pargs);
+				float hz = hzOf(mod, 0, 4000);
+				std::printf("  mode %d %s %.2f Hz\n", mode, engName[engine], hz);
+				char msg[80];
+				std::snprintf(msg, sizeof msg, "%s unpatched plays 440 Hz", engName[engine]);
+				fails += samplerFail(std::fabs(hz - 440.f) / 440.f < 0.005f, msg);
+				delete mod;
+			}
+		}
+		std::printf("Andrew speed 0.8202, V/Oct unpatched\n");
+		for (int engine = 0; engine < 2; engine++) {
+			XFXSamplerModule* mod = new XFXSamplerModule;
+			fill440(mod);
+			prep(mod, 3, engine, 0.8202f, 0.f);
+			mod->inputs[XFXSamplerModule::GATE_INPUT].channels = 3;
+			for (int c = 0; c < 3; c++)
+				mod->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, c);
+			for (int i = 0; i < 1500; i++)
+				mod->process(pargs);
+			float hz = hzOf(mod, 0, 4000);
+			std::printf("  %s %.2f Hz\n", engName[engine], hz);
+			char msg[80];
+			std::snprintf(msg, sizeof msg, "%s at speed 0.82 stays on the recorded pitch", engName[engine]);
+			fails += samplerFail(std::fabs(hz - 440.f) / 440.f < 0.005f, msg);
+			delete mod;
+		}
+		const float volts[] = {0.f, 1.f, -1.f};
+		const float expectV[] = {440.f, 880.f, 220.f};
+		for (int vi = 0; vi < 3; vi++) {
+			for (int engine = 0; engine < 2; engine++) {
+				XFXSamplerModule* mod = new XFXSamplerModule;
+				fill440(mod);
+				prep(mod, 2, engine, 1.f, 0.f);
+				mod->inputs[XFXSamplerModule::VOCT_INPUT].channels = 1;
+				mod->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(volts[vi], 0);
+				mod->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+				for (int i = 0; i < 1000; i++)
+					mod->process(pargs);
+				float hz = hzOf(mod, 0, 3000);
+				std::printf("  V/Oct %+.0f %s %.2f Hz\n", volts[vi], engName[engine], hz);
+				char msg[80];
+				std::snprintf(msg, sizeof msg, "%s at %+.0f V", engName[engine], volts[vi]);
+				fails += samplerFail(std::fabs(hz - expectV[vi]) / expectV[vi] < 0.005f, msg);
+				delete mod;
+			}
+		}
+		{
+			XFXSamplerModule* mod = new XFXSamplerModule;
+			fill440(mod);
+			prep(mod, 3, 0, 1.f, 0.f);
+			mod->inputs[XFXSamplerModule::GATE_INPUT].channels = 3;
+			mod->inputs[XFXSamplerModule::VOCT_INPUT].channels = 1;
+			mod->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(1.f, 0);
+			for (int c = 0; c < 3; c++)
+				mod->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, c);
+			for (int i = 0; i < 800; i++)
+				mod->process(pargs);
+			float h0 = hzOf(mod, 0, 2000);
+			float h2 = hzOf(mod, 2, 2000);
+			std::printf("  short V/Oct cable ch0 %.2f ch2 %.2f\n", h0, h2);
+			fails += samplerFail(std::fabs(h0 - 880.f) / 880.f < 0.01f && std::fabs(h2 - 880.f) / 880.f < 0.01f, "a short V/Oct cable falls back to channel 0");
+			delete mod;
+		}
+		{
+			const int N = 96000;
+			XFXSamplerModule* mod = new XFXSamplerModule;
+			for (int i = 0; i < N; i++)
+				mod->store.write(0, i, i == 24000 ? 0.8f : 0.02f, 0.02f);
+			mod->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+			mod->params[XFXSamplerModule::PLAY_ENGINE].setValue(0.f);
+			mod->params[XFXSamplerModule::PLAY_START].setValue(0.25f);
+			mod->params[XFXSamplerModule::PLAY_LENGTH].setValue(1.f);
+			mod->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+			mod->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+			mod->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+			mod->process(pargs);
+			mod->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+			mod->process(pargs);
+			float head = mod->playheadNorm.load(std::memory_order_acquire);
+			float sample = head * (float)N;
+			std::printf("one-shot START 25%% head %.4f sample %.1f\n", head, sample);
+			fails += samplerFail(std::fabs(sample - 24000.f) < 2.f, "one-shot START 25% begins at sample 24000");
+			delete mod;
+		}
+		{
+			int n441 = 44100;
+			std::vector<float> wav((size_t)n441 * 2);
+			for (int i = 0; i < n441; i++) {
+				float s = 0.4f * std::sin(2.f * 3.14159265f * 440.f * (float)i / 44100.f);
+				wav[(size_t)i * 2] = s;
+				wav[(size_t)i * 2 + 1] = s;
+			}
+			fails += samplerFail(samplerWavWriteFile(wav.data(), n441, 2, 44100, "/tmp/xfx-sampler-440-44100.wav"), "write a 44.1 kHz sine");
+			for (int engine = 0; engine < 2; engine++) {
+				XFXSamplerModule* mod = new XFXSamplerModule;
+				fails += samplerFail(samplerStoreLoadWav(mod->store, 0, "/tmp/xfx-sampler-440-44100.wav", 48000), "load 44.1 kHz at 48 kHz");
+				prep(mod, 2, engine, 1.f, 0.f);
+				for (int i = 0; i < 1000; i++)
+					mod->process(pargs);
+				float hz = hzOf(mod, 0, 4000);
+				std::printf("  44.1k file %s %.2f Hz length %d\n", engName[engine], hz, mod->store.length(0));
+				char msg[80];
+				std::snprintf(msg, sizeof msg, "%s plays a 44.1 kHz file at 440 Hz", engName[engine]);
+				fails += samplerFail(std::fabs(hz - 440.f) / 440.f < 0.005f, msg);
+				delete mod;
+			}
+		}
+		auto thdOf = [&](XFXSamplerModule* mod, int ch, int n, float expectHz) {
+			std::vector<float> y(n);
+			for (int i = 0; i < n; i++) {
+				mod->process(pargs);
+				y[i] = mod->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(ch);
+			}
+			double w = 2.0 * 3.141592653589793 * (double)expectHz / 48000.0;
+			double tot = 0.0, as = 0.0, ac = 0.0;
+			for (int i = 0; i < n; i++) {
+				tot += (double)y[i] * y[i];
+				as += (double)y[i] * std::sin(w * i);
+				ac += (double)y[i] * std::cos(w * i);
+			}
+			double fund = (as * as + ac * ac) * 2.0 / ((double)n * (double)n);
+			double noise = tot / (double)n - fund;
+			if (noise < 0.0)
+				noise = 0.0;
+			return fund > 1e-12 ? (float)std::sqrt(noise / fund) : 1.f;
+		};
+		const float semis[] = {0.f, 1.f, -12.f, 12.f};
+		const float ratioHz[] = {440.f, 440.f * std::pow(2.f, 1.f / 12.f), 220.f, 880.f};
+		std::printf("RESAMPLE residual / THD vs OFF\n");
+		for (int si = 0; si < 4; si++) {
+			for (int poly = 0; poly < 2; poly++) {
+				int voices = poly ? 3 : 1;
+				XFXSamplerModule* off = new XFXSamplerModule;
+				XFXSamplerModule* rs = new XFXSamplerModule;
+				fill440(off);
+				fill440(rs);
+				prep(off, 2, 0, 1.f, semis[si]);
+				prep(rs, 2, 1, 1.f, semis[si]);
+				off->inputs[XFXSamplerModule::GATE_INPUT].channels = voices;
+				rs->inputs[XFXSamplerModule::GATE_INPUT].channels = voices;
+				for (int c = 0; c < voices; c++) {
+					off->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, c);
+					rs->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, c);
+				}
+				for (int i = 0; i < 1200; i++) {
+					off->process(pargs);
+					rs->process(pargs);
+				}
+				float thdOff = 0.f, thdRs = 0.f;
+				double diffE = 0.0, refE = 0.0;
+				const int nCmp = 4096;
+				for (int i = 0; i < nCmp; i++) {
+					off->process(pargs);
+					rs->process(pargs);
+					float a = off->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+					float b = rs->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+					diffE += (double)(a - b) * (a - b);
+					refE += (double)a * a;
+				}
+				// A second pass would walk the playheads. THD uses a fresh pair.
+				delete off;
+				delete rs;
+				off = new XFXSamplerModule;
+				rs = new XFXSamplerModule;
+				fill440(off);
+				fill440(rs);
+				prep(off, 2, 0, 1.f, semis[si]);
+				prep(rs, 2, 1, 1.f, semis[si]);
+				off->inputs[XFXSamplerModule::GATE_INPUT].channels = voices;
+				rs->inputs[XFXSamplerModule::GATE_INPUT].channels = voices;
+				for (int c = 0; c < voices; c++) {
+					off->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, c);
+					rs->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, c);
+				}
+				for (int i = 0; i < 2048; i++) {
+					off->process(pargs);
+					rs->process(pargs);
+				}
+				thdOff = thdOf(off, 0, 4096, ratioHz[si]);
+				thdRs = thdOf(rs, 0, 4096, ratioHz[si]);
+				float rel = refE > 1e-12 ? (float)std::sqrt(diffE / refE) : 1.f;
+				std::printf("  semis %+.0f voices %d residual %.4f THD off %.4f resample %.4f\n", semis[si], voices, rel, thdOff, thdRs);
+				if (si == 0)
+					fails += samplerFail(rel < 0.02f, "RESAMPLE at ratio 1 matches OFF");
+				fails += samplerFail(thdRs < thdOff * 1.5f + 0.02f, "RESAMPLE sine THD stays with the clean read");
+				delete off;
+				delete rs;
+			}
+		}
+		{
+			XFXSamplerModule* rec = new XFXSamplerModule;
+			rec->sampleRateHeld = 48000;
+			for (int i = 0; i < 32; i++) {
+				float s = 0.2f * std::sin(2.f * 3.14159265f * (float)i / 8.f);
+				rec->store.write(0, i, s, -s);
+			}
+			for (int i = 0; i < 16; i++)
+				rec->store.write(1, i, 0.1f * (float)i, 0.05f);
+			json_t* saved = rec->dataToJson();
+			XFXSamplerModule* restored = new XFXSamplerModule;
+			restored->dataFromJson(saved);
+			json_decref(saved);
+			for (int i = 0; i < 4; i++)
+				restored->process(pargs);
+			float maxErr = 0.f;
+			for (int i = 0; i < 32; i++) {
+				float l = 0.f, r = 0.f;
+				float e = 0.2f * std::sin(2.f * 3.14159265f * (float)i / 8.f);
+				restored->store.read(0, i, l, r);
+				maxErr = std::max(maxErr, std::fabs(l - e));
+				maxErr = std::max(maxErr, std::fabs(r + e));
+			}
+			float b0 = 0.f, b1 = 0.f;
+			restored->store.read(1, 10, b0, b1);
+			std::printf("buffer json roundtrip len %d/%d err %.6f b %.4f\n", restored->store.length(0), restored->store.length(1), maxErr, b0);
+			fails += samplerFail(restored->store.length(0) == 32 && restored->store.length(1) == 16, "json restores both buffer lengths");
+			fails += samplerFail(maxErr < 2e-4f && std::fabs(b0 - 1.f) < 2e-3f, "json restores recorded samples");
+			json_t* missing = json_object();
+			json_object_set_new(missing, "version", json_integer(2));
+			json_t* arr = json_array();
+			json_t* one = json_object();
+			json_object_set_new(one, "frames", json_integer(0));
+			json_object_set_new(one, "path", json_string("/tmp/xfx-sampler-missing.wav"));
+			json_array_append_new(arr, one);
+			json_object_set_new(missing, "audio", arr);
+			XFXSamplerModule* gone = new XFXSamplerModule;
+			gone->dataFromJson(missing);
+			json_decref(missing);
+			fails += samplerFail(gone->store.length(0) == 0, "a missing file leaves the buffer empty");
+			delete gone;
+			delete restored;
+			delete rec;
+		}
 	}
 	releaseSamplerWidget(live);
 	delete preview;
