@@ -80,16 +80,19 @@ static void mixLaw(float a, float b, float t, int law, float& o) {
 		o = -cap;
 }
 
-// Whole-buffer loops have no samples outside the window. Blend the last n
-// samples with the first n, both read inside the loop, so the period stays
-// the window length. n is a length whose join step stays near the source
-// and whose 2 ms level stays within 3 dB. The law is linear when the two
-// sides correlate and equal-power otherwise.
+// Whole-buffer loops have no audio outside the window. Slip the read
+// position across the last n samples so the playhead arrives at the phase
+// that continues into the loop start. The slip eases in and out (zero
+// derivative at both ends), so value and slope match on the way in and on
+// the way out. n is long enough that the momentary rate stays within about
+// 8 percent of 1, which keeps the step under 1.1x and the level flat.
 static void selectInLoopSeam(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, int wantN, float sampleRate) {
+	(void)wantN;
+	(void)sampleRate;
 	float nat = 1e-5f;
 	int scan = length - 1;
-	if (scan > 2048)
-		scan = 2048;
+	if (scan > 4096)
+		scan = 4096;
 	for (int i = 0; i < scan; i++) {
 		float l0, r0, l1, r1;
 		readAt(store, buffer, origin, length, i, l0, r0);
@@ -98,149 +101,94 @@ static void selectInLoopSeam(SamplerVoice& voice, SamplerStore& store, int buffe
 		if (d > nat)
 			nat = d;
 	}
-	int nMax = wantN;
-	if (nMax > length / 2)
-		nMax = length / 2;
-	if (nMax > 1024)
-		nMax = 1024;
-	if (nMax < 8)
-		nMax = 8;
-	if (nMax > length / 2)
-		nMax = length / 2;
-	int win = (int)(0.002f * sampleRate + 0.5f);
-	if (win < 16)
-		win = 16;
-	if (win > 256)
-		win = 256;
-	const int kCap = 24;
-	int cand[kCap];
-	float candBnd[kCap];
-	int candCount = 0;
-	for (int n = 8; n <= nMax; n++) {
-		float a, b, ar, br;
-		readAt(store, buffer, origin, length, n - 1, a, ar);
-		readAt(store, buffer, origin, length, 0, b, br);
-		float bnd = fabsf(a - b);
-		if (bnd > 2.f * nat)
+	float s0, r0, s1, r1;
+	readAt(store, buffer, origin, length, 0, s0, r0);
+	readAt(store, buffer, origin, length, 1, s1, r1);
+	float pred = 2.f * s0 - s1;
+	float slope = s1 - s0;
+	float minErr = 1e9f;
+	for (int i = 1; i < length; i++) {
+		float a, ar, b, br;
+		readAt(store, buffer, origin, length, i - 1, a, ar);
+		readAt(store, buffer, origin, length, i, b, br);
+		float err = fabsf(b - pred) + fabsf((b - a) - slope);
+		if (err < minErr)
+			minErr = err;
+	}
+	// Only nearly-best phase matches. A looser gate lets a sample two
+	// steps away win just because it is closer to the loop end.
+	float limit = minErr + 0.5f * nat;
+	int bestI = length - 1;
+	int bestAbs = length;
+	for (int i = 1; i < length; i++) {
+		float a, ar, b, br;
+		readAt(store, buffer, origin, length, i - 1, a, ar);
+		readAt(store, buffer, origin, length, i, b, br);
+		float err = fabsf(b - pred) + fabsf((b - a) - slope);
+		if (err > limit)
 			continue;
-		if (candCount < kCap) {
-			cand[candCount] = n;
-			candBnd[candCount] = bnd;
-			candCount++;
-		}
-		else {
-			int worst = 0;
-			for (int c = 1; c < kCap; c++) {
-				if (candBnd[c] > candBnd[worst])
-					worst = c;
-			}
-			if (bnd < candBnd[worst]) {
-				cand[worst] = n;
-				candBnd[worst] = bnd;
-			}
+		int slip = i - (length - 1);
+		if (slip > length / 2)
+			slip -= length;
+		if (slip < -length / 2)
+			slip += length;
+		int ad = slip < 0 ? -slip : slip;
+		if (ad < bestAbs) {
+			bestAbs = ad;
+			bestI = i;
 		}
 	}
-	if (candCount < 1) {
-		cand[0] = nMax >= 2 ? nMax : 2;
-		candCount = 1;
-	}
-	int bestN = cand[0];
-	int bestLaw = 0;
-	float bestScore = -1e9f;
-	float ring[256];
-	for (int c = 0; c < candCount; c++) {
-		int n = cand[c];
-		double dot = 0.0;
-		double ea = 0.0;
-		double eb = 0.0;
-		int stride = n > 64 ? n / 64 : 1;
-		if (stride < 1)
-			stride = 1;
-		for (int i = 0; i < n; i += stride) {
-			float al, ar, bl, br;
-			readAt(store, buffer, origin, length, length - n + i, al, ar);
-			readAt(store, buffer, origin, length, i, bl, br);
-			dot += (double)al * bl;
-			ea += (double)al * al;
-			eb += (double)bl * bl;
-		}
-		float corr = (float)(dot / sqrt(ea * eb + 1e-20));
-		int prefer = corr > 0.25f ? 0 : 1;
-		for (int which = 0; which < 2; which++) {
-			int law = which == 0 ? prefer : 1 - prefer;
-			double acc = 0.0;
-			int pre = length - n - win;
-			for (int j = 0; j < win; j++) {
-				float s, sr;
-				readAt(store, buffer, origin, length, pre + j, s, sr);
-				ring[j] = s * s;
-				acc += (double)ring[j];
-			}
-			float prev, pr;
-			readAt(store, buffer, origin, length, length - n - 1, prev, pr);
-			float maxStep = 0.f;
-			float minR = 1e9f;
-			for (int i = 0; i < n; i++) {
-				float t = (float)(i + 1) / (float)n;
-				float al, ar, bl, br;
-				readAt(store, buffer, origin, length, length - n + i, al, ar);
-				readAt(store, buffer, origin, length, i, bl, br);
-				float o;
-				mixLaw(al, bl, t, law, o);
-				float st = fabsf(o - prev);
-				if (st > maxStep)
-					maxStep = st;
-				prev = o;
-				int slot = i % win;
-				acc -= (double)ring[slot];
-				ring[slot] = o * o;
-				acc += (double)ring[slot];
-				float r = sqrtf((float)(acc / (double)win));
-				if (r < minR)
-					minR = r;
-			}
-			for (int j = 0; j < win; j++) {
-				float o, orr;
-				readAt(store, buffer, origin, length, j, o, orr);
-				float st = fabsf(o - prev);
-				if (st > maxStep)
-					maxStep = st;
-				prev = o;
-				int slot = (n + j) % win;
-				acc -= (double)ring[slot];
-				ring[slot] = o * o;
-				acc += (double)ring[slot];
-				float r = sqrtf((float)(acc / (double)win));
-				if (r < minR)
-					minR = r;
-			}
-			int b0 = length / 4;
-			int bn = win * 2;
-			if (bn < 16)
-				bn = 16;
-			if (b0 + bn > length) {
-				b0 = 0;
-				bn = length / 2 > 0 ? length / 2 : length;
-			}
-			double be = 0.0;
-			for (int i = 0; i < bn; i++) {
-				float s, sr;
-				readAt(store, buffer, origin, length, b0 + i, s, sr);
-				be += (double)s * s;
-			}
-			float body = sqrtf((float)(be / (double)bn));
-			float db = body > 1e-6f ? 20.f * log10f((minR + 1e-8f) / body) : 0.f;
-			bool ok = maxStep <= 2.f * nat + 1e-5f;
-			float score = db + (ok ? 100.f : 0.f) + (law == prefer ? 0.05f : 0.f);
-			if (score > bestScore) {
-				bestScore = score;
-				bestN = n;
-				bestLaw = law;
-			}
+	float bestP = (float)bestI;
+	float bestE = 1e9f;
+	for (int k = -16; k <= 16; k++) {
+		float p = (float)bestI + (float)k / 16.f;
+		double x = (double)p;
+		double len = (double)length;
+		while (x < 0.0)
+			x += len;
+		while (x >= len)
+			x -= len;
+		int i0 = (int)x;
+		float frac = (float)(x - (double)i0);
+		int i1 = i0 + 1;
+		if (i1 >= length)
+			i1 = 0;
+		int im = i0 - 1;
+		if (im < 0)
+			im = length - 1;
+		float a, ar, b, br, c, cr;
+		readAt(store, buffer, origin, length, im, a, ar);
+		readAt(store, buffer, origin, length, i0, b, br);
+		readAt(store, buffer, origin, length, i1, c, cr);
+		float y0 = a + (b - a) * frac;
+		float y1 = b + (c - b) * frac;
+		float err = fabsf(y1 - pred) + fabsf((y1 - y0) - slope);
+		if (err < bestE) {
+			bestE = err;
+			bestP = (float)x;
 		}
 	}
-	voice.loopFadeN = bestN;
-	voice.loopLaw = bestLaw;
+	float slip = bestP - (float)(length - 1);
+	if (slip > (float)(length / 2))
+		slip -= (float)length;
+	if (slip < (float)(-length / 2))
+		slip += (float)length;
+	float ad = fabsf(slip);
+	int n = (int)(1.5f * ad / 0.08f + 8.5f);
+	if (n < 16)
+		n = 16;
+	int cap = length / 2;
+	if (cap > 8192)
+		cap = 8192;
+	if (n > cap)
+		n = cap;
+	if (n > length - 2)
+		n = length - 2;
+	if (n < 2)
+		n = 2;
+	voice.loopFadeN = n;
+	voice.loopSlip = slip;
+	voice.loopLaw = 0;
 	voice.loopSeam = 3;
 }
 
@@ -357,12 +305,17 @@ static void readLoop(SamplerVoice& voice, SamplerStore& store, int buffer, int o
 		}
 		if (mode == 3 && forward && local >= len - (double)n) {
 			double i = local - (len - (double)n);
-			float t = (float)((i + 1.0) / (double)n);
-			float tl, tr, hl, hr;
-			readWrapped(store, buffer, origin, length, local, interp, tl, tr);
-			readWrapped(store, buffer, origin, length, i, interp, hl, hr);
-			mixLaw(tl, hl, t, voice.loopLaw, l);
-			mixLaw(tr, hr, t, voice.loopLaw, r);
+			double denom = (double)(n - 1);
+			if (denom < 1.0)
+				denom = 1.0;
+			double u = i / denom;
+			if (u < 0.0)
+				u = 0.0;
+			if (u > 1.0)
+				u = 1.0;
+			double s = u * u * (3.0 - 2.0 * u);
+			double p = (len - (double)n) + denom * u + (double)voice.loopSlip * s;
+			readWrapped(store, buffer, origin, length, p, interp, l, r);
 			return;
 		}
 	}
@@ -421,6 +374,7 @@ void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse) {
 	voice.loopSeam = 0;
 	voice.loopFadeN = 0;
 	voice.loopLaw = 0;
+	voice.loopSlip = 0.f;
 	voice.grainTimer = 1000000;
 	voice.grainScanPos = start;
 	voice.blurDryE = 0.f;
@@ -702,14 +656,24 @@ static void renderGrain(SamplerVoice& voice, SamplerStore& store, int buffer, in
 			start = voice.grainScanPos + (double)(pos + spray) * (double)length;
 			if (dir < 0.f && pos == 0.f && spray == 0.f)
 				start = voice.grainScanPos;
-			// Spray is a small offset around the scan. Wrapping a negative
-			// offset at the start of a note jumps to the far end of the
-			// buffer, so a new note can open on a hit the first note never
-			// played. Keep the spawn inside the window; playback still wraps.
-			if (start < 0.0)
-				start = 0.0;
-			if (start > (double)(length - 1))
-				start = (double)(length - 1);
+			// Fold spray back into the window. A hard clamp piles every
+			// out-of-range spawn on the edge; a wrap from the start lands
+			// on the tail. Reflection keeps the offset near the scan.
+			if (length > 1) {
+				double span = (double)length;
+				for (int guard = 0; guard < 8; guard++) {
+					if (start >= 0.0 && start < span)
+						break;
+					if (start < 0.0)
+						start = -start;
+					else
+						start = 2.0 * span - start;
+				}
+				if (start < 0.0)
+					start = 0.0;
+				if (start >= span)
+					start = span - 1.0;
+			}
 			voice.grainPos[g] = start;
 			voice.grainInc[g] = render.pitchRatio * scan * (1.f + detune) * dir;
 			voice.grainAge[g] = 0;
