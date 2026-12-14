@@ -2612,6 +2612,14 @@ struct WaveDisplay : Widget {
 			int root = (int)(module->params[XFXSamplerModule::PLAY_ROOT].getValue() + 0.5f);
 			char right[32];
 			std::snprintf(right, sizeof(right), "%s  ROOT %s", module->store.active ? "B" : "A", samplerNoteName(root));
+			// The caption uses Rack's UI face. Segment14's "." is a middle bar and
+			// its "x" reads as a percent-like blob, so those two marks are not
+			// taken from that font.
+			std::shared_ptr<Font> uiFont;
+			if (APP && APP->window)
+				uiFont = APP->window->loadFont(asset::system("res/fonts/DejaVuSans.ttf"));
+			if (uiFont)
+				nvgFontFaceId(args.vg, uiFont->handle);
 			nvgFontSize(args.vg, 9.f);
 			nvgFillColor(args.vg, nvgRGB(0xff, 0xce, 0x3a));
 			nvgTextAlign(args.vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
@@ -2620,33 +2628,120 @@ struct WaveDisplay : Widget {
 			nvgText(args.vg, box.size.x * 0.5f, 1.f, kEngineLcd[engine], NULL);
 			char speedText[16];
 			bool showSpeed = samplerSpeedText(module->effectiveSpeed(), speedText, (int)sizeof speedText);
-			// 4 px inset. The badge sits on the caption row, to the right of the
-			// root text, and is drawn after the playheads so a line does not cut
-			// the digits. The rest of each playhead stays visible below it.
+			char head[8];
+			char tail[8];
+			head[0] = 0;
+			tail[0] = 0;
 			float badgeW = 0.f;
-			if (showSpeed)
-				badgeW = 8.f * 0.65f * (float)std::strlen(speedText) + 8.f;
-			float rootRight = showSpeed ? (box.size.x - 4.f - badgeW - 4.f) : (box.size.x - 6.f);
+			float badgeH = 14.f;
+			const float segPx = 8.f;
+			const float xPx = 11.f;
+			const float dotSize = 1.8f;
+			const float dotPad = 1.2f;
+			const float xGap = 1.6f;
+			const float padX = 3.5f;
+			std::shared_ptr<Font> segFont;
+			std::shared_ptr<Font> xFont;
+			if (showSpeed && APP && APP->window) {
+				segFont = APP->window->loadFont(asset::plugin(pluginInstance, "res/Segment14.ttf"));
+				xFont = APP->window->loadFont(asset::plugin(pluginInstance, "res/fonts/Barlow-ExtraBold.ttf"));
+				const char* dot = std::strchr(speedText, '.');
+				const char* ex = std::strrchr(speedText, 'x');
+				if (dot && ex && ex > dot) {
+					int n = (int)(dot - speedText);
+					if (n > 6)
+						n = 6;
+					std::memcpy(head, speedText, (size_t)n);
+					head[n] = 0;
+					int m = (int)(ex - (dot + 1));
+					if (m > 6)
+						m = 6;
+					std::memcpy(tail, dot + 1, (size_t)m);
+					tail[m] = 0;
+				}
+				float hb[4] = {0.f, 0.f, 0.f, 0.f};
+				float tb[4] = {0.f, 0.f, 0.f, 0.f};
+				float xb[4] = {0.f, 0.f, 0.f, 0.f};
+				nvgTextAlign(args.vg, NVG_ALIGN_LEFT | NVG_ALIGN_BASELINE);
+				if (segFont)
+					nvgFontFaceId(args.vg, segFont->handle);
+				nvgFontSize(args.vg, segPx);
+				if (head[0])
+					nvgTextBounds(args.vg, 0.f, 0.f, head, NULL, hb);
+				if (tail[0])
+					nvgTextBounds(args.vg, 0.f, 0.f, tail, NULL, tb);
+				if (xFont)
+					nvgFontFaceId(args.vg, xFont->handle);
+				nvgFontSize(args.vg, xPx);
+				nvgTextBounds(args.vg, 0.f, 0.f, "x", NULL, xb);
+				float inner = (hb[2] - hb[0]) + dotPad + dotSize + dotPad + (tb[2] - tb[0]) + xGap + (xb[2] - xb[0]);
+				badgeW = inner + padX * 2.f;
+			}
+			// 6 px between the root caption's advance and the badge, which is
+			// more than 4 px of clear space. The badge stays on the caption row
+			// unless that gap would run the caption into the engine name.
+			float rootB[4] = {0.f, 0.f, 0.f, 0.f};
+			float engB[4] = {0.f, 0.f, 0.f, 0.f};
+			if (uiFont)
+				nvgFontFaceId(args.vg, uiFont->handle);
+			nvgFontSize(args.vg, 9.f);
+			nvgTextAlign(args.vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
+			nvgTextBounds(args.vg, 0.f, 0.f, right, NULL, rootB);
+			nvgTextBounds(args.vg, 0.f, 0.f, kEngineLcd[engine], NULL, engB);
+			float rootW = rootB[2] - rootB[0];
+			float engRight = box.size.x * 0.5f + (engB[2] - engB[0]) * 0.5f;
+			float badgeX = box.size.x - 4.f - badgeW;
+			float badgeY = 4.f;
+			float rootRight = box.size.x - 6.f;
+			if (showSpeed && badgeW > 0.f) {
+				rootRight = badgeX - 6.f;
+				if (rootRight - rootW < engRight + 4.f) {
+					badgeY = 14.f;
+					rootRight = box.size.x - 6.f;
+				}
+			}
 			nvgFillColor(args.vg, nvgRGB(0xc6, 0xc6, 0xc6));
 			nvgTextAlign(args.vg, NVG_ALIGN_RIGHT | NVG_ALIGN_TOP);
 			nvgText(args.vg, rootRight, 1.f, right, NULL);
-			if (showSpeed) {
-				float x = box.size.x - 4.f - badgeW;
-				float y = 4.f;
-				float h = 12.f;
+			if (showSpeed && badgeW > 0.f) {
+				// Drawn after the playheads, so a line through this corner stays
+				// visible below the digits instead of cutting them.
 				nvgBeginPath(args.vg);
-				nvgRoundedRect(args.vg, x, y, badgeW, h, 2.f);
+				nvgRoundedRect(args.vg, badgeX, badgeY, badgeW, badgeH, 2.f);
 				nvgFillColor(args.vg, nvgRGB(0x20, 0x20, 0x20));
 				nvgFill(args.vg);
-				std::shared_ptr<Font> font;
-				if (APP && APP->window)
-					font = APP->window->loadFont(asset::plugin(pluginInstance, "res/Segment14.ttf"));
-				nvgFontSize(args.vg, 8.f);
-				if (font)
-					nvgFontFaceId(args.vg, font->handle);
-				nvgFillColor(args.vg, nvgRGB(0xff, 0xce, 0x3a));
-				nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
-				nvgText(args.vg, x + badgeW * 0.5f, y + h * 0.5f + 0.5f, speedText, NULL);
+				NVGcolor amber = nvgRGB(0xff, 0xce, 0x3a);
+				nvgFillColor(args.vg, amber);
+				float baseline = badgeY + badgeH - 3.2f;
+				float cursor = badgeX + padX;
+				nvgTextAlign(args.vg, NVG_ALIGN_LEFT | NVG_ALIGN_BASELINE);
+				if (segFont)
+					nvgFontFaceId(args.vg, segFont->handle);
+				nvgFontSize(args.vg, segPx);
+				float hb[4] = {0.f, 0.f, 0.f, 0.f};
+				float tb[4] = {0.f, 0.f, 0.f, 0.f};
+				if (head[0]) {
+					nvgTextBounds(args.vg, 0.f, 0.f, head, NULL, hb);
+					nvgText(args.vg, cursor - hb[0], baseline, head, NULL);
+					cursor += hb[2] - hb[0];
+				}
+				cursor += dotPad;
+				nvgBeginPath(args.vg);
+				nvgRect(args.vg, cursor, baseline - dotSize - 0.4f, dotSize, dotSize);
+				nvgFill(args.vg);
+				cursor += dotSize + dotPad;
+				if (tail[0]) {
+					nvgTextBounds(args.vg, 0.f, 0.f, tail, NULL, tb);
+					nvgText(args.vg, cursor - tb[0], baseline, tail, NULL);
+					cursor += tb[2] - tb[0];
+				}
+				cursor += xGap;
+				if (xFont)
+					nvgFontFaceId(args.vg, xFont->handle);
+				nvgFontSize(args.vg, xPx);
+				float xb[4] = {0.f, 0.f, 0.f, 0.f};
+				nvgTextBounds(args.vg, 0.f, 0.f, "x", NULL, xb);
+				nvgText(args.vg, cursor - xb[0], baseline, "x", NULL);
 			}
 		}
 	}
