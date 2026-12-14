@@ -2,6 +2,7 @@
 #include "sampler_voice.h"
 #include "sampler_wav.h"
 #include <osdialog.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -3978,6 +3979,7 @@ int samplerCheckAll(const char* pluginDir) {
 			lv->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
 			lv->params[XFXSamplerModule::PLAY_ENGINE].setValue((float)engine);
 			lv->params[XFXSamplerModule::PLAY_PITCH].setValue(pitch);
+			lv->params[XFXSamplerModule::GRAIN_BLUR].setValue(0.f);
 			lv->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
 			lv->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
 			lv->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
@@ -4001,44 +4003,84 @@ int samplerCheckAll(const char* pluginDir) {
 		int downDur = durationOf(1, -12.f);
 		std::printf("resample duration off0 %d up12 %d down12 %d\n", offDur, upDur, downDur);
 		fails += samplerFail(std::abs(upDur - offDur) < 1024 && std::abs(downDur - offDur) < 1024, "resample duration matches unity pitch");
-		auto pitchOf = [&](float semis) {
+		auto pitchOf = [&](int engine, float semis, float speed) {
 			lv->resetTransport();
 			for (int c = 0; c < kSamplerVoices; c++)
 				lv->voices[c].reset();
 			lv->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
-			lv->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+			lv->params[XFXSamplerModule::PLAY_ENGINE].setValue((float)engine);
 			lv->params[XFXSamplerModule::PLAY_PITCH].setValue(semis);
+			lv->params[XFXSamplerModule::PLAY_SPEED].setValue(speed);
+			lv->params[XFXSamplerModule::GRAIN_BLUR].setValue(0.f);
 			lv->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
-			const int n = 4096;
-			const int skip = 1024;
+			const int n = 16384;
+			const int skip = 4096;
 			std::vector<float> y(n);
 			for (int i = 0; i < n; i++) {
 				lv->process(pargs);
 				y[i] = lv->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
 			}
-			int bestLag = 0;
-			double best = -1.0;
-			int lag0 = semis > 0.f ? 40 : 140;
-			int lag1 = semis > 0.f ? 80 : 280;
-			for (int lag = lag0; lag <= lag1; lag++) {
-				double acc = 0.0;
-				int count = 0;
-				for (int i = skip; i + lag < n; i++) {
-					acc += (double)y[i] * y[i + lag];
-					count++;
-				}
-				if (count && acc > best) {
-					best = acc;
-					bestLag = lag;
+			// Positive-going zero crossings, averaged over the cycles that agree
+			// with the median. A splice can stretch one cycle; the rest of a
+			// frame is the tone, and a lag search locks onto the splice instead.
+			std::vector<double> periods;
+			double prevT = -1.0;
+			for (int i = skip + 1; i < n; i++) {
+				if (y[i - 1] <= 0.f && y[i] > 0.f) {
+					float den = y[i] - y[i - 1];
+					double t = (double)(i - 1);
+					if (den != 0.f)
+						t += (double)(-y[i - 1] / den);
+					if (prevT >= 0.0)
+						periods.push_back(t - prevT);
+					prevT = t;
 				}
 			}
-			return bestLag > 0 ? 48000.f / (float)bestLag : 0.f;
+			if (periods.size() < 8)
+				return 0.f;
+			std::sort(periods.begin(), periods.end());
+			double med = periods[periods.size() / 2];
+			double sum = 0.0;
+			int kept = 0;
+			for (double dt : periods) {
+				if (dt > med * 0.98 && dt < med * 1.02) {
+					sum += dt;
+					kept++;
+				}
+			}
+			std::printf("  crossings %d kept %d median %.2f\n", (int)periods.size(), kept, med);
+			// A real tone has most cycles on the median. -24 only has a few
+			// dozen cycles in the window, so allow the splice to take some.
+			if (kept < 8 || kept * 5 < (int)periods.size() * 2)
+				return 0.f;
+			double period = sum / (double)kept;
+			if (period < 1.0)
+				period = med;
+			return (float)(48000.0 / period);
 		};
-		float fUp = pitchOf(12.f);
-		float fDown = pitchOf(-12.f);
-		std::printf("resample pitch +12 %.1f Hz, -12 %.1f Hz\n", fUp, fDown);
-		fails += samplerFail(fUp > 800.f && fUp < 1100.f, "resample +12 is about an octave up");
-		fails += samplerFail(fDown > 190.f && fDown < 260.f, "resample -12 is about an octave down");
+		auto centsOf = [](float hz, float expect) {
+			return (float)(1200.0 * std::log(std::max(hz, 1e-6f) / expect) / std::log(2.0));
+		};
+		const float semis[] = {12.f, -12.f, 24.f, -24.f};
+		for (float s : semis) {
+			float hz = pitchOf(1, s, 1.f);
+			float expect = 440.f * std::pow(2.f, s / 12.f);
+			float cents = centsOf(hz, expect);
+			std::printf("resample pitch %+.0f %.2f Hz (expect %.1f, %+.2f cents)\n", s, hz, expect, cents);
+			char msg[80];
+			std::snprintf(msg, sizeof msg, "resample %+.0f stays within 5 cents", s);
+			fails += samplerFail(std::fabs(cents) <= 5.f, msg);
+		}
+		const float speeds[] = {0.5f, 2.f};
+		for (float sp : speeds) {
+			float hz = pitchOf(2, 0.f, sp);
+			float cents = centsOf(hz, 440.f);
+			std::printf("stretch speed %.1f %.2f Hz (%+.2f cents)\n", sp, hz, cents);
+			char msg[80];
+			std::snprintf(msg, sizeof msg, "stretch speed %.1f stays at 440", sp);
+			fails += samplerFail(std::fabs(cents) <= 5.f, msg);
+		}
+		lv->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
 		delete lv;
 	}
 	{

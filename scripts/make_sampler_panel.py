@@ -87,7 +87,7 @@ AUD_IN_I, AUD_IN_II = 38.00, 78.00
 AUD_MON = 115.70
 AUD_SYNC, AUD_REC, AUD_TRIG = 163.835, 196.265, 228.695
 AUD_OUT_I, AUD_OUT_II = W - 78.00, W - 38.00
-SWITCH = os.path.join(ROOT, 'res', 'XFXChainSwitch0.svg')
+SWITCH = os.path.join(ROOT, 'res', 'XFXSamplerSwitch0.svg')
 
 def build(tab_idx, artwork=True, lit=('PLAY',)):
     tab = TABS[tab_idx]

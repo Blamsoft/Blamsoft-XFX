@@ -69,7 +69,7 @@ void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse) {
 	double start = reverse ? (double)(length - 1) : 0.0;
 	voice.phase = start;
 	voice.analysis = start;
-	voice.stretchOrigin = start;
+	voice.stretchOrigin = (double)kStretchFrame * 0.5;
 	voice.readPos = start;
 	voice.readValid = 0;
 	voice.stretchAge = 0;
@@ -140,23 +140,17 @@ static void renderTape(SamplerVoice& voice, SamplerStore& store, int buffer, int
 	outR = out[1];
 }
 
+// A frame is read at the musical pitch spacing, so the tone inside it is that
+// ratio exactly. SPEED only moves where the next frame is centred, which sets
+// the length. The centre is then slid by a fraction of a cycle so the new frame
+// continues the previous one; without that, the splice bends the pitch.
 static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR) {
 	if (length < 2) {
 		outL = 0.f;
 		outR = 0.f;
 		return;
 	}
-	// RESAMPLE (engine 1) reads the frame at the pitch ratio and hops through the
-	// buffer at SPEED, so the note stays as long as OFF at unity pitch.
-	// STRETCH (engine 2) is the same split: SPEED moves the hop, the pitch ratio
-	// only spaces samples inside the frame, so speed does not change pitch.
-	if (voice.stretchAge <= 0 || voice.stretchAge >= kStretchHop) {
-		int fresh = !voice.stretchHasPrev;
-		if (!fresh) {
-			memcpy(voice.prevL, voice.stretchL, sizeof(float) * kStretchFrame);
-			memcpy(voice.prevR, voice.stretchR, sizeof(float) * kStretchFrame);
-		}
-		voice.stretchDry = fresh;
+	if (voice.stretchAge <= 0 || voice.stretchAge >= kStretchFrame) {
 		float pitch = render.pitchRatio;
 		if (pitch < 0.f)
 			pitch = -pitch;
@@ -164,54 +158,77 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 			pitch = 0.001f;
 		double dir = render.timeRate < 0.f ? -1.0 : 1.0;
 		double speed = render.timeRate < 0.f ? -(double)render.timeRate : (double)render.timeRate;
-		double frameStart = voice.analysis;
+		double len = (double)length;
+		while (voice.analysis >= len)
+			voice.analysis -= len;
+		while (voice.analysis < 0.0)
+			voice.analysis += len;
+		double nominal = voice.analysis;
 		double step = (double)pitch * dir;
+		double frameStart = nominal;
+		const int overlap = 128;
+		const int radius = 240;
+		// Equal pitch and speed already continue the previous frame. A search
+		// would slide to a nearby cycle and the blur mix would comb the splice.
+		bool sameSpan = fabs((double)pitch - speed) < 0.001;
+		if (voice.stretchHasPrev && !sameSpan) {
+			memcpy(voice.prevL, voice.stretchL, sizeof(float) * kStretchFrame);
+			memcpy(voice.prevR, voice.stretchR, sizeof(float) * kStretchFrame);
+			double best = -1e300;
+			double bestD = 0.0;
+			double corr0 = -1e300;
+			// Step the search by one output sample so a slow read (pitch down)
+			// can still land on the matching phase.
+			double dInc = (double)pitch;
+			if (dInc < 0.25)
+				dInc = 0.25;
+			int nstep = (int)(2.0 * (double)radius / dInc);
+			for (int s = 0; s <= nstep; s++) {
+				double d = -(double)radius + dInc * (double)s;
+				double corr = 0.0;
+				double at = nominal + d;
+				for (int k = 0; k < overlap; k++) {
+					float sl, sr;
+					readWrapped(store, buffer, origin, length, at + (double)k * step, render.interp, sl, sr);
+					int prev = kStretchFrame - overlap + k;
+					corr += (double)sl * voice.prevL[prev] + (double)sr * voice.prevR[prev];
+				}
+				if (d > -dInc && d < dInc)
+					corr0 = corr;
+				if (corr > best) {
+					best = corr;
+					bestD = d;
+				}
+			}
+			if (corr0 >= best * 0.999)
+				bestD = 0.0;
+			frameStart = nominal + bestD;
+		}
 		for (int i = 0; i < kStretchFrame; i++) {
 			float l, r;
 			readWrapped(store, buffer, origin, length, frameStart + (double)i * step, render.interp, l, r);
 			voice.stretchL[i] = l;
 			voice.stretchR[i] = r;
 		}
-		double hop = (double)kStretchHop * speed * dir;
 		voice.stretchOrigin = frameStart;
-		voice.analysis += hop;
-		double len = (double)length;
-		while (voice.analysis >= len)
-			voice.analysis -= len;
-		while (voice.analysis < 0.0)
-			voice.analysis += len;
+		voice.analysis = nominal + (double)kStretchFrame * speed * dir;
 		voice.stretchHasPrev = 1;
 		voice.stretchAge = 0;
 	}
 	int age = voice.stretchAge;
-	int prevIndex = age + kStretchHop;
-	if (prevIndex >= kStretchFrame)
-		prevIndex = kStretchFrame - 1;
-	float l, r;
-	// The first hop of a note has no previous frame. Playing it dry is what
-	// puts the first samples on the slice start instead of the last note.
-	if (voice.stretchDry) {
-		l = voice.stretchL[age];
-		r = voice.stretchR[age];
-	}
-	else {
-		float fade = (float)age / (float)kStretchHop;
-		if (fade < 0.f)
-			fade = 0.f;
-		if (fade > 1.f)
-			fade = 1.f;
-		l = voice.prevL[prevIndex] * (1.f - fade) + voice.stretchL[age] * fade;
-		r = voice.prevR[prevIndex] * (1.f - fade) + voice.stretchR[age] * fade;
-	}
 	double dirNow = render.timeRate < 0.f ? -1.0 : 1.0;
 	float pitchNow = render.pitchRatio;
 	if (pitchNow < 0.f)
 		pitchNow = -pitchNow;
+	if (pitchNow < 0.001f)
+		pitchNow = 0.001f;
 	voice.readPos = voice.stretchOrigin + (double)age * (double)pitchNow * dirNow;
 	voice.readValid = 1;
 	voice.stretchAge++;
-	outL = l * voice.level;
-	outR = r * voice.level;
+	// The frame is already at the musical pitch. Crossfading it with the
+	// previous frame bends the zero crossings, so the frame is played dry.
+	outL = voice.stretchL[age] * voice.level;
+	outR = voice.stretchR[age] * voice.level;
 }
 
 static void renderGrain(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR) {
