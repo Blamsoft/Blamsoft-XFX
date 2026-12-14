@@ -61,7 +61,7 @@ TABS = ['PLAY', 'LOOP', 'GRAIN']
 KNOBS = {
     'LOOP':  [['INPUT', 'FEEDBACK', 'FADE', 'THRESHOLD', 'MIX'], ['QUANTIZE', 'BARS', 'REC MODE']],
     'PLAY':  [['MODE', 'START', 'LENGTH', 'ROOT', 'PITCH'], ['ATTACK', 'RELEASE', 'SPEED', 'GLIDE']],
-    'GRAIN': [['SIZE', 'DENSITY', 'POSITION', 'SPRAY', 'SCAN'], ['ENGINE', 'SHAPE', 'DETUNE', 'SPREAD', 'BLUR']],
+    'GRAIN': [['ENGINE', 'DENSITY', 'POSITION', 'SPRAY', 'SCAN'], ['SIZE', 'SHAPE', 'DETUNE', 'SPREAD', 'BLUR']],
 }
 LCD = ['REC', 'PLAY', 'ODUB', 'LOAD', 'CROP', 'REV', 'UNDO', 'SWAP']
 LCD_ON, LCD_OFF = '#ffce3a', '#c6c6c6'
@@ -74,6 +74,11 @@ DISP_X = 66.51
 DISP_Y = 52
 DISP_H = 3 * TAB_H + 2 * TAB_GAP
 DISPLAY = (DISP_X, DISP_Y, 275.82, DISP_H)
+# The A/B tabs sit above the waveform. Their bottom stays at 50; the
+# waveform starts lower so the gap is more than the old 2 px. Left tabs,
+# knobs, and the frame are unchanged. Waveform bottom stays at 111.
+WAVE_Y = 56.0
+WAVE_H = (DISP_Y + DISP_H) - WAVE_Y
 KROW = (131.06, 175.26)
 KNOB_LBL_DY = 24.93
 DIV1, FUNC_Y = 207.47, 214.00
@@ -100,8 +105,8 @@ def build(tab_idx, artwork=True, lit=('PLAY',)):
         act = i == tab_idx
         e.append(f'<rect x="{TAB_X:.2f}" y="{y:.2f}" width="{TAB_W:.2f}" height="{TAB_H}" rx="{TAB_RX}" style="fill: {ACCENT if act else DISP};stroke: {CREAM};stroke-miterlimit: 10"/>')
         e.append(text(t, TAB_X + TAB_W / 2, y + TAB_H / 2 + 3.5, fill=BG if act else CREAM))
-    dx, dy, dw, dh = DISPLAY
-    e.append(f'<rect x="{dx}" y="{dy}" width="{dw}" height="{dh}" rx="4" style="fill: {DISP};stroke: {CREAM};stroke-miterlimit: 10"/>')
+    dx, dw = DISP_X, 275.82
+    e.append(f'<rect x="{dx}" y="{WAVE_Y:.2f}" width="{dw}" height="{WAVE_H:.2f}" rx="4" style="fill: {DISP};stroke: {CREAM};stroke-miterlimit: 10"/>')
     pitch = 64
     for row, cy in zip(KNOBS[tab], KROW):
         n = len(row)
@@ -183,7 +188,7 @@ def spacing_problems(tab_idx):
     sw = text_width('SAMPLER', TER, 2.6)
     add('subtitle', (W / 2 - sw / 2, 43.35 - 7, W / 2 + sw / 2, 43.35))
     add('logo', (20, 18, 340, 33))
-    add('display', (DISP_X, DISP_Y, DISP_X + 275.82, DISP_Y + DISP_H))
+    add('display', (DISP_X, WAVE_Y, DISP_X + 275.82, WAVE_Y + WAVE_H))
     ab_x0 = DISP_X + 275.82 - (2 * 22.0 + 4.0)
     for i, lab in enumerate(('A', 'B')):
         x = ab_x0 + i * (22.0 + 4.0)
@@ -221,6 +226,10 @@ def spacing_problems(tab_idx):
             problems.append('TOUCH %.2f %s | %s' % (math.hypot(dx, dy), a[0], b[0]))
     if abs((358.8 + LOGO_DY) - 358.8) > 0.01:
         problems.append('frame bottom is not 358.8')
+    ab_bottom = 35.0 + 15.0
+    gap = WAVE_Y - ab_bottom
+    if gap < 4.0:
+        problems.append('waveform-to-tab gap is only %.2f px' % gap)
     return problems
 
 if __name__ == '__main__':
@@ -253,6 +262,22 @@ if __name__ == '__main__':
     print('jack-to-own-trim edges %s px' % own)
     print('CV pair edges %s px; performance-to-CV edge %.2f px' % (pairs, group))
     print('left margin %.2f px; right margin %.2f px; play row 2 pitch 64 px' % (left_m, right_m))
+    ab_bottom = 35.0 + 15.0
+    print('A/B bottom %.2f waveform top %.2f gap %.2f px (was 2.00)' % (ab_bottom, WAVE_Y, WAVE_Y - ab_bottom))
+    def knob_at(tab, lab):
+        rows = KNOBS[tab]
+        for ri, row in enumerate(rows):
+            if lab not in row:
+                continue
+            c = row.index(lab)
+            n = len(row)
+            cx = W / 2 + (c - (n - 1) / 2) * 64
+            cy = KROW[ri]
+            return cx, cy
+        return None
+    print('PLAY MODE', knob_at('PLAY', 'MODE'))
+    print('GRAIN ENGINE', knob_at('GRAIN', 'ENGINE'))
+    print('GRAIN SIZE', knob_at('GRAIN', 'SIZE'))
     sw = inner_svg(SWITCH, 0, 0)[1]
     def body_edge(a_c, a_w, b_c, b_w):
         return round((b_c - b_w / 2) - (a_c + a_w / 2), 2)

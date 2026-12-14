@@ -149,6 +149,9 @@ struct XFXSamplerModule : Module {
 	std::atomic<int> bankPick;
 	std::atomic<float> playheadNorm;
 	std::atomic<int> playheadBuffer;
+	// One normalized playhead per voice. Written on the audio thread, read
+	// by the display. -1 means that voice is silent.
+	std::atomic<float> playheadCh[kSamplerVoices];
 	int swapLeft;
 	int swapTotal;
 	int swapBuffer;
@@ -403,6 +406,8 @@ struct XFXSamplerModule : Module {
 		bankPick.store(0);
 		playheadNorm.store(-1.f);
 		playheadBuffer.store(0);
+		for (int c = 0; c < kSamplerVoices; c++)
+			playheadCh[c].store(-1.f);
 		resetTransport();
 		for (int c = 0; c < kSamplerVoices; c++) {
 			voices[c].reset();
@@ -1006,8 +1011,10 @@ struct XFXSamplerModule : Module {
 			playMode = 0;
 		if (playMode > 3)
 			playMode = 3;
-		// Loop transport uses the jack as a toggle. The other modes read it per voice.
-		if (playMode == kModeLoop && inputs[GATE_INPUT].isConnected()) {
+		// One gate cable still toggles Loop, matching a mono patch. Several gate
+		// channels each start and stop their own voice.
+		bool multiGate = inputs[GATE_INPUT].isConnected() && inputs[GATE_INPUT].channels > 1;
+		if (playMode == kModeLoop && inputs[GATE_INPUT].isConnected() && !multiGate) {
 			if (playGate.process(inputs[GATE_INPUT].getVoltage(), 0.1f, 2.f))
 				params[FN_PLAY].setValue(params[FN_PLAY].getValue() > 0.5f ? 0.f : 1.f);
 		}
@@ -1594,7 +1601,7 @@ struct XFXSamplerModule : Module {
 			if (inputs[VOCT_INPUT].isConnected())
 				note = samplerNote(volts);
 			bool gate = false;
-			if (playMode != kModeLoop) {
+			if (playMode != kModeLoop || multiGate) {
 				if (c < numChannels && inputs[GATE_INPUT].isConnected()) {
 					float gv = channelVoltage(inputs[GATE_INPUT], c);
 					if (!samplerFinite(gv))
@@ -1739,7 +1746,9 @@ struct XFXSamplerModule : Module {
 				render.holdPhase = 1;
 			}
 			bool runVoice = false;
-			if (playMode == kModeLoop)
+			if (playMode == kModeLoop && multiGate)
+				runVoice = c < numChannels && gate && audible && win >= 2;
+			else if (playMode == kModeLoop)
 				runVoice = play && audible && win >= 2;
 			else
 				runVoice = voices[c].envStage != 0 && audible && win >= 2;
@@ -1861,28 +1870,31 @@ struct XFXSamplerModule : Module {
 		}
 
 		{
-			float norm = -1.f;
 			int shown = store.active;
-			for (int c = 0; c < voiceLimit; c++) {
-				if (!voices[c].readValid || win < 2)
-					continue;
-				double pos = voices[c].readPos;
-				double span = (double)win;
-				while (pos >= span)
-					pos -= span;
-				while (pos < 0.0)
-					pos += span;
-				double total = (double)len;
-				if (total > 1.0)
-					norm = (float)(((double)origin + pos) / total);
-				break;
+			float primary = -1.f;
+			for (int c = 0; c < kSamplerVoices; c++) {
+				float norm = -1.f;
+				if (c < voiceLimit && voices[c].readValid && win >= 2) {
+					double pos = voices[c].readPos;
+					double span = (double)win;
+					while (pos >= span)
+						pos -= span;
+					while (pos < 0.0)
+						pos += span;
+					double total = (double)len;
+					if (total > 1.0)
+						norm = (float)(((double)origin + pos) / total);
+					if (norm < 0.f)
+						norm = 0.f;
+					else if (norm > 1.f)
+						norm = 1.f;
+					if (primary < 0.f)
+						primary = norm;
+				}
+				playheadCh[c].store(norm, std::memory_order_relaxed);
 			}
-			if (norm < 0.f)
-				norm = -1.f;
-			else if (norm > 1.f)
-				norm = 1.f;
 			playheadBuffer.store(shown, std::memory_order_relaxed);
-			playheadNorm.store(norm, std::memory_order_release);
+			playheadNorm.store(primary, std::memory_order_release);
 		}
 		armSeek = 0;
 		if (swapLeft > 0)
@@ -2190,12 +2202,16 @@ struct WaveDisplay : Widget {
 		float amp = box.size.y * 0.35f;
 		int columns = 128;
 		int headBuffer = 0;
-		float headNorm = -1.f;
+		float headCh[kSamplerVoices];
+		for (int c = 0; c < kSamplerVoices; c++)
+			headCh[c] = -1.f;
 		if (module) {
 			headBuffer = module->playheadBuffer.load(std::memory_order_relaxed);
 			if (headBuffer < 0 || headBuffer > 1)
 				headBuffer = module->store.active;
-			headNorm = module->playheadNorm.load(std::memory_order_acquire);
+			(void)module->playheadNorm.load(std::memory_order_acquire);
+			for (int c = 0; c < kSamplerVoices; c++)
+				headCh[c] = module->playheadCh[c].load(std::memory_order_relaxed);
 		}
 		int frames = module ? module->store.length(headBuffer) : 0;
 		float left = 4.f;
@@ -2269,16 +2285,28 @@ struct WaveDisplay : Widget {
 			nvgMoveTo(args.vg, x1, 8.f);
 			nvgLineTo(args.vg, x1, box.size.y - 4.f);
 			nvgStroke(args.vg);
-			nvgStrokeColor(args.vg, nvgRGB(0xf4, 0xf4, 0xe6));
-			if (headNorm >= 0.f && frames > 1) {
-				float pos = headNorm;
-				if (pos > 1.f)
-					pos = 1.f;
-				float x = left + (right - left) * pos;
-				nvgBeginPath(args.vg);
-				nvgMoveTo(args.vg, x, 12.f);
-				nvgLineTo(args.vg, x, box.size.y - 2.f);
-				nvgStroke(args.vg);
+			// Channel 1 keeps the original cream playhead. The rest are distinct.
+			static const unsigned kHeadRgb[kSamplerVoices] = {
+				0xf4f4e6, 0xff5a5a, 0x5ad0ff, 0xffd15a,
+				0x7dff6b, 0xff8ae2, 0xffa15a, 0x6b8cff,
+				0xc6ff5a, 0xff6bd0, 0x5affd0, 0xff6b8a,
+				0xb08cff, 0xffe08a, 0x8affb0, 0xffb08a
+			};
+			if (frames > 1) {
+				for (int c = 0; c < kSamplerVoices; c++) {
+					float pos = headCh[c];
+					if (pos < 0.f)
+						continue;
+					if (pos > 1.f)
+						pos = 1.f;
+					unsigned rgb = kHeadRgb[c];
+					nvgStrokeColor(args.vg, nvgRGB((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff));
+					float x = left + (right - left) * pos;
+					nvgBeginPath(args.vg);
+					nvgMoveTo(args.vg, x, 12.f);
+					nvgLineTo(args.vg, x, box.size.y - 2.f);
+					nvgStroke(args.vg);
+				}
 			}
 		}
 		if (module) {
@@ -2333,12 +2361,12 @@ static const KnobSpot kSamplerKnobs[] = {
 	{XFXSamplerModule::PLAY_SLICES, -1, 0.f, 0.f},
 	{XFXSamplerModule::PLAY_SLICE, -1, 0.f, 0.f},
 	{XFXSamplerModule::PLAY_DIRECTION, -1, 0.f, 0.f},
-	{XFXSamplerModule::GRAIN_SIZE, 2, 52.f, 131.06f},
+	{XFXSamplerModule::GRAIN_SIZE, 2, 52.f, 175.26f},
 	{XFXSamplerModule::GRAIN_DENSITY, 2, 116.f, 131.06f},
 	{XFXSamplerModule::GRAIN_POSITION, 2, 180.f, 131.06f},
 	{XFXSamplerModule::GRAIN_SPRAY, 2, 244.f, 131.06f},
 	{XFXSamplerModule::GRAIN_SCAN, 2, 308.f, 131.06f},
-	{XFXSamplerModule::PLAY_ENGINE, 2, 52.f, 175.26f},
+	{XFXSamplerModule::PLAY_ENGINE, 2, 52.f, 131.06f},
 	{XFXSamplerModule::GRAIN_SHAPE, 2, 116.f, 175.26f},
 	{XFXSamplerModule::GRAIN_DETUNE, 2, 180.f, 175.26f},
 	{XFXSamplerModule::GRAIN_SPREAD, 2, 244.f, 175.26f},
@@ -2391,8 +2419,8 @@ struct XFXSamplerWidget : ModuleWidget {
 
 		WaveDisplay* wave = new WaveDisplay();
 		wave->module = module;
-		wave->box.pos = Vec(66.51f, 52.f);
-		wave->box.size = Vec(275.82f, 59.f);
+		wave->box.pos = Vec(66.51f, 56.f);
+		wave->box.size = Vec(275.82f, 55.f);
 		addChild(wave);
 		for (int i = 0; i < 2; i++) {
 			BankTab* bank = new BankTab();
@@ -2689,6 +2717,76 @@ int samplerCheckAll(const char* pluginDir) {
 		e1 += std::fabs(m->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(1));
 	}
 	fails += samplerFail(e0 > 1.f && e1 > 1.f, "both voices play");
+	int heads = 0;
+	for (int c = 0; c < 4; c++) {
+		if (m->playheadCh[c].load(std::memory_order_relaxed) >= 0.f)
+			heads++;
+	}
+	fails += samplerFail(heads == 4, "each pitch channel has a playhead");
+	fails += samplerFail(std::fabs(m->playheadCh[0].load() - m->playheadNorm.load()) < 1e-4f, "channel 1 playhead is the primary head");
+
+	// Four one-shot voices, different pitches, and a gate that releases only channel 1.
+	{
+		XFXSamplerModule* poly = new XFXSamplerModule;
+		poly->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+		poly->params[XFXSamplerModule::PLAY_ENGINE].setValue(0.f);
+		poly->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+		poly->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.35f);
+		poly->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 4;
+		const int pN = 4800;
+		for (int i = 0; i < pN; i++) {
+			float s = 0.5f * std::sin(2.f * 3.14159265f * 220.f * (float)i / 48000.f);
+			poly->store.write(0, i, s, s);
+		}
+		poly->inputs[XFXSamplerModule::VOCT_INPUT].channels = 4;
+		poly->inputs[XFXSamplerModule::GATE_INPUT].channels = 4;
+		for (int c = 0; c < 4; c++) {
+			poly->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(c == 0 ? 0.f : 1.f, c);
+			poly->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, c);
+		}
+		int c0 = 0, c3 = 0;
+		float p0 = 0.f, p3 = 0.f;
+		const int nHz = 2400;
+		for (int i = 0; i < nHz; i++) {
+			poly->process(args);
+			float y0 = poly->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+			float y3 = poly->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(3);
+			if (i > 0 && p0 <= 0.f && y0 > 0.f)
+				c0++;
+			if (i > 0 && p3 <= 0.f && y3 > 0.f)
+				c3++;
+			p0 = y0;
+			p3 = y3;
+		}
+		float hz0 = c0 * 48000.f / (float)nHz;
+		float hz3 = c3 * 48000.f / (float)nHz;
+		std::printf("poly voices ch0 %.1f Hz ch3 %.1f Hz channels %d\n", hz0, hz3, poly->outputs[XFXSamplerModule::OUT_L_OUTPUT].getChannels());
+		fails += samplerFail(poly->outputs[XFXSamplerModule::OUT_L_OUTPUT].getChannels() == 4, "one-shot follows four gates");
+		fails += samplerFail(hz0 > 180.f && hz0 < 260.f, "channel 0 plays the buffer pitch");
+		fails += samplerFail(hz3 > 400.f && hz3 < 500.f, "channel 3 plays an octave higher");
+		poly->params[XFXSamplerModule::PLAY_MODE].setValue(3.f);
+		for (int c = 0; c < 4; c++)
+			poly->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, c);
+		for (int i = 0; i < 2000; i++)
+			poly->process(args);
+		for (int c = 0; c < 4; c++)
+			poly->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, c);
+		for (int i = 0; i < 1000; i++)
+			poly->process(args);
+		poly->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 1);
+		for (int i = 0; i < 8000; i++)
+			poly->process(args);
+		double held = 0.0, released = 0.0;
+		for (int i = 0; i < 400; i++) {
+			poly->process(args);
+			held += std::fabs(poly->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+			released += std::fabs(poly->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(1));
+		}
+		std::printf("poly release held %.2f released %.2f\n", held, released);
+		fails += samplerFail(held > 5.f, "a held gate keeps its voice");
+		fails += samplerFail(released < held * 0.15f, "a released gate silences only that voice");
+		delete poly;
+	}
 
 	m->zoneCount = 1;
 	m->zones[0].enabled = 1;
