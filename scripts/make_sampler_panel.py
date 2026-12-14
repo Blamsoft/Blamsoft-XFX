@@ -86,8 +86,9 @@ FUNC_B = FUNC_Y + 26
 DIV2 = 247.00
 CV_LBL, CV_Y = 261.60, 279.30
 AUD_LBL, AUD_Y, AUD_NUM = 307.00, 324.70, 349.60
-# IN I/II, LISTEN, and OUT I/II stay put. SYNC, REC, and TRIG are one group
+# IN I/II, LISTEN, and OUT I/II stay put. SYNC, REC, and EOC are one group
 # at the same 8 px edge gap as V/OCT, GATE, and VEL, centered between LISTEN and OUT I.
+# EOC is the end-of-cycle jack. Its label is centered on the same jack.
 AUD_IN_I, AUD_IN_II = 38.00, 78.00
 AUD_MON = 115.70
 AUD_SYNC, AUD_REC, AUD_TRIG = 163.835, 196.265, 228.695
@@ -146,7 +147,7 @@ def build(tab_idx, artwork=True, lit=('PLAY',)):
         if artwork:
             e.append(place(PORT, x, AUD_Y))
         e.append(text(lab, x, AUD_NUM))
-    for lab, x in (('SYNC', AUD_SYNC), ('REC', AUD_REC), ('TRIG', AUD_TRIG)):
+    for lab, x in (('SYNC', AUD_SYNC), ('REC', AUD_REC), ('EOC', AUD_TRIG)):
         e.append(text(lab, x, AUD_LBL))
         if artwork:
             e.append(place(PORT, x, AUD_Y))
@@ -212,7 +213,7 @@ def spacing_problems(tab_idx):
         jack_box(lab, x, AUD_Y)
     for lab, x in (('I', AUD_IN_I), ('II', AUD_IN_II), ('I-out', AUD_OUT_I), ('II-out', AUD_OUT_II)):
         label_box(lab, x, AUD_NUM)
-    for lab, x in (('SYNC', AUD_SYNC), ('REC', AUD_REC), ('TRIG', AUD_TRIG)):
+    for lab, x in (('SYNC', AUD_SYNC), ('REC', AUD_REC), ('EOC', AUD_TRIG)):
         label_box(lab, x, AUD_LBL)
     problems = ['knob pitch is not 64 on ' + t for t in problems_pitch]
     for a, b in itertools.combinations(boxes, 2):
@@ -264,6 +265,9 @@ if __name__ == '__main__':
     print('left margin %.2f px; right margin %.2f px; play row 2 pitch 64 px' % (left_m, right_m))
     ab_bottom = 35.0 + 15.0
     print('A/B bottom %.2f waveform top %.2f gap %.2f px (was 2.00)' % (ab_bottom, WAVE_Y, WAVE_Y - ab_bottom))
+    eoc_w = text_width('EOC')
+    print('EOC label center (%.3f, %.2f) same y as SYNC/REC %.2f font size 10 width %.2f box x %.2f..%.2f y %.2f..%.2f' % (
+        AUD_TRIG, AUD_LBL, AUD_LBL, eoc_w, AUD_TRIG - eoc_w / 2, AUD_TRIG + eoc_w / 2, AUD_LBL - 7, AUD_LBL))
     def knob_at(tab, lab):
         rows = KNOBS[tab]
         for ri, row in enumerate(rows):
@@ -290,7 +294,7 @@ if __name__ == '__main__':
     names = ['%s|%s' % (audio[i][0], audio[i + 1][0]) for i in range(len(audio) - 1)]
     for name, gap in zip(names, audio_edges):
         print('audio edge %s %.2f px' % (name, gap))
-    label_centers = [('IN', 58.0), ('LISTEN', AUD_MON), ('SYNC', AUD_SYNC), ('REC', AUD_REC), ('TRIG', AUD_TRIG), ('OUT', float(W) - 58.0)]
+    label_centers = [('IN', 58.0), ('LISTEN', AUD_MON), ('SYNC', AUD_SYNC), ('REC', AUD_REC), ('EOC', AUD_TRIG), ('OUT', float(W) - 58.0)]
     label_gaps = []
     for i in range(len(label_centers) - 1):
         a, ac = label_centers[i]

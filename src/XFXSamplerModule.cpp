@@ -388,7 +388,7 @@ struct XFXSamplerModule : Module {
 		}
 		configOutput(OUT_L_OUTPUT, "Left");
 		configOutput(OUT_R_OUTPUT, "Right");
-		configOutput(TRIG_OUTPUT, "Trigger");
+		configOutput(TRIG_OUTPUT, "End of cycle (loop wrap / one-shot end)");
 
 		tab = 0;
 		shownTab = -1;
@@ -2675,6 +2675,7 @@ int samplerCheckAll(const char* pluginDir) {
 	m->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
 	m->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
 	fails += samplerFail(modelXFXSampler->slug == "Sampler", "module slug is Sampler");
+	fails += samplerFail(std::string(m->outputInfos[XFXSamplerModule::TRIG_OUTPUT]->name) == "End of cycle (loop wrap / one-shot end)", "EOC output name");
 	fails += samplerFail(XFXSamplerModule::NUM_PARAMS == 45, "param count");
 	auto* mix = m->paramQuantities[XFXSamplerModule::LOOP_MIX];
 	mix->setDisplayValue(25.f);
