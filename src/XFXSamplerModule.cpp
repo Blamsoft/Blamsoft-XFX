@@ -2348,6 +2348,53 @@ struct XFXSamplerSwitch : SvgSwitch {
 	}
 };
 
+// Horizontal 4-position rocker for ENGINE. Click or drag picks a segment.
+// The right-click menu is the param quantity's OFF / RESAMPLE / STRETCH / GRANULAR list.
+struct XFXSamplerEngineSwitch : SvgSwitch {
+	float localX = 0.f;
+	XFXSamplerEngineSwitch() {
+		addFrame(loadResSvg("res/XFXSamplerEngine0.svg"));
+		addFrame(loadResSvg("res/XFXSamplerEngine1.svg"));
+		addFrame(loadResSvg("res/XFXSamplerEngine2.svg"));
+		addFrame(loadResSvg("res/XFXSamplerEngine3.svg"));
+		shadow->box.size = Vec();
+	}
+	void setFromX(float x) {
+		ParamQuantity* q = getParamQuantity();
+		if (!q)
+			return;
+		float w = box.size.x > 1.f ? box.size.x : 1.f;
+		float n = (x / w) * 4.f;
+		if (n < 0.f)
+			n = 0.f;
+		if (n > 3.999f)
+			n = 3.999f;
+		q->setValue(std::floor(n));
+	}
+	void onButton(const event::Button& e) override {
+		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS) {
+			localX = e.pos.x;
+			setFromX(localX);
+			e.consume(this);
+			return;
+		}
+		ParamWidget::onButton(e);
+	}
+	void onDragStart(const event::DragStart& e) override {
+		if (e.button != GLFW_MOUSE_BUTTON_LEFT)
+			return;
+	}
+	void onDragMove(const event::DragMove& e) override {
+		if (e.button != GLFW_MOUSE_BUTTON_LEFT)
+			return;
+		float zoom = getAbsoluteZoom();
+		if (zoom < 1e-6f)
+			zoom = 1.f;
+		localX += e.mouseDelta.x / zoom;
+		setFromX(localX);
+	}
+};
+
 static const char* kTabTips[] = {
 	"Play",
 	"Loop",
@@ -2744,11 +2791,10 @@ static const KnobSpot kSamplerKnobs[] = {
 	{XFXSamplerModule::PLAY_SLICE, -1, 0.f, 0.f},
 	{XFXSamplerModule::PLAY_DIRECTION, -1, 0.f, 0.f},
 	{XFXSamplerModule::GRAIN_SIZE, 2, 52.f, 175.26f},
-	{XFXSamplerModule::GRAIN_DENSITY, 2, 116.f, 131.06f},
-	{XFXSamplerModule::GRAIN_POSITION, 2, 180.f, 131.06f},
-	{XFXSamplerModule::GRAIN_SPRAY, 2, 244.f, 131.06f},
-	{XFXSamplerModule::GRAIN_SCAN, 2, 308.f, 131.06f},
-	{XFXSamplerModule::PLAY_ENGINE, 2, 52.f, 131.06f},
+	{XFXSamplerModule::GRAIN_DENSITY, 2, 84.f, 131.06f},
+	{XFXSamplerModule::GRAIN_POSITION, 2, 148.f, 131.06f},
+	{XFXSamplerModule::GRAIN_SPRAY, 2, 212.f, 131.06f},
+	{XFXSamplerModule::GRAIN_SCAN, 2, 276.f, 131.06f},
 	{XFXSamplerModule::GRAIN_SHAPE, 2, 116.f, 175.26f},
 	{XFXSamplerModule::GRAIN_DETUNE, 2, 180.f, 175.26f},
 	{XFXSamplerModule::GRAIN_SPREAD, 2, 244.f, 175.26f},
@@ -2798,6 +2844,8 @@ struct XFXSamplerWidget : ModuleWidget {
 		}
 		for (int i = 0; i < knobCount; i++)
 			knobs[i]->visible = knobTab[i] == initial;
+
+		addParam(createParamCentered<XFXSamplerEngineSwitch>(Vec(85.05f, 32.5f), module, XFXSamplerModule::PLAY_ENGINE));
 
 		WaveDisplay* wave = new WaveDisplay();
 		wave->module = module;
@@ -5665,6 +5713,311 @@ int samplerCheckAll(const char* pluginDir) {
 					}
 				}
 			}
+			const float hiSt[] = {19.f, 21.f, 22.f, 23.f, 24.f};
+			for (int mi = 0; mi < 2; mi++) {
+				for (int si = 0; si < 2; si++) {
+					for (int pi = 0; pi < 5; pi++) {
+						std::vector<float> y;
+						playPad(shotModes[mi], 1, hiSt[pi], shotSpeeds[si], y);
+						float th = padPeak[si] * std::pow(10.f, -40.f / 20.f);
+						int bursts = 0, onset = 0, dur = 0;
+						burstsOf(y, th, bursts, onset, dur);
+						int dDur = dur - padDur[si];
+						if (dDur < 0)
+							dDur = -dDur;
+						float expect = 440.f * std::pow(2.f, hiSt[pi] / 12.f);
+						float fit = fitDb(y, onset, dur, (double)expect);
+						float harm = harmDb(y, onset, dur, (double)expect);
+						std::printf("pad hi mode %d %+.0f st speed %.2f bursts %d dur %d (%d) fit %.1f dB harm %.1f dB\n",
+							shotModes[mi], hiSt[pi], shotSpeeds[si], bursts, dur, dur - padDur[si], fit, harm);
+						char msg[180];
+						std::snprintf(msg, sizeof msg, "padded one-shot mode %d %+.0f st speed %.2f stays one burst", shotModes[mi], hiSt[pi], shotSpeeds[si]);
+						fails += samplerFail(bursts == 1, msg);
+						std::snprintf(msg, sizeof msg, "padded one-shot mode %d %+.0f st speed %.2f duration within 2 ms", shotModes[mi], hiSt[pi], shotSpeeds[si]);
+						fails += samplerFail(dDur <= (int)(0.002f * sr), msg);
+						std::snprintf(msg, sizeof msg, "padded one-shot mode %d %+.0f st speed %.2f fit under -60 dB", shotModes[mi], hiSt[pi], shotSpeeds[si]);
+						fails += samplerFail(fit <= -60.f, msg);
+						std::snprintf(msg, sizeof msg, "padded one-shot mode %d %+.0f st speed %.2f harmonics under -60 dB", shotModes[mi], hiSt[pi], shotSpeeds[si]);
+						fails += samplerFail(harm <= -60.f, msg);
+					}
+				}
+			}
+		}
+		// Pitch has to move a non-periodic buffer too. A sine always has a
+		// period, so it never hit the one-shot path that pinned the read.
+		{
+			const int nBuf = sr;
+			auto rnd = [](uint32_t& s) -> float {
+				s = s * 1664525u + 1013904223u;
+				return ((int)(s >> 8) % 20001 - 10000) / 10000.f;
+			};
+			auto writeNoise = [&](int kind) {
+				// Wide band around 1.2 kHz. The crossings are not a stable
+				// period, and the hump moves when the buffer is pitched.
+				uint32_t state = kind == 0 ? 0xA11CEu : 0xD4E5F6u;
+				const double f0 = 1200.0;
+				const double q = 2.0;
+				double w0 = 2.0 * 3.141592653589793 * f0 / (double)sr;
+				double alpha = std::sin(w0) / (2.0 * q);
+				double a0 = 1.0 + alpha;
+				double b0 = alpha / a0, b1 = 0.0, b2 = -alpha / a0;
+				double a1 = -2.0 * std::cos(w0) / a0, a2 = (1.0 - alpha) / a0;
+				double x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+				int cycles = 0;
+				double prev = -1, sum = 0, sumSq = 0;
+				float y0 = 0.f;
+				for (int i = 0; i < nBuf; i++) {
+					double x = rnd(state);
+					double y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+					x2 = x1;
+					x1 = x;
+					y2 = y1;
+					y1 = y;
+					float env = 1.f;
+					if (kind == 1) {
+						float t = (float)i / (float)sr;
+						env = std::exp(-t / 0.55f);
+					}
+					float s = (float)y * 0.9f * env;
+					if (i > 0 && i < 4096 && y0 <= 0.f && s > 0.f) {
+						float den = s - y0;
+						double t = (double)(i - 1);
+						if (den != 0.f)
+							t += (double)(-y0 / den);
+						if (prev >= 0.0) {
+							double dt = t - prev;
+							sum += dt;
+							sumSq += dt * dt;
+							cycles++;
+						}
+						prev = t;
+					}
+					y0 = s;
+					cr->store.write(0, i, s, s);
+				}
+				double mean = cycles > 0 ? sum / (double)cycles : 0;
+				double var = cycles > 0 ? sumSq / (double)cycles - mean * mean : 0;
+				std::printf("nontonal %s crossings %d var %.3f\n", kind ? "drum" : "noise", cycles, var);
+				fails += samplerFail(cycles < 8 || var > 0.25, kind ? "drum source is not a stable tone" : "noise source is not a stable tone");
+				cr->store.setLength(0, nBuf);
+				cr->store.active = 0;
+			};
+			auto renderPitch = [&](int mode, int engine, float semis, float speed, int root, bool patchVoct, std::vector<float>& rec) {
+				cr->resetTransport();
+				for (int c = 0; c < kSamplerVoices; c++)
+					cr->voices[c].reset();
+				cr->params[XFXSamplerModule::PLAY_MODE].setValue((float)mode);
+				cr->params[XFXSamplerModule::PLAY_ENGINE].setValue((float)engine);
+				cr->params[XFXSamplerModule::PLAY_PITCH].setValue(semis);
+				cr->params[XFXSamplerModule::PLAY_SPEED].setValue(speed);
+				cr->params[XFXSamplerModule::PLAY_ROOT].setValue((float)root);
+				cr->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+				cr->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+				cr->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+				cr->params[XFXSamplerModule::GRAIN_SPRAY].setValue(0.f);
+				cr->params[XFXSamplerModule::GRAIN_DETUNE].setValue(0.f);
+				cr->params[XFXSamplerModule::GRAIN_SPREAD].setValue(0.f);
+				cr->params[XFXSamplerModule::GRAIN_SCAN].setValue(1.f);
+				if (patchVoct) {
+					cr->inputs[XFXSamplerModule::VOCT_INPUT].channels = 1;
+					cr->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(0.f, 0);
+				}
+				else
+					cr->inputs[XFXSamplerModule::VOCT_INPUT].channels = 0;
+				if (mode == 1 || mode == 3) {
+					cr->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+					cr->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+				}
+				else
+					cr->inputs[XFXSamplerModule::GATE_INPUT].channels = 0;
+				cr->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+				rec.assign((size_t)nBuf, 0.f);
+				for (int i = 0; i < nBuf; i++) {
+					cr->process(pargs);
+					rec[(size_t)i] = cr->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+				}
+			};
+			auto magOf = [&](const std::vector<float>& y, int start, int N, std::vector<double>& mag) {
+				std::vector<double> re((size_t)N), im((size_t)N);
+				for (int i = 0; i < N; i++) {
+					double p = ((double)i + 0.5) / (double)N;
+					double w = 0.35875 - 0.48829 * std::cos(2.0 * 3.141592653589793 * p) + 0.14128 * std::cos(4.0 * 3.141592653589793 * p) - 0.01168 * std::cos(6.0 * 3.141592653589793 * p);
+					int idx = start + i;
+					re[(size_t)i] = (idx >= 0 && idx < (int)y.size()) ? (double)y[(size_t)idx] * w : 0.0;
+					im[(size_t)i] = 0.0;
+				}
+				for (int i = 1, j = 0; i < N; i++) {
+					int bit = N >> 1;
+					for (; j & bit; bit >>= 1)
+						j ^= bit;
+					j ^= bit;
+					if (i < j) {
+						std::swap(re[(size_t)i], re[(size_t)j]);
+						std::swap(im[(size_t)i], im[(size_t)j]);
+					}
+				}
+				for (int len = 2; len <= N; len <<= 1) {
+					double ang = -2.0 * 3.141592653589793 / (double)len;
+					double wr = std::cos(ang), wi = std::sin(ang);
+					for (int i = 0; i < N; i += len) {
+						double cr = 1, ci = 0;
+						for (int k = 0; k < len / 2; k++) {
+							int a = i + k, b = a + len / 2;
+							double tr = cr * re[(size_t)b] - ci * im[(size_t)b];
+							double ti = cr * im[(size_t)b] + ci * re[(size_t)b];
+							re[(size_t)b] = re[(size_t)a] - tr;
+							im[(size_t)b] = im[(size_t)a] - ti;
+							re[(size_t)a] += tr;
+							im[(size_t)a] += ti;
+							double nr = cr * wr - ci * wi;
+							ci = cr * wi + ci * wr;
+							cr = nr;
+						}
+					}
+				}
+				mag.assign((size_t)(N / 2), 0.0);
+				for (int i = 0; i < N / 2; i++)
+					mag[(size_t)i] = std::sqrt(re[(size_t)i] * re[(size_t)i] + im[(size_t)i] * im[(size_t)i]);
+			};
+			auto logMag = [&](const std::vector<double>& mag, int N, std::vector<double>& grid) {
+				const int perOct = 48;
+				const double f0 = 80.0;
+				const double f1 = 8000.0;
+				int n = (int)(std::log(f1 / f0) / std::log(2.0) * perOct);
+				grid.assign((size_t)n, 0.0);
+				double binHz = (double)sr / (double)N;
+				for (int i = 0; i < n; i++) {
+					double f = f0 * std::pow(2.0, (double)i / (double)perOct);
+					double b = f / binHz;
+					int i0 = (int)b;
+					double frac = b - i0;
+					if (i0 < 1)
+						i0 = 1;
+					if (i0 >= (int)mag.size() - 1)
+						i0 = (int)mag.size() - 2;
+					double m = mag[(size_t)i0] * (1.0 - frac) + mag[(size_t)(i0 + 1)] * frac;
+					grid[(size_t)i] = std::log(m + 1e-12);
+				}
+			};
+			auto shiftSt = [&](const std::vector<float>& refY, const std::vector<float>& y) -> float {
+				const int N = 4096;
+				std::vector<double> magR((size_t)(N / 2), 0.0), magT((size_t)(N / 2), 0.0), one, logR, logT;
+				for (int w = 0; w < 4; w++) {
+					int start = 128 + w * (N / 2);
+					magOf(refY, start, N, one);
+					for (int i = 0; i < N / 2; i++)
+						magR[(size_t)i] += one[(size_t)i];
+					magOf(y, start, N, one);
+					for (int i = 0; i < N / 2; i++)
+						magT[(size_t)i] += one[(size_t)i];
+				}
+				logMag(magR, N, logR);
+				logMag(magT, N, logT);
+				int n = (int)logR.size();
+				const int binsPerSt = 4;
+				auto corrAt = [&](int s) -> double {
+					double meanA = 0, meanB = 0;
+					int used = 0;
+					for (int i = 0; i < n; i++) {
+						int j = i - s;
+						if (j < 0 || j >= n)
+							continue;
+						meanA += logR[(size_t)j];
+						meanB += logT[(size_t)i];
+						used++;
+					}
+					if (used < 24)
+						return -1e300;
+					meanA /= (double)used;
+					meanB /= (double)used;
+					double c = 0, ar = 0, at = 0;
+					for (int i = 0; i < n; i++) {
+						int j = i - s;
+						if (j < 0 || j >= n)
+							continue;
+						double da = logR[(size_t)j] - meanA;
+						double db = logT[(size_t)i] - meanB;
+						c += da * db;
+						ar += da * da;
+						at += db * db;
+					}
+					return c / std::sqrt(ar * at + 1e-18);
+				};
+				int bestS = 0;
+				double best = -1e300;
+				for (int s = -26 * binsPerSt; s <= 26 * binsPerSt; s++) {
+					double corr = corrAt(s);
+					if (corr > best) {
+						best = corr;
+						bestS = s;
+					}
+				}
+				double prev = corrAt(bestS - 1);
+				double nextc = corrAt(bestS + 1);
+				double delta = 0;
+				double den = prev - 2.0 * best + nextc;
+				if (std::fabs(den) > 1e-12)
+					delta = 0.5 * (prev - nextc) / den;
+				if (delta > 0.5)
+					delta = 0.5;
+				if (delta < -0.5)
+					delta = -0.5;
+				return (float)((bestS + delta) / (double)binsPerSt);
+			};
+			const char* kindName[] = {"noise", "drum"};
+			const float ntSt[] = {-12.f, -5.f, 7.f, 12.f};
+			const float ntSpeed[] = {1.f, 0.82f};
+			for (int kind = 0; kind < 2; kind++) {
+				writeNoise(kind);
+				for (int si = 0; si < 2; si++) {
+					for (int mode = 0; mode < 2; mode++) {
+						std::vector<float> refY;
+						renderPitch(mode, 1, 0.f, ntSpeed[si], 60, false, refY);
+						for (int pi = 0; pi < 4; pi++) {
+							std::vector<float> y;
+							renderPitch(mode, 1, ntSt[pi], ntSpeed[si], 60, false, y);
+							float got = shiftSt(refY, y);
+							float err = got - ntSt[pi];
+							std::printf("nontonal %s mode %d engine 1 %+.0f st speed %.2f shift %+.2f st\n",
+								kindName[kind], mode, ntSt[pi], ntSpeed[si], got);
+							char msg[180];
+							std::snprintf(msg, sizeof msg, "%s one-shot mode %d pitch %+.0f speed %.2f shifts within 0.25 st",
+								kindName[kind], mode, ntSt[pi], ntSpeed[si]);
+							fails += samplerFail(std::fabs(err) <= 0.25f, msg);
+						}
+					}
+				}
+			}
+			writeNoise(0);
+			const float allSt[] = {0.f, -12.f, 12.f, 7.f, 24.f};
+			for (int mode = 0; mode < 4; mode++) {
+				for (int engine = 0; engine < 4; engine++) {
+					std::vector<float> refY;
+					renderPitch(mode, engine, 0.f, 1.f, 60, false, refY);
+					for (int pi = 0; pi < 5; pi++) {
+						std::vector<float> y;
+						renderPitch(mode, engine, allSt[pi], 1.f, 60, false, y);
+						float got = shiftSt(refY, y);
+						float tol = (engine == 3) ? 1.0f : 0.35f;
+						std::printf("pitchgrid mode %d engine %d %+.0f st shift %+.2f st\n", mode, engine, allSt[pi], got);
+						char msg[160];
+						std::snprintf(msg, sizeof msg, "mode %d engine %d pitch %+.0f shifts the spectrum", mode, engine, allSt[pi]);
+						fails += samplerFail(std::fabs(got - allSt[pi]) <= tol, msg);
+					}
+				}
+			}
+			writeNoise(0);
+			std::vector<float> root60, root72, root48;
+			renderPitch(2, 1, 0.f, 1.f, 60, true, root60);
+			renderPitch(2, 1, 0.f, 1.f, 72, true, root72);
+			renderPitch(2, 1, 0.f, 1.f, 48, true, root48);
+			float up = shiftSt(root60, root48);
+			float down = shiftSt(root60, root72);
+			std::printf("root with V/Oct 0 V  root 48 shift %+.2f st  root 72 shift %+.2f st\n", up, down);
+			fails += samplerFail(std::fabs(up - 12.f) <= 0.35f, "patched V/Oct: root 48 raises pitch by 12 st");
+			fails += samplerFail(std::fabs(down + 12.f) <= 0.35f, "patched V/Oct: root 72 lowers pitch by 12 st");
+			cr->params[XFXSamplerModule::PLAY_ROOT].setValue(60.f);
+			cr->inputs[XFXSamplerModule::VOCT_INPUT].channels = 0;
 		}
 		}
 		delete cr;

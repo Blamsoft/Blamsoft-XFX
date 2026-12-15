@@ -61,7 +61,7 @@ TABS = ['PLAY', 'LOOP', 'GRAIN']
 KNOBS = {
     'LOOP':  [['INPUT', 'FEEDBACK', 'FADE', 'THRESHOLD', 'MIX'], ['QUANTIZE', 'BARS', 'REC MODE']],
     'PLAY':  [['MODE', 'START', 'LENGTH', 'ROOT', 'PITCH'], ['ATTACK', 'RELEASE', 'SPEED', 'GLIDE']],
-    'GRAIN': [['ENGINE', 'DENSITY', 'POSITION', 'SPRAY', 'SCAN'], ['SIZE', 'SHAPE', 'DETUNE', 'SPREAD', 'BLUR']],
+    'GRAIN': [['DENSITY', 'POSITION', 'SPRAY', 'SCAN'], ['SIZE', 'SHAPE', 'DETUNE', 'SPREAD', 'BLUR']],
 }
 LCD = ['REC', 'PLAY', 'ODUB', 'LOAD', 'CROP', 'REV', 'UNDO', 'SWAP']
 LCD_ON, LCD_OFF = '#ffce3a', '#c6c6c6'
@@ -94,6 +94,36 @@ AUD_MON = 115.70
 AUD_SYNC, AUD_REC, AUD_TRIG = 163.835, 196.265, 228.695
 AUD_OUT_I, AUD_OUT_II = W - 78.00, W - 38.00
 SWITCH = os.path.join(ROOT, 'res', 'XFXSamplerSwitch0.svg')
+# Header engine slide. Left of the XFX chevrons (x>=120.65) and above the PLAY tab (y=52).
+ENG_LABEL_X, ENG_LABEL_Y = 17.0, 36.0
+ENG_W, ENG_H = 52.0, 13.0
+ENG_CX = ENG_LABEL_X + text_width('ENGINE') + 8.0 + ENG_W / 2
+ENG_CY = 32.5
+ENGINE0 = os.path.join(ROOT, 'res', 'XFXSamplerEngine0.svg')
+
+def write_engine_frames():
+    """Horizontal 4-position rocker, the LISTEN switch turned on its side."""
+    w, h = ENG_W, ENG_H
+    inner_x, inner_y = 1.15, 1.15
+    inner_w, inner_h = w - 2.3, h - 2.3
+    slot = inner_w / 4.0
+    for pos in range(4):
+        parts = [
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">',
+            f'<title>XFXSamplerEngine{pos}</title>',
+            f'<rect x="0.38" y="0.38" width="{w - 0.76:.2f}" height="{h - 0.76:.2f}" rx="1.5" style="fill: none;stroke: #f4f4e6;stroke-width: 0.75;stroke-miterlimit: 10"/>',
+            f'<rect x="{inner_x}" y="{inner_y}" width="{inner_w:.2f}" height="{inner_h:.2f}" rx="0.6" style="fill: #414042"/>',
+        ]
+        x0 = inner_x + pos * slot + 1.15
+        bar_w, gap = 1.15, 0.85
+        y0 = inner_y + 0.7
+        bh = inner_h - 1.4
+        x = x0
+        while x + bar_w < inner_x + (pos + 1) * slot - 0.4:
+            parts.append(f'<rect x="{x:.2f}" y="{y0:.2f}" width="{bar_w}" height="{bh:.2f}" style="fill: #a78bfa"/>')
+            x += bar_w + gap
+        parts.append('</svg>')
+        open(os.path.join(ROOT, 'res', f'XFXSamplerEngine{pos}.svg'), 'w').write('\n'.join(parts) + '\n')
 
 def build(tab_idx, artwork=True, lit=('PLAY',)):
     tab = TABS[tab_idx]
@@ -101,6 +131,8 @@ def build(tab_idx, artwork=True, lit=('PLAY',)):
          f'<title>XFX Sampler - {tab} tab</title>',
          f'<rect width="{W}" height="{H}" style="fill: {BG}"/>', frame(), header_footer()]
     e.append(text(SUB, W / 2, 43.35, font=TER, fill=ACCENT, track=2.6))
+    e.append(text('ENGINE', ENG_LABEL_X, ENG_LABEL_Y, anchor='start'))
+    e.append(place(ENGINE0, ENG_CX, ENG_CY))
     for i, t in enumerate(TABS):
         y = DISP_Y + i * (TAB_H + TAB_GAP)
         act = i == tab_idx
@@ -188,7 +220,11 @@ def spacing_problems(tab_idx):
     # A/B above the display. Subtitle and logo stay clear of them.
     sw = text_width('SAMPLER', TER, 2.6)
     add('subtitle', (W / 2 - sw / 2, 43.35 - 7, W / 2 + sw / 2, 43.35))
-    add('logo', (20, 18, 340, 33))
+    # Measured chevrons + XFX mark. The old full-width stand-in hid the header switch.
+    add('logo', (120.65, 7.89, 214.56, 32.83))
+    eng_w = text_width('ENGINE')
+    add('label ENGINE', (ENG_LABEL_X, ENG_LABEL_Y - 7, ENG_LABEL_X + eng_w, ENG_LABEL_Y))
+    add('switch ENGINE', (ENG_CX - ENG_W / 2, ENG_CY - ENG_H / 2, ENG_CX + ENG_W / 2, ENG_CY + ENG_H / 2))
     add('display', (DISP_X, WAVE_Y, DISP_X + 275.82, WAVE_Y + WAVE_H))
     ab_x0 = DISP_X + 275.82 - (2 * 22.0 + 4.0)
     for i, lab in enumerate(('A', 'B')):
@@ -237,6 +273,7 @@ if __name__ == '__main__':
     out = os.path.join(ROOT, 'res')
     os.makedirs(out, exist_ok=True)
     bad = 0
+    write_engine_frames()
     for i, t in enumerate(TABS):
         fn = f'{out}/XFXSamplerPanel{i}.svg'
         open(fn, 'w').write(build(i, artwork=False))
@@ -280,7 +317,8 @@ if __name__ == '__main__':
             return cx, cy
         return None
     print('PLAY MODE', knob_at('PLAY', 'MODE'))
-    print('GRAIN ENGINE', knob_at('GRAIN', 'ENGINE'))
+    print('GRAIN DENSITY', knob_at('GRAIN', 'DENSITY'))
+    print('ENGINE switch center', round(ENG_CX, 2), ENG_CY)
     print('GRAIN SIZE', knob_at('GRAIN', 'SIZE'))
     sw = inner_svg(SWITCH, 0, 0)[1]
     def body_edge(a_c, a_w, b_c, b_w):

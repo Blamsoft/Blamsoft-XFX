@@ -1017,6 +1017,21 @@ static int integerCycleSkip(double period) {
 	return bestK;
 }
 
+// A failed measurement must not wipe a hop that already matched the tone.
+// Catch-up keeps using that hop. Noise never grows one, and falls back later.
+static void adoptMeasuredPeriod(SamplerVoice& voice, double measured) {
+	voice.stretchPeriod = measured;
+	int hop = integerCycleSkip(measured);
+	if (hop >= 2)
+		voice.stretchHop = hop;
+}
+
+static int catchHop(const SamplerVoice& voice) {
+	if (voice.stretchHop >= 2)
+		return voice.stretchHop;
+	return 512;
+}
+
 // One-shot has no loop to borrow from. A read before the start or after the
 // end is silence; wrapping it replays the burst.
 static void readClamp(SamplerStore& store, int buffer, int origin, int length, double pos, float& l, float& r) {
@@ -1064,7 +1079,7 @@ static float clampEnergy(SamplerStore& store, int buffer, int origin, int length
 // Before the pitch read reaches the silence after the tone, repeat that integer
 // hop instead, while both sides are still inside the tone.
 static void pullOntoSound(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, double dir, int lookahead) {
-	int hop = voice.stretchHop;
+	int hop = catchHop(voice);
 	if (hop < 2)
 		return;
 	float at = 0.f;
@@ -1207,15 +1222,13 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 			}
 			else if (voice.stretchPhase == 0)
 				voice.stretchPeriodHold--;
-			if (voice.stretchPeriod != *render.periodCache) {
-				voice.stretchPeriod = *render.periodCache;
-				voice.stretchHop = integerCycleSkip(voice.stretchPeriod);
-			}
+			if (voice.stretchPeriod != *render.periodCache)
+				adoptMeasuredPeriod(voice, *render.periodCache);
 		}
 		else if (voice.stretchPeriodHold <= 0) {
-			voice.stretchPeriod = sourcePeriodAt(voice, store, buffer, origin, length, measureAt, forward, clampEnds);
-			voice.stretchHop = integerCycleSkip(voice.stretchPeriod);
-			voice.stretchPeriodHold = (clampEnds && voice.stretchPeriod < 2.0) ? 32 : 8192;
+			double measured = sourcePeriodAt(voice, store, buffer, origin, length, measureAt, forward, clampEnds);
+			adoptMeasuredPeriod(voice, measured);
+			voice.stretchPeriodHold = (clampEnds && measured < 2.0) ? 32 : 8192;
 		}
 		else
 			voice.stretchPeriodHold--;
@@ -1230,11 +1243,11 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 			}
 		}
 		bool hereSilent = clampEnds && ahead < 1e-8f;
-		if (hereSilent || (clampEnds && voice.stretchPeriod < 2.0)) {
-			// Silence, or no stable cycle yet. Keep the source cursor on the
-			// Speed position, on a whole sample so the filter keeps seeing the
-			// raw waveform. The filter is not reset; until the burst this
-			// stream is zeros either way.
+		if (hereSilent) {
+			// Opening or trailing silence. Hold the read on the Speed position
+			// so it does not walk into the tone at the pitch rate. An audible
+			// source with no period still has to move at pitchRatio; pinning
+			// it here is what made one-shot Pitch do nothing on real buffers.
 			voice.resampleCursor = floor(voice.analysis + 0.5);
 			voice.resampleEmitted = voice.analysis;
 		}
@@ -1247,19 +1260,21 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 		// One-shot: the Speed position is still inside the window, but the
 		// pitch read has reached the end. Repeat an exact cycle instead of
 		// the silence past the end, and do not wrap.
-		if (clampEnds && cycle >= 2 && dir > 0.0) {
+		if (clampEnds && dir > 0.0) {
+			int hop = catchHop(voice);
 			int guard = 0;
 			while (voice.resampleCursor >= (double)length && voice.analysis < (double)length && guard < 8) {
-				voice.resampleCursor -= (double)cycle;
-				voice.resampleEmitted -= (double)cycle;
+				voice.resampleCursor -= (double)hop;
+				voice.resampleEmitted -= (double)hop;
 				guard++;
 			}
 		}
-		else if (clampEnds && cycle >= 2 && dir < 0.0) {
+		else if (clampEnds && dir < 0.0) {
+			int hop = catchHop(voice);
 			int guard = 0;
 			while (voice.resampleCursor < 0.0 && voice.analysis >= 0.0 && guard < 8) {
-				voice.resampleCursor += (double)cycle;
-				voice.resampleEmitted += (double)cycle;
+				voice.resampleCursor += (double)hop;
+				voice.resampleEmitted += (double)hop;
 				guard++;
 			}
 		}
@@ -1313,16 +1328,14 @@ static void refreshPeriod(SamplerVoice& voice, SamplerStore& store, int buffer, 
 		}
 		else if (voice.stretchPhase == 0)
 			voice.stretchPeriodHold--;
-		if (voice.stretchPeriod != *render.periodCache) {
-			voice.stretchPeriod = *render.periodCache;
-			voice.stretchHop = integerCycleSkip(voice.stretchPeriod);
-		}
+		if (voice.stretchPeriod != *render.periodCache)
+			adoptMeasuredPeriod(voice, *render.periodCache);
 		return;
 	}
 	if (voice.stretchPeriodHold <= 0) {
-		voice.stretchPeriod = sourcePeriodAt(voice, store, buffer, origin, length, measureAt, forward, clampEnds);
-		voice.stretchHop = integerCycleSkip(voice.stretchPeriod);
-		voice.stretchPeriodHold = (clampEnds && voice.stretchPeriod < 2.0) ? 32 : 8192;
+		double measured = sourcePeriodAt(voice, store, buffer, origin, length, measureAt, forward, clampEnds);
+		adoptMeasuredPeriod(voice, measured);
+		voice.stretchPeriodHold = (clampEnds && measured < 2.0) ? 32 : 8192;
 	}
 	else
 		voice.stretchPeriodHold--;
@@ -1436,7 +1449,7 @@ void samplerVoiceRenderPair(SamplerVoice& a, SamplerVoice& b, SamplerStore& stor
 			}
 		}
 		bool silentA = ra.loopFade <= 1 && aheadA < 1e-8f;
-		if (silentA || (ra.loopFade <= 1 && a.stretchPeriod < 2.0)) {
+		if (silentA) {
 			a.resampleCursor = floor(a.analysis + 0.5);
 			a.resampleEmitted = a.analysis;
 			b.resampleCursor = floor(b.analysis + 0.5);
@@ -1446,17 +1459,19 @@ void samplerVoiceRenderPair(SamplerVoice& a, SamplerVoice& b, SamplerStore& stor
 			foldCursor(a, dir);
 			foldCursor(b, dir);
 		}
-		if (ra.loopFade <= 1 && a.stretchHop >= 2 && dir > 0.0) {
+		if (ra.loopFade <= 1 && dir > 0.0) {
+			int hopA = catchHop(a);
+			int hopB = catchHop(b);
 			int guard = 0;
 			while (a.resampleCursor >= (double)length && a.analysis < (double)length && guard < 8) {
-				a.resampleCursor -= (double)a.stretchHop;
-				a.resampleEmitted -= (double)a.stretchHop;
+				a.resampleCursor -= (double)hopA;
+				a.resampleEmitted -= (double)hopA;
 				guard++;
 			}
 			guard = 0;
 			while (b.resampleCursor >= (double)length && b.analysis < (double)length && guard < 8) {
-				b.resampleCursor -= (double)b.stretchHop;
-				b.resampleEmitted -= (double)b.stretchHop;
+				b.resampleCursor -= (double)hopB;
+				b.resampleEmitted -= (double)hopB;
 				guard++;
 			}
 		}
