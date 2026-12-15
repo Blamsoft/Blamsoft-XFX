@@ -65,6 +65,11 @@ resample_t::~resample_t() {
 	delete[] h;
 }
 
+void resample_t::reset() {
+	index_up = 0.0;
+	index_dn = 0.0;
+}
+
 void resample_t::create_window(int number_of_zero_crossings) {
 	int h_size = SAMPLES_PER_ZERO_CROSSING*number_of_zero_crossings;
 	int M = 2*h_size;

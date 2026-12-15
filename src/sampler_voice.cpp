@@ -1,6 +1,8 @@
 #include "sampler_voice.h"
 #include "types.h"
 #include "simd.h"
+#include "resample.h"
+#include "circular.h"
 #include <math.h>
 #include <string.h>
 
@@ -902,10 +904,217 @@ static void applyBlur(SamplerVoice& voice, float blur, float inL, float inR, flo
 	outR = mixR * g;
 }
 
+// Source period, in buffer samples. 0 when the slice is not periodic enough
+// to treat a shift of one period as the same waveform.
+// Mean source period from positive-going zero crossings. A steady tone or
+// saw gives one crossing per cycle, so folding by this period keeps the
+// phase. A noisy or multi-crossing wave returns 0 and is not folded.
+static double sourcePeriodAt(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, double pos, int forward) {
+	const int n = 4096;
+	double prev = -1.0;
+	double sum = 0.0;
+	double sumSq = 0.0;
+	int cycles = 0;
+	float y0 = 0.f;
+	int dir = forward ? 1 : -1;
+	for (int i = 0; i < n; i++) {
+		float l, r;
+		readLoop(voice, store, buffer, origin, length, pos + (double)(i * dir), 0, forward, l, r);
+		float y = 0.5f * (l + r);
+		if (i > 0 && y0 <= 0.f && y > 0.f) {
+			float den = y - y0;
+			double t = (double)(i - 1);
+			if (den != 0.f)
+				t += (double)(-y0 / den);
+			if (prev >= 0.0) {
+				double dt = t - prev;
+				sum += dt;
+				sumSq += dt * dt;
+				cycles++;
+			}
+			prev = t;
+		}
+		y0 = y;
+	}
+	if (cycles < 3)
+		return 0.0;
+	double mean = sum / (double)cycles;
+	double var = sumSq / (double)cycles - mean * mean;
+	if (var > 0.25)
+		return 0.0;
+	return mean;
+}
+
+// One bandlimited grain. rho = 1/pitch, so pitching up lowpasses and pitching
+// down interpolates. Output sample 0 is the buffer at frameStart.
+static void resampleGrain(resample_t* rs, circular_buffer_t* in, circular_buffer_t* out,
+	SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length,
+	double frameStart, double step, int frame, int forward) {
+	rs->reset();
+	double pitch = step < 0.0 ? -step : step;
+	if (pitch < 0.001)
+		pitch = 0.001;
+	double rho = 1.0 / pitch;
+	int kMax = rho < 1.0 ? (int)ceil((double)NUMBER_OF_ZERO_CROSSINGS / rho) : NUMBER_OF_ZERO_CROSSINGS;
+	int skipOut = (int)((double)kMax * rho + 0.5);
+	if (skipOut < 1)
+		skipOut = 1;
+	double dir = step >= 0.0 ? 1.0 : -1.0;
+	int nIn = (int)((double)(frame + skipOut) * pitch + (double)kMax + 24.0);
+	if (nIn < kMax + frame + 8)
+		nIn = kMax + frame + 8;
+	if (nIn > 30000)
+		nIn = 30000;
+	in->rewind(kMax + 8);
+	out->rewind(8);
+	double begin = frameStart - (double)kMax * dir;
+	for (int i = 0; i < nIn; i++) {
+		float l, r;
+		readLoop(voice, store, buffer, origin, length, begin + (double)i * dir, 0, forward, l, r);
+		float4x32 s;
+		s[0] = l;
+		s[1] = r;
+		s[2] = 0.f;
+		s[3] = 0.f;
+		in->pushSample(s);
+	}
+	rs->ccrma(in, out, rho);
+	for (int i = 0; i < skipOut && out->offset() > 0; i++)
+		out->popSample();
+	for (int i = 0; i < frame; i++) {
+		float l = 0.f;
+		float r = 0.f;
+		if (out->offset() > 0) {
+			float4x32 s = out->popSample();
+			l = s[0];
+			r = s[1];
+		}
+		voice.stretchL[i] = l;
+		voice.stretchR[i] = r;
+	}
+}
+
+// Pitch comes from the CCRMA resampler. Duration stays with SPEED: each grain
+// is placed on the analysis timeline, then folded by one source period so a
+// periodic waveform does not walk off and snap back.
+static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR) {
+	if (length < 2 || !render.pitchShift || !render.shiftIn || !render.shiftOut) {
+		renderStretch(voice, store, buffer, origin, length, render, outL, outR);
+		return;
+	}
+	float pitchAbs = render.pitchRatio < 0.f ? -render.pitchRatio : render.pitchRatio;
+	float speedAbs = render.timeRate < 0.f ? -render.timeRate : render.timeRate;
+	if (pitchAbs > 0.001f && fabsf(pitchAbs - speedAbs) < 1e-3f) {
+		voice.phase = voice.analysis;
+		SamplerRender tape = render;
+		float dir = render.timeRate < 0.f ? -1.f : 1.f;
+		tape.timeRate = dir * pitchAbs;
+		tape.pitchRatio = 1.f;
+		tape.engine = 0;
+		renderTape(voice, store, buffer, origin, length, tape, outL, outR);
+		voice.analysis = voice.phase;
+		voice.stretchAge = 0;
+		voice.stretchHasPrev = 0;
+		return;
+	}
+	const int frame = 1024;
+	const int hop = frame / 2;
+	int playHop = voice.stretchHop > 1 ? voice.stretchHop : hop;
+	if (voice.stretchAge <= 0 || voice.stretchAge >= playHop || voice.stretchFrame != frame) {
+		float pitch = pitchAbs < 0.001f ? 0.001f : pitchAbs;
+		double dir = render.timeRate < 0.f ? -1.0 : 1.0;
+		double speed = speedAbs;
+		double step = (double)pitch * dir;
+		double len = (double)length;
+		double nominalRaw = voice.analysis;
+		// Fold the read into the window. The placement lag stays unwrapped so a
+		// long note does not jump by a whole buffer length.
+		double nominal = nominalRaw;
+		while (nominal >= len)
+			nominal -= len;
+		while (nominal < 0.0)
+			nominal += len;
+		int forward = step >= 0.0 ? 1 : 0;
+		bool canOverlap = voice.stretchHasPrev && voice.stretchFrame == frame && voice.stretchHop == hop;
+		double frameStart = nominal;
+		if (canOverlap) {
+			memcpy(voice.prevL, voice.stretchL, sizeof(float) * (size_t)frame);
+			memcpy(voice.prevR, voice.stretchR, sizeof(float) * (size_t)frame);
+			voice.stretchPrevOrigin = voice.stretchOrigin;
+			// Exact continuation of the previous grain. Skipping a whole number
+			// of source periods puts that same phase back on the speed timeline
+			// without the old search's off-period snap.
+			double continuous = voice.stretchOrigin + (double)hop * step;
+			double drift = continuous - nominalRaw;
+			double period = sourcePeriodAt(voice, store, buffer, origin, length, nominal, forward);
+			double found = drift;
+			if (period > 16.0) {
+				double n = round(drift / period);
+				found = drift - n * period;
+			}
+			else if (found > 512.0)
+				found = 512.0;
+			else if (found < -512.0)
+				found = -512.0;
+			frameStart = nominal + found;
+			voice.stretchDry = 0;
+		}
+		else {
+			voice.stretchDry = 1;
+		}
+		if (render.loopFade > 1)
+			prepareLoopSeam(voice, store, buffer, origin, length, render.loopFade, render.sampleRate);
+		resampleGrain(render.pitchShift, render.shiftIn, render.shiftOut, voice, store, buffer, origin, length, frameStart, step, frame, forward);
+		voice.stretchOrigin = frameStart;
+		voice.stretchFrame = frame;
+		voice.stretchHop = hop;
+		voice.analysis = nominal + (double)hop * speed * dir;
+		voice.stretchHasPrev = 1;
+		voice.stretchAge = 0;
+		playHop = hop;
+	}
+	int age = voice.stretchAge;
+	int useHop = voice.stretchHop > 1 ? voice.stretchHop : playHop;
+	int useFrame = voice.stretchFrame > 1 ? voice.stretchFrame : useHop * 2;
+	double dirNow = render.timeRate < 0.f ? -1.0 : 1.0;
+	float pitchNow = pitchAbs < 0.001f ? 0.001f : pitchAbs;
+	double stepNow = (double)pitchNow * dirNow;
+	float l, r;
+	if (voice.stretchDry || age >= useFrame) {
+		if (age >= useFrame)
+			age = useFrame - 1;
+		l = voice.stretchL[age];
+		r = voice.stretchR[age];
+		voice.readPos = voice.stretchOrigin + (double)age * stepNow;
+	}
+	else {
+		int tail = useHop + age;
+		if (tail >= useFrame)
+			tail = useFrame - 1;
+		float rise = olaHann(age, useFrame);
+		float fall = olaHann(tail, useFrame);
+		float sum = rise + fall;
+		if (sum < 1e-5f)
+			sum = 1.f;
+		l = (voice.prevL[tail] * fall + voice.stretchL[age] * rise) / sum;
+		r = (voice.prevR[tail] * fall + voice.stretchR[age] * rise) / sum;
+		if (fall >= rise)
+			voice.readPos = voice.stretchPrevOrigin + (double)tail * stepNow;
+		else
+			voice.readPos = voice.stretchOrigin + (double)age * stepNow;
+	}
+	voice.readValid = 1;
+	voice.stretchAge++;
+	outL = l * voice.level;
+	outR = r * voice.level;
+}
+
 void samplerVoiceRender(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR) {
 	float dryL = 0.f;
 	float dryR = 0.f;
-	if (render.engine == 1 || render.engine == 2)
+	if (render.engine == 1)
+		renderResample(voice, store, buffer, origin, length, render, dryL, dryR);
+	else if (render.engine == 2)
 		renderStretch(voice, store, buffer, origin, length, render, dryL, dryR);
 	else if (render.engine == 3)
 		renderGrain(voice, store, buffer, origin, length, render, dryL, dryR);

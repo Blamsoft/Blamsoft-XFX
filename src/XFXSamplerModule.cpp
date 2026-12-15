@@ -1,6 +1,10 @@
 #include "XFXChain.hpp"
+#include "types.h"
+#include "simd.h"
 #include "sampler_voice.h"
 #include "sampler_wav.h"
+#include "resample.h"
+#include "circular.h"
 #include <osdialog.h>
 #include <algorithm>
 #include <cmath>
@@ -258,6 +262,9 @@ struct XFXSamplerModule : Module {
 	int zoneCount;
 	SamplerZone zones[kSamplerZones];
 	SamplerVoice voices[kSamplerVoices];
+	resample_t* pitchResample[kSamplerVoices];
+	circular_buffer_t* shiftIn;
+	circular_buffer_t* shiftOut;
 	SamplerStore store;
 	dsp::SchmittTrigger recGate;
 	dsp::SchmittTrigger playGate;
@@ -574,11 +581,14 @@ struct XFXSamplerModule : Module {
 		for (int c = 0; c < kSamplerVoices; c++)
 			playheadCh[c].store(-1.f);
 		resetTransport();
+		shiftIn = new circular_buffer_t();
+		shiftOut = new circular_buffer_t();
 		for (int c = 0; c < kSamplerVoices; c++) {
 			voices[c].reset();
 			voices[c].rng = 0xA341316Cu ^ (uint32_t)(c * 0x9E3779B9u);
 			if (voices[c].rng == 0)
 				voices[c].rng = 1;
+			pitchResample[c] = new resample_t();
 		}
 	}
 
@@ -941,6 +951,10 @@ struct XFXSamplerModule : Module {
 			loadThread.join();
 		if (saveThread.joinable())
 			saveThread.join();
+		for (int c = 0; c < kSamplerVoices; c++)
+			delete pitchResample[c];
+		delete shiftIn;
+		delete shiftOut;
 	}
 
 	void divideLoop() {
@@ -1996,6 +2010,9 @@ struct XFXSamplerModule : Module {
 			render.grainSpread = params[GRAIN_SPREAD].getValue();
 			render.holdPhase = 0;
 			render.loopFade = 0;
+			render.pitchShift = pitchResample[c];
+			render.shiftIn = shiftIn;
+			render.shiftOut = shiftOut;
 			if ((playMode == kModeLoop || playMode == kModeLoopGate) && win > 16) {
 				int fade = (int)(0.008f * args.sampleRate + 0.5f);
 				if (fade < 8)
@@ -4773,6 +4790,172 @@ int samplerCheckAll(const char* pluginDir) {
 		lv->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
 		lv->params[XFXSamplerModule::PLAY_PITCH].setValue(0.f);
 		delete lv;
+	}
+	{
+		// RESAMPLE crackle. The splice used to walk off the timeline and snap
+		// back a fraction of a period, which is a click on every hop outside
+		// about -12..0 semitones. CCRMA does the pitch change; the overlap is
+		// folded onto one source period so the snap is gone.
+		XFXSamplerModule* cr = new XFXSamplerModule;
+		cr->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		cr->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+		cr->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		cr->params[XFXSamplerModule::GRAIN_BLUR].setValue(0.f);
+		const int nBuf = 48000;
+		const int nOut = 16384;
+		const int skip = 2048;
+		const float baseHz = 220.f;
+		auto renderWave = [&](bool saw, int buffer, float semis, float speed, int voices, std::vector<float>& y) {
+			for (int i = 0; i < nBuf; i++) {
+				float p = baseHz * (float)i / 48000.f;
+				float s;
+				if (saw) {
+					float frac = p - std::floor(p);
+					s = (frac * 2.f - 1.f) * 0.45f;
+				}
+				else
+					s = 0.45f * std::sin(2.f * 3.14159265f * p);
+				cr->store.write(buffer, i, s, s);
+			}
+			cr->store.active = buffer;
+			cr->resetTransport();
+			for (int c = 0; c < kSamplerVoices; c++)
+				cr->voices[c].reset();
+			cr->params[XFXSamplerModule::PLAY_PITCH].setValue(semis);
+			cr->params[XFXSamplerModule::PLAY_SPEED].setValue(speed);
+			cr->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+			cr->inputs[XFXSamplerModule::VOCT_INPUT].channels = voices;
+			for (int c = 0; c < voices; c++)
+				cr->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(0.f, c);
+			cr->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = voices;
+			y.assign((size_t)nOut, 0.f);
+			for (int i = 0; i < nOut; i++) {
+				cr->process(pargs);
+				y[i] = cr->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+			}
+		};
+		auto report = [&](const char* wave, float semis, float speed, const std::vector<float>& y) {
+			float ratio = std::pow(2.f, semis / 12.f);
+			float expectHz = baseHz * ratio;
+			double sumPeriod = 0.0;
+			double prevT = -1.0;
+			int cycles = 0;
+			for (int i = skip + 1; i < nOut; i++) {
+				if (y[i - 1] <= 0.f && y[i] > 0.f) {
+					float den = y[i] - y[i - 1];
+					double t = (double)(i - 1);
+					if (den != 0.f)
+						t += (double)(-y[i - 1] / den);
+					if (prevT >= 0.0) {
+						sumPeriod += t - prevT;
+						cycles++;
+					}
+					prevT = t;
+				}
+			}
+			float meanHz = (cycles > 4 && sumPeriod > 0.0) ? (float)(48000.0 / (sumPeriod / (double)cycles)) : 0.f;
+			float cents = meanHz > 1.f ? (float)(1200.0 * std::log(meanHz / expectHz) / std::log(2.0)) : 999.f;
+			float amp = 0.45f * 5.f;
+			float cleanStep = 2.f * amp * std::fabs(std::sin(3.14159265f * expectHz / 48000.f));
+			if (cleanStep < 1e-4f)
+				cleanStep = 1e-4f;
+			float maxStep = 0.f;
+			int spikes = 0;
+			double d2 = 0.0;
+			int nStep = 0;
+			for (int i = skip + 2; i < nOut; i++) {
+				float d = std::fabs(y[i] - y[i - 1]);
+				if (d > maxStep)
+					maxStep = d;
+				if (d > 2.5f * cleanStep)
+					spikes++;
+				float sd = y[i] - 2.f * y[i - 1] + y[i - 2];
+				d2 += (double)sd * sd;
+				nStep++;
+			}
+			float d2rms = nStep > 0 ? (float)std::sqrt(d2 / (double)nStep) : 0.f;
+			float expectD2 = amp * std::pow(2.f * 3.14159265f * expectHz / 48000.f, 2.f);
+			float rough = expectD2 > 1e-8f ? d2rms / expectD2 : 0.f;
+			std::printf("crackle %s %+.0f speed %.2f  %.2f Hz %+.2f cents  step %.3f/%.3f spikes %d rough %.2f\n",
+				wave, semis, speed, meanHz, cents, maxStep, cleanStep, spikes, rough);
+			return cents;
+		};
+		const float pitches[] = {-24.f, -18.f, -12.f, -7.f, 0.f, 1.f, 7.f, 12.f, 18.f, 24.f};
+		for (int si = 0; si < 10; si++) {
+			std::vector<float> y;
+			renderWave(false, 0, pitches[si], 1.f, 1, y);
+			float cents = report("sine", pitches[si], 1.f, y);
+			float ratio = std::pow(2.f, pitches[si] / 12.f);
+			float expectHz = baseHz * ratio;
+			float amp = 0.45f * 5.f;
+			float cleanStep = 2.f * amp * std::fabs(std::sin(3.14159265f * expectHz / 48000.f));
+			float maxStep = 0.f;
+			int spikes = 0;
+			for (int i = skip + 1; i < nOut; i++) {
+				float d = std::fabs(y[i] - y[i - 1]);
+				if (d > maxStep)
+					maxStep = d;
+				if (d > 2.5f * cleanStep)
+					spikes++;
+			}
+			char msg[96];
+			std::snprintf(msg, sizeof msg, "resample sine %+.0f semitones is in tune", pitches[si]);
+			fails += samplerFail(std::fabs(cents) < 8.f, msg);
+			std::snprintf(msg, sizeof msg, "resample sine %+.0f has no step spikes", pitches[si]);
+			fails += samplerFail(spikes == 0 && maxStep < 2.5f * cleanStep, msg);
+			renderWave(true, 0, pitches[si], 1.f, 1, y);
+			float sawCents = report("saw", pitches[si], 1.f, y);
+			int jumps = 0;
+			int cycles = 0;
+			double prevT = -1.0;
+			bool inJump = false;
+			for (int i = skip + 1; i < nOut; i++) {
+				if (y[i - 1] <= 0.f && y[i] > 0.f) {
+					if (prevT >= 0.0)
+						cycles++;
+					prevT = (double)i;
+				}
+				bool big = std::fabs(y[i] - y[i - 1]) > 1.5f;
+				if (big && !inJump)
+					jumps++;
+				inJump = big;
+			}
+			std::snprintf(msg, sizeof msg, "resample saw %+.0f semitones is in tune", pitches[si]);
+			fails += samplerFail(std::fabs(sawCents) < 15.f, msg);
+			std::printf("crackle saw-runs %+.0f cycles %d jump-runs %d\n", pitches[si], cycles, jumps);
+			std::snprintf(msg, sizeof msg, "resample saw %+.0f has no extra jumps", pitches[si]);
+			fails += samplerFail(jumps <= cycles + 4, msg);
+		}
+		std::vector<float> y;
+		renderWave(false, 0, 7.f, 0.5f, 1, y);
+		fails += samplerFail(std::fabs(report("sine", 7.f, 0.5f, y)) < 8.f, "resample +7 at half speed is in tune");
+		renderWave(false, 0, -7.f, 2.f, 1, y);
+		fails += samplerFail(std::fabs(report("sine", -7.f, 2.f, y)) < 8.f, "resample -7 at double speed is in tune");
+		renderWave(false, 1, 12.f, 1.f, 1, y);
+		fails += samplerFail(std::fabs(report("sineB", 12.f, 1.f, y)) < 8.f, "resample +12 on buffer B is in tune");
+		renderWave(false, 0, 12.f, 1.f, 4, y);
+		fails += samplerFail(std::fabs(report("sine4", 12.f, 1.f, y)) < 8.f, "resample +12 with 4 voices is in tune");
+		cr->params[XFXSamplerModule::PLAY_PITCH].setValue(12.f);
+		cr->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+		cr->inputs[XFXSamplerModule::VOCT_INPUT].channels = 1;
+		auto t0 = std::chrono::steady_clock::now();
+		for (int i = 0; i < 2048; i++)
+			cr->process(pargs);
+		auto t1 = std::chrono::steady_clock::now();
+		cr->inputs[XFXSamplerModule::VOCT_INPUT].channels = 16;
+		for (int c = 0; c < 16; c++)
+			cr->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(0.f, c);
+		cr->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 16;
+		for (int i = 0; i < 256; i++)
+			cr->process(pargs);
+		auto t2 = std::chrono::steady_clock::now();
+		for (int i = 0; i < 2048; i++)
+			cr->process(pargs);
+		auto t3 = std::chrono::steady_clock::now();
+		double us1 = std::chrono::duration<double, std::micro>(t1 - t0).count() / 2048.0;
+		double us16 = std::chrono::duration<double, std::micro>(t3 - t2).count() / 2048.0;
+		std::printf("cpu resample +12  1 voice %.2f us/sample, 16 voices %.2f us/sample\n", us1, us16);
+		delete cr;
 	}
 	{
 		XFXSamplerModule* envm = new XFXSamplerModule;

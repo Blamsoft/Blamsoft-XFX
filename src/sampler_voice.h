@@ -20,6 +20,9 @@ static const int kTargetDivide = 65;
 static const int kTargetPhasor = 66;
 static const int kTargetVelocity = 67;
 
+class resample_t;
+class circular_buffer_t;
+
 struct SamplerZone {
 	int enabled;
 	int keyLo;
@@ -182,6 +185,16 @@ struct SamplerRender {
 	int interp;
 	int loopFade;
 	float sampleRate;
+	// RESAMPLE only. Null for the other engines. The two circular buffers are
+	// scratch for one voice at a time; voices are rendered in series.
+	resample_t* pitchShift;
+	circular_buffer_t* shiftIn;
+	circular_buffer_t* shiftOut;
+	SamplerRender()
+		: engine(0), timeRate(1.f), pitchRatio(1.f), blur(0.f), grainSize(0.f), grainDensity(0.f),
+		grainPosition(0.f), grainSpray(0.f), grainScan(1.f), grainShape(0.f), grainDetune(0.f),
+		grainSpread(0.f), holdPhase(0), interp(0), loopFade(0), sampleRate(48000.f),
+		pitchShift(NULL), shiftIn(NULL), shiftOut(NULL) {}
 };
 
 // XFX Wave uses the pitch-input channel count, and 1 when that input is empty.
