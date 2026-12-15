@@ -5728,8 +5728,46 @@ int samplerCheckAll(const char* pluginDir) {
 						float expect = 440.f * std::pow(2.f, hiSt[pi] / 12.f);
 						float fit = fitDb(y, onset, dur, (double)expect);
 						float harm = harmDb(y, onset, dur, (double)expect);
-						std::printf("pad hi mode %d %+.0f st speed %.2f bursts %d dur %d (%d) fit %.1f dB harm %.1f dB\n",
-							shotModes[mi], hiSt[pi], shotSpeeds[si], bursts, dur, dur - padDur[si], fit, harm);
+						float hz = 0.f, spur = 0.f, spurHz = 0.f, spur2Hz = 0.f, spur2Db = 0.f;
+						toneOf(y, onset, dur, hz, spur, spurHz, spur2Hz, spur2Db);
+						float cents = hz > 1.f ? (float)(1200.0 * std::log(hz / expect) / std::log(2.0)) : 999.f;
+						int edge = (int)(0.002f * sr);
+						int a = onset + edge;
+						int b = onset + dur - edge;
+						int splices = 0;
+						if (b - a > 64) {
+							double omega = 2.0 * 3.141592653589793 * (double)expect / (double)sr;
+							double ss = 0, cc = 0, sc = 0, sy = 0, cy = 0;
+							for (int i = a; i < b; i++) {
+								double sn = std::sin(omega * (double)(i - a));
+								double cs = std::cos(omega * (double)(i - a));
+								double v = (double)y[(size_t)i];
+								ss += sn * sn;
+								cc += cs * cs;
+								sc += sn * cs;
+								sy += sn * v;
+								cy += cs * v;
+							}
+							double det = ss * cc - sc * sc;
+							double A = 0, B = 0;
+							if (std::fabs(det) > 1e-18) {
+								A = (sy * cc - cy * sc) / det;
+								B = (cy * ss - sy * sc) / det;
+							}
+							double peak = std::sqrt(A * A + B * B);
+							int last = -100000;
+							for (int i = a; i < b; i++) {
+								double sn = std::sin(omega * (double)(i - a));
+								double cs = std::cos(omega * (double)(i - a));
+								double err = std::fabs((double)y[(size_t)i] - (A * sn + B * cs));
+								if (peak > 1e-6 && err > 0.05 * peak && i - last > 8) {
+									splices++;
+									last = i;
+								}
+							}
+						}
+						std::printf("pad hi mode %d %+.0f st speed %.2f bursts %d dur %d (%d) fit %.1f dB harm %.1f dB %+.2f c splices %d\n",
+							shotModes[mi], hiSt[pi], shotSpeeds[si], bursts, dur, dur - padDur[si], fit, harm, cents, splices);
 						char msg[180];
 						std::snprintf(msg, sizeof msg, "padded one-shot mode %d %+.0f st speed %.2f stays one burst", shotModes[mi], hiSt[pi], shotSpeeds[si]);
 						fails += samplerFail(bursts == 1, msg);
@@ -5739,6 +5777,10 @@ int samplerCheckAll(const char* pluginDir) {
 						fails += samplerFail(fit <= -60.f, msg);
 						std::snprintf(msg, sizeof msg, "padded one-shot mode %d %+.0f st speed %.2f harmonics under -60 dB", shotModes[mi], hiSt[pi], shotSpeeds[si]);
 						fails += samplerFail(harm <= -60.f, msg);
+						std::snprintf(msg, sizeof msg, "padded one-shot mode %d %+.0f st speed %.2f pitch within 5 cents", shotModes[mi], hiSt[pi], shotSpeeds[si]);
+						fails += samplerFail(std::fabs(cents) <= 5.f, msg);
+						std::snprintf(msg, sizeof msg, "padded one-shot mode %d %+.0f st speed %.2f has no splice clicks", shotModes[mi], hiSt[pi], shotSpeeds[si]);
+						fails += samplerFail(splices == 0, msg);
 					}
 				}
 			}

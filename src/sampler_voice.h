@@ -54,6 +54,9 @@ struct SamplerVoice {
 	int stretchDry;
 	int stretchFrame;
 	int stretchHop;
+	// 1 when stretchHop came from an integer cycle of a measured period.
+	// The WSOLA default and the one-shot fallback must not be used as a splice.
+	int stretchHopExact;
 	// Samples to wait before the first RESAMPLE fill, so voices do not
 	// all prime the resampler on the same sample.
 	int stretchPhase;
@@ -126,6 +129,7 @@ struct SamplerVoice {
 		stretchDry = 1;
 		stretchFrame = 1024;
 		stretchHop = 512;
+		stretchHopExact = 0;
 		stretchPhase = 0;
 		stretchWait = 0;
 		stretchPeriod = 0.0;

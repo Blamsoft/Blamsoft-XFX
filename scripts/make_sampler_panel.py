@@ -10,7 +10,7 @@ XFX_REF is a folder holding checkouts of the public Blamsoft-XFXReverb and Blams
 (scripts/make_panel.py reads the logo, jack and knob art from them). Needs fontTools, svgpathtools, and
 (for --preview only) cairosvg.
 """
-import os, sys, math, random, json
+import os, sys, math, random, json, re
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, '..')
 os.environ.setdefault('XFX_REF', '/tmp/xfx-ref')
@@ -101,6 +101,16 @@ ENG_CX = ENG_LABEL_X + text_width('ENGINE') + 8.0 + ENG_W / 2
 ENG_CY = 32.5
 ENGINE0 = os.path.join(ROOT, 'res', 'XFXSamplerEngine0.svg')
 
+def embed_group(fn, cx, cy):
+    """Place artwork as a <g>. A nested <svg> makes nanosvg resize the whole panel."""
+    s = open(fn).read()
+    m = re.search(r'<svg[^>]*>', s)
+    vb = re.search(r'viewBox="([^"]+)"', m.group(0)).group(1)
+    w, h = [float(v) for v in vb.split()[2:4]]
+    body = s[m.end():s.rfind('</svg>')]
+    x, y = cx - w / 2.0, cy - h / 2.0
+    return f'<g transform="translate({x:.2f},{y:.2f})">{body}</g>'
+
 def write_engine_frames():
     """Horizontal 4-position rocker, the LISTEN switch turned on its side."""
     w, h = ENG_W, ENG_H
@@ -132,7 +142,7 @@ def build(tab_idx, artwork=True, lit=('PLAY',)):
          f'<rect width="{W}" height="{H}" style="fill: {BG}"/>', frame(), header_footer()]
     e.append(text(SUB, W / 2, 43.35, font=TER, fill=ACCENT, track=2.6))
     e.append(text('ENGINE', ENG_LABEL_X, ENG_LABEL_Y, anchor='start'))
-    e.append(place(ENGINE0, ENG_CX, ENG_CY))
+    e.append(embed_group(ENGINE0, ENG_CX, ENG_CY))
     for i, t in enumerate(TABS):
         y = DISP_Y + i * (TAB_H + TAB_GAP)
         act = i == tab_idx

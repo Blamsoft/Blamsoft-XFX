@@ -6,6 +6,19 @@
 # VALGRIND=1 runs the same binary under valgrind (do not combine with SANITIZE).
 set -eu
 cd "$(dirname "$0")/.."
+# nanosvg sizes the document from a nested <svg>, which blanks a Rack panel.
+svg_bad=0
+for f in res/*.svg; do
+	n=$(grep -o '<svg' "$f" | wc -l)
+	n=$(echo "$n" | tr -d ' ')
+	if [ "$n" -gt 1 ]; then
+		echo "nested <svg> in $f ($n)"
+		svg_bad=1
+	fi
+done
+if [ "$svg_bad" -ne 0 ]; then
+	exit 1
+fi
 RACK_DIR="$(cd "${RACK_DIR:-Rack-SDK}" && pwd)"
 OUT="${OUT:-/tmp/xfx-harness}"
 mkdir -p "$OUT"

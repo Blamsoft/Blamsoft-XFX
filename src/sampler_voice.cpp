@@ -374,6 +374,7 @@ void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse, int grainPha
 	voice.stretchDry = 1;
 	voice.stretchFrame = 1024;
 	voice.stretchHop = 512;
+	voice.stretchHopExact = 0;
 	voice.stretchPhase = grainPhase < 0 ? 0 : grainPhase;
 	voice.stretchWait = 0;
 	voice.stretchPeriod = 0.0;
@@ -1019,17 +1020,32 @@ static int integerCycleSkip(double period) {
 
 // A failed measurement must not wipe a hop that already matched the tone.
 // Catch-up keeps using that hop. Noise never grows one, and falls back later.
-static void adoptMeasuredPeriod(SamplerVoice& voice, double measured) {
-	voice.stretchPeriod = measured;
+static void adoptMeasuredPeriod(SamplerVoice& voice, double measured, int acceptHop) {
 	int hop = integerCycleSkip(measured);
-	if (hop >= 2)
-		voice.stretchHop = hop;
+	if (acceptHop && hop >= 2) {
+		// A burst edge biases the zero crossings. Keep the hop taken from
+		// the body of the tone instead of replacing it with that.
+		if (voice.stretchHopExact && voice.stretchPeriod >= 2.0) {
+			double rel = fabs(measured - voice.stretchPeriod) / voice.stretchPeriod;
+			if (rel <= 0.02) {
+				voice.stretchPeriod = measured;
+				voice.stretchHop = hop;
+			}
+		}
+		else {
+			voice.stretchPeriod = measured;
+			voice.stretchHop = hop;
+			voice.stretchHopExact = 1;
+		}
+		return;
+	}
+	voice.stretchPeriod = measured;
 }
 
 static int catchHop(const SamplerVoice& voice) {
-	if (voice.stretchHop >= 2)
+	if (voice.stretchHopExact && voice.stretchHop >= 2)
 		return voice.stretchHop;
-	return 512;
+	return 0;
 }
 
 // One-shot has no loop to borrow from. A read before the start or after the
@@ -1208,6 +1224,7 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 		voice.stretchPeriod = 0.0;
 		voice.stretchPeriodHold = 0;
 		voice.stretchHop = 0;
+		voice.stretchHopExact = 0;
 	}
 	if (render.shiftOut->offset() == 0) {
 		int clampEnds = render.loopFade <= 1 ? 1 : 0;
@@ -1222,17 +1239,24 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 			}
 			else if (voice.stretchPhase == 0)
 				voice.stretchPeriodHold--;
-			if (voice.stretchPeriod != *render.periodCache)
-				adoptMeasuredPeriod(voice, *render.periodCache);
+			if (voice.stretchPeriod != *render.periodCache) {
+				int clipped = clampEnds && clampEnergy(store, buffer, origin, length, measureAt, dir) >= 1e-8f
+					&& clampEnergy(store, buffer, origin, length, measureAt + 4096.0 * dir, dir) < 1e-8f;
+				adoptMeasuredPeriod(voice, *render.periodCache, clipped ? 0 : 1);
+			}
 		}
 		else if (voice.stretchPeriodHold <= 0) {
 			double measured = sourcePeriodAt(voice, store, buffer, origin, length, measureAt, forward, clampEnds);
-			adoptMeasuredPeriod(voice, measured);
+			int clipped = clampEnds && clampEnergy(store, buffer, origin, length, measureAt, dir) >= 1e-8f
+				&& clampEnergy(store, buffer, origin, length, measureAt + 4096.0 * dir, dir) < 1e-8f;
+			adoptMeasuredPeriod(voice, measured, clipped ? 0 : 1);
 			voice.stretchPeriodHold = (clampEnds && measured < 2.0) ? 32 : 8192;
 		}
 		else
 			voice.stretchPeriodHold--;
 		int cycle = voice.stretchHop;
+		if (clampEnds && !voice.stretchHopExact)
+			cycle = 0;
 		double drift = voice.resampleEmitted - voice.analysis;
 		float ahead = 0.f;
 		if (clampEnds) {
@@ -1328,13 +1352,20 @@ static void refreshPeriod(SamplerVoice& voice, SamplerStore& store, int buffer, 
 		}
 		else if (voice.stretchPhase == 0)
 			voice.stretchPeriodHold--;
-		if (voice.stretchPeriod != *render.periodCache)
-			adoptMeasuredPeriod(voice, *render.periodCache);
+		if (voice.stretchPeriod != *render.periodCache) {
+			double dir = forward ? 1.0 : -1.0;
+			int clipped = clampEnds && clampEnergy(store, buffer, origin, length, measureAt, dir) >= 1e-8f
+				&& clampEnergy(store, buffer, origin, length, measureAt + 4096.0 * dir, dir) < 1e-8f;
+			adoptMeasuredPeriod(voice, *render.periodCache, clipped ? 0 : 1);
+		}
 		return;
 	}
 	if (voice.stretchPeriodHold <= 0) {
 		double measured = sourcePeriodAt(voice, store, buffer, origin, length, measureAt, forward, clampEnds);
-		adoptMeasuredPeriod(voice, measured);
+		double dir = forward ? 1.0 : -1.0;
+		int clipped = clampEnds && clampEnergy(store, buffer, origin, length, measureAt, dir) >= 1e-8f
+			&& clampEnergy(store, buffer, origin, length, measureAt + 4096.0 * dir, dir) < 1e-8f;
+		adoptMeasuredPeriod(voice, measured, clipped ? 0 : 1);
 		voice.stretchPeriodHold = (clampEnds && measured < 2.0) ? 32 : 8192;
 	}
 	else
@@ -1342,6 +1373,8 @@ static void refreshPeriod(SamplerVoice& voice, SamplerStore& store, int buffer, 
 }
 
 static void foldCursor(SamplerVoice& voice, double dir) {
+	if (!voice.stretchHopExact)
+		return;
 	int cycle = voice.stretchHop;
 	double drift = voice.resampleEmitted - voice.analysis;
 	if (cycle >= 2 && (drift >= (double)cycle || drift <= -(double)cycle)) {
@@ -1435,6 +1468,8 @@ void samplerVoiceRenderPair(SamplerVoice& a, SamplerVoice& b, SamplerStore& stor
 		b.stretchPeriodHold = 0;
 		a.stretchHop = 0;
 		b.stretchHop = 0;
+		a.stretchHopExact = 0;
+		b.stretchHopExact = 0;
 	}
 	if (samplerSimd4Count(ra.simd4) == 0) {
 		refreshPeriod(a, store, buffer, origin, length, ra, forward);
