@@ -4,7 +4,8 @@
 
 // WAV load, save, and sample-rate conversion.
 // Decode and snapshot writes do not touch the spare queue. Installing a take
-// is the audio thread's job, and it is the only pushUndo.
+// is the audio thread's job. Rack history is recorded by the module, off
+// that thread.
 bool samplerWavWriteFile(const float* interleaved, int frames, int channels, int sampleRate, const char* path);
 bool samplerWavReadFile(const char* path, float* interleaved, int maxFrames, int* frames, int* channels, int* sampleRate);
 bool samplerDecodeWav(const char* path, int hostRate, int capFrames, std::vector<float>& left, std::vector<float>& right);

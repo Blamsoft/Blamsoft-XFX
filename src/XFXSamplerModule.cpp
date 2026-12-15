@@ -226,6 +226,101 @@ static std::shared_ptr<window::Svg> loadResSvg(const std::string& filename) {
 }
 
 // 0 one-shot, 1 one-shot gated, 2 loop transport, 3 loop gated.
+static const int kLcdCells = 7;
+static const float kLcdBoxX = 14.f;
+static const float kLcdBoxW = 332.f;
+static const float kLcdPad = 2.f;
+static const float kLcdGap = 3.f;
+static const float kLcdY = 214.f;
+static const float kLcdHitH = 26.f;
+
+static float samplerLcdCellW() {
+	return (kLcdBoxW - 2.f * kLcdPad - (float)(kLcdCells - 1) * kLcdGap) / (float)kLcdCells;
+}
+
+static float samplerLcdCellX(int i) {
+	return kLcdBoxX + kLcdPad + (float)i * (samplerLcdCellW() + kLcdGap);
+}
+
+static const int kSamplerHistSlots = 8;
+
+struct SamplerPcm {
+	int frames;
+	float peak;
+	std::vector<int16_t> lr;
+	std::string path;
+	SamplerPcm() : frames(0), peak(1.f) {}
+	int bytes() const { return (int)lr.size() * (int)sizeof(int16_t); }
+};
+
+struct XFXSamplerModule;
+
+struct SamplerEditAction : history::ModuleAction {
+	int activeBefore;
+	int activeAfter;
+	int touch;
+	SamplerPcm before[2];
+	SamplerPcm after[2];
+	SamplerEditAction() : activeBefore(0), activeAfter(0), touch(0) {}
+	int pcmBytes() const {
+		int n = 0;
+		for (int b = 0; b < 2; b++) {
+			if (touch & (1 << b))
+				n += before[b].bytes() + after[b].bytes();
+		}
+		return n;
+	}
+	void undo() override;
+	void redo() override;
+	void applyTo(XFXSamplerModule* module, bool oldState);
+};
+
+static void samplerEncodeHeld(SamplerStore& store, const SamplerTable& table, int origin, const SamplerInsert& map, const char* path, SamplerPcm& out) {
+	int frames = table.frames;
+	if (frames < 0)
+		frames = 0;
+	if (frames > kRecordCapFrames)
+		frames = kRecordCapFrames;
+	out.frames = frames;
+	out.path = path ? path : "";
+	out.lr.clear();
+	if (frames < 1) {
+		out.peak = 1.f;
+		return;
+	}
+	std::vector<float> tmp((size_t)frames * 2);
+	float peak = 0.f;
+	for (int i = 0; i < frames; i++) {
+		float l = 0.f, r = 0.f;
+		store.readHeld(table, origin, map, i, l, r);
+		tmp[(size_t)i * 2] = l;
+		tmp[(size_t)i * 2 + 1] = r;
+		float a = std::fabs(l) > std::fabs(r) ? std::fabs(l) : std::fabs(r);
+		if (a > peak)
+			peak = a;
+	}
+	if (!(peak > 0.f))
+		peak = 1.f;
+	out.peak = peak;
+	out.lr.resize((size_t)frames * 2);
+	for (int i = 0; i < frames; i++) {
+		auto q = [&](float s) -> int16_t {
+			float x = s / peak * 32767.f;
+			if (x > 32767.f)
+				x = 32767.f;
+			if (x < -32767.f)
+				x = -32767.f;
+			return (int16_t)std::floor(x + (x >= 0.f ? 0.5f : -0.5f));
+		};
+		out.lr[(size_t)i * 2] = q(tmp[(size_t)i * 2]);
+		out.lr[(size_t)i * 2 + 1] = q(tmp[(size_t)i * 2 + 1]);
+	}
+}
+
+static bool samplerPcmSame(const SamplerPcm& a, const SamplerPcm& b) {
+	return a.frames == b.frames && a.lr == b.lr && a.path == b.path;
+}
+
 static const int kModeOneShot = 0;
 static const int kModeOneShotGate = 1;
 static const int kModeLoop = 2;
@@ -314,7 +409,6 @@ struct XFXSamplerModule : Module {
 	int odubOn;
 	int multOn;
 	int insOn;
-	int undoOn;
 	int swapOn;
 	int swapArmed;
 	// UI thread posts 1 for buffer A or 2 for buffer B. Audio consumes it.
@@ -337,8 +431,36 @@ struct XFXSamplerModule : Module {
 	int insertAdded;
 	int trigLeft;
 	int requestDivide;
-	int requestRedo;
 	int requestCrop;
+	struct HistSlot {
+		std::atomic<int> state;
+		int touch;
+		int activeBefore;
+		int activeAfter;
+		SamplerTable before[2];
+		SamplerTable after[2];
+		int originBefore[2];
+		int originAfter[2];
+		SamplerInsert mapBefore[2];
+		SamplerInsert mapAfter[2];
+		char pathBefore[2][512];
+		char pathAfter[2][512];
+		char label[64];
+		HistSlot() : state(0), touch(0), activeBefore(0), activeAfter(0) {
+			label[0] = 0;
+			for (int b = 0; b < 2; b++) {
+				pathBefore[b][0] = 0;
+				pathAfter[b][0] = 0;
+			}
+		}
+	};
+	HistSlot hist[kSamplerHistSlots];
+	int recHist;
+	int odubHist;
+	int multHist;
+	int insHist;
+	std::atomic<int> histSuppress;
+	std::vector<SamplerEditAction*> parked;
 	bool gateStopsAtEnd;
 	int dynamicLive;
 	int silenceRun;
@@ -458,6 +580,11 @@ struct XFXSamplerModule : Module {
 		ioStop.store(0);
 		loadBusy.store(0);
 		saveArmed.store(0);
+		histSuppress.store(0);
+		recHist = -1;
+		odubHist = -1;
+		multHist = -1;
+		insHist = -1;
 		statusCode.store(0);
 		armedSaveBuffer = 0;
 		armedSaveChars[0] = 0;
@@ -538,7 +665,9 @@ struct XFXSamplerModule : Module {
 		configSwitch(FN_MULT, 0.f, 1.f, 0.f, "Multiply", {"Off", "On"});
 		configSwitch(FN_INS, 0.f, 1.f, 0.f, "Insert", {"Off", "On"});
 		configSwitch(FN_REV, 0.f, 1.f, 0.f, "Reverse", {"Off", "On"});
+		// Kept so later param ids do not move. The cell and the behavior are gone.
 		configButton(FN_UNDO, "Undo");
+		paramQuantities[FN_UNDO]->description = "Removed. Buffer edits are in Rack's Edit menu.";
 		configButton(FN_SWAP, "Swap");
 		configButton(FN_LOAD, "Load");
 		configButton(FN_CROP, "Crop");
@@ -623,7 +752,6 @@ struct XFXSamplerModule : Module {
 		odubOn = 0;
 		multOn = 0;
 		insOn = 0;
-		undoOn = 0;
 		swapOn = 0;
 		swapArmed = 0;
 		swapLeft = 0;
@@ -638,7 +766,6 @@ struct XFXSamplerModule : Module {
 		insertAdded = 0;
 		trigLeft = 0;
 		requestDivide = 0;
-		requestRedo = 0;
 		dynamicLive = 0;
 		silenceRun = 0;
 		lastSync = 0.f;
@@ -691,7 +818,184 @@ struct XFXSamplerModule : Module {
 		return in.getVoltage();
 	}
 
+	static void copyHistPath(char* dst, const std::string& src) {
+		size_t n = src.size();
+		if (n > 511)
+			n = 511;
+		if (n)
+			std::memcpy(dst, src.data(), n);
+		dst[n] = 0;
+	}
+
+	void dropHistSlot(HistSlot& slot) {
+		for (int b = 0; b < 2; b++) {
+			store.dropHeld(slot.before[b]);
+			store.dropHeld(slot.after[b]);
+		}
+	}
+
+	// Claims a slot and retains the buffers the edit is about to change.
+	// Atomic refcounts only. No allocation and no lock.
+	int historyOpen(int buffer, const char* label) {
+		if (histSuppress.load())
+			return -1;
+		int slot = -1;
+		for (int i = 0; i < kSamplerHistSlots; i++) {
+			int expected = 0;
+			if (hist[i].state.compare_exchange_strong(expected, 1)) {
+				slot = i;
+				break;
+			}
+		}
+		if (slot < 0) {
+			for (int i = 0; i < kSamplerHistSlots; i++) {
+				int expected = 2;
+				if (!hist[i].state.compare_exchange_strong(expected, 4))
+					continue;
+				dropHistSlot(hist[i]);
+				hist[i].state.store(0);
+				int again = 0;
+				if (hist[i].state.compare_exchange_strong(again, 1)) {
+					slot = i;
+					break;
+				}
+			}
+		}
+		if (slot < 0)
+			return -1;
+		HistSlot& s = hist[slot];
+		if (buffer < -1)
+			s.touch = 0;
+		else if (buffer < 0)
+			s.touch = 3;
+		else
+			s.touch = 1 << buffer;
+		s.activeBefore = store.active;
+		s.activeAfter = store.active;
+		std::snprintf(s.label, sizeof s.label, "%s", label ? label : "XFX Sampler edit");
+		for (int b = 0; b < 2; b++) {
+			s.before[b] = SamplerTable();
+			s.after[b] = SamplerTable();
+			s.pathBefore[b][0] = 0;
+			s.pathAfter[b][0] = 0;
+			if (s.touch & (1 << b))
+				store.holdBuffer(s.before[b], s.originBefore[b], s.mapBefore[b], b);
+			copyHistPath(s.pathBefore[b], loadedPath[b]);
+		}
+		return slot;
+	}
+
+	void historyClose(int slot) {
+		if (slot < 0 || slot >= kSamplerHistSlots)
+			return;
+		if (hist[slot].state.load() != 1)
+			return;
+		HistSlot& s = hist[slot];
+		s.activeAfter = store.active;
+		for (int b = 0; b < 2; b++) {
+			if (s.touch & (1 << b))
+				store.holdBuffer(s.after[b], s.originAfter[b], s.mapAfter[b], b);
+			copyHistPath(s.pathAfter[b], loadedPath[b]);
+		}
+		s.state.store(2);
+	}
+
+	void historyAbort(int slot) {
+		if (slot < 0 || slot >= kSamplerHistSlots)
+			return;
+		if (hist[slot].state.load() != 1)
+			return;
+		dropHistSlot(hist[slot]);
+		hist[slot].state.store(0);
+	}
+
+	void abortOpenEdits() {
+		historyAbort(recHist);
+		historyAbort(odubHist);
+		historyAbort(multHist);
+		historyAbort(insHist);
+		recHist = odubHist = multHist = insHist = -1;
+	}
+
+	// UI thread. Copies the retained pages into 16-bit PCM and pushes a Rack action.
+	void drainHistory() {
+		for (int i = 0; i < kSamplerHistSlots; i++) {
+			int expected = 2;
+			if (!hist[i].state.compare_exchange_strong(expected, 3))
+				continue;
+			HistSlot& s = hist[i];
+			SamplerEditAction* action = new SamplerEditAction;
+			action->name = s.label;
+			action->moduleId = id;
+			action->activeBefore = s.activeBefore;
+			action->activeAfter = s.activeAfter;
+			action->touch = s.touch;
+			bool same = s.activeBefore == s.activeAfter;
+			for (int b = 0; b < 2; b++) {
+				if (!(s.touch & (1 << b)))
+					continue;
+				samplerEncodeHeld(store, s.before[b], s.originBefore[b], s.mapBefore[b], s.pathBefore[b], action->before[b]);
+				samplerEncodeHeld(store, s.after[b], s.originAfter[b], s.mapAfter[b], s.pathAfter[b], action->after[b]);
+				if (!samplerPcmSame(action->before[b], action->after[b]))
+					same = false;
+			}
+			dropHistSlot(s);
+			s.state.store(0);
+			if (same || action->name.empty()) {
+				delete action;
+				continue;
+			}
+			if (APP && APP->history && id >= 0)
+				APP->history->push(action);
+			else
+				parked.push_back(action);
+		}
+	}
+
+	SamplerEditAction* takeParked() {
+		if (parked.empty())
+			return 0;
+		SamplerEditAction* action = parked.front();
+		parked.erase(parked.begin());
+		return action;
+	}
+
+	void applyBufferHistory(int activeBuffer, int touch, const SamplerPcm sides[2]) {
+		if (activeBuffer < 0)
+			activeBuffer = 0;
+		if (activeBuffer > 1)
+			activeBuffer = 1;
+		store.active = activeBuffer;
+		histSuppress.store(1);
+		for (int b = 0; b < 2; b++) {
+			if (!(touch & (1 << b)))
+				continue;
+			const SamplerPcm& pcm = sides[b];
+			std::vector<float> left((size_t)pcm.frames);
+			std::vector<float> right((size_t)pcm.frames);
+			float peak = pcm.peak > 0.f ? pcm.peak : 1.f;
+			for (int i = 0; i < pcm.frames; i++) {
+				int16_t sl = (i * 2 < (int)pcm.lr.size()) ? pcm.lr[(size_t)i * 2] : 0;
+				int16_t sr = (i * 2 + 1 < (int)pcm.lr.size()) ? pcm.lr[(size_t)i * 2 + 1] : 0;
+				left[(size_t)i] = (float)sl / 32767.f * peak;
+				right[(size_t)i] = (float)sr / 32767.f * peak;
+			}
+			loadedPath[b] = pcm.path;
+			SamplerTake* take = samplerTakeFromFrames(b, left, right);
+			if (!take)
+				continue;
+			SamplerTake* old = store.loadSlot[b].exchange(take);
+			if (old)
+				samplerReleaseTake(old);
+		}
+	}
+
 	void onReset(const ResetEvent& e) override {
+		bool hadAudio = store.length(0) > 0 || store.length(1) > 0;
+		abortOpenEdits();
+		int slot = -1;
+		if (hadAudio)
+			slot = historyOpen(-1, "XFX Sampler clear");
 		if (APP && APP->engine)
 			Module::onReset(e);
 		tab = 0;
@@ -711,6 +1015,8 @@ struct XFXSamplerModule : Module {
 			voices[c].reset();
 		for (int i = 0; i < 8; i++)
 			params[FN_REC + i].setValue(0.f);
+		if (slot >= 0)
+			historyClose(slot);
 	}
 
 	json_t* dataToJson() override {
@@ -876,9 +1182,6 @@ struct XFXSamplerModule : Module {
 			else if (a == kTargetPhasor) {
 				desc = "Phasor";
 			}
-			else if (a == kTargetRedo) {
-				desc = "Redo";
-			}
 			else if (a == kTargetDivide) {
 				desc = "Divide";
 			}
@@ -927,6 +1230,7 @@ struct XFXSamplerModule : Module {
 	void beginSwapTo(int target, int fadeFrames) {
 		if (target < 0 || target > 1 || target == store.active)
 			return;
+		int slot = historyOpen(-2, "XFX Sampler swap");
 		swapBuffer = store.active;
 		swapLen = store.length(swapBuffer);
 		for (int c = 0; c < kSamplerVoices; c++)
@@ -940,6 +1244,7 @@ struct XFXSamplerModule : Module {
 		armSeek = 1;
 		for (int c = 0; c < kSamplerVoices; c++)
 			voices[c].phase = 0.0;
+		historyClose(slot);
 	}
 
 	void beginSwap(int fadeFrames) {
@@ -953,6 +1258,17 @@ struct XFXSamplerModule : Module {
 	}
 
 	~XFXSamplerModule() override {
+		abortOpenEdits();
+		for (int i = 0; i < kSamplerHistSlots; i++) {
+			int st = hist[i].state.load();
+			if (st == 1 || st == 2 || st == 4) {
+				dropHistSlot(hist[i]);
+				hist[i].state.store(0);
+			}
+		}
+		for (size_t i = 0; i < parked.size(); i++)
+			delete parked[i];
+		parked.clear();
 		ioStop.store(1);
 		if (loadThread.joinable())
 			loadThread.join();
@@ -974,7 +1290,7 @@ struct XFXSamplerModule : Module {
 		if (len < 4)
 			return;
 		armSeam(32);
-		store.pushUndo(buffer);
+		int slot = historyOpen(buffer, "XFX Sampler divide");
 		int half = len / 2;
 		int head = (int)loopClock;
 		if (head < 0)
@@ -989,6 +1305,7 @@ struct XFXSamplerModule : Module {
 				loopClock = 0.0;
 		}
 		store.setLength(buffer, half);
+		historyClose(slot);
 	}
 
 	void finishInsert() {
@@ -1162,8 +1479,9 @@ struct XFXSamplerModule : Module {
 				SamplerTake* take = samplerTakeFromFrames(b, left, right);
 				if (!take)
 					continue;
+				store.skipEditHistory.store(1);
 				store.installTake(take);
-				store.clearHistory(b);
+				store.skipEditHistory.store(0);
 			}
 		}
 		if (next > 0)
@@ -1183,7 +1501,20 @@ struct XFXSamplerModule : Module {
 		}
 		} audioScope(&store);
 		enableFlushToZero();
+		int loadHist[2] = {-1, -1};
+		if (!histSuppress.load() && !store.skipEditHistory.load()) {
+			for (int b = 0; b < 2; b++) {
+				if (store.loadSlot[b].load())
+					loadHist[b] = historyOpen(b, "XFX Sampler load");
+			}
+		}
 		store.serviceHandoff();
+		for (int b = 0; b < 2; b++) {
+			if (loadHist[b] >= 0)
+				historyClose(loadHist[b]);
+		}
+		if (histSuppress.load())
+			histSuppress.store(0);
 		if (saveArmed.load()) {
 			char path[512];
 			int buffer = 0;
@@ -1294,7 +1625,9 @@ struct XFXSamplerModule : Module {
 			if (playingLoop) {
 				recBuffer = store.active ? 0 : 1;
 				recAway = 1;
-				store.pushUndo(recBuffer);
+				if (recHist >= 0)
+					historyAbort(recHist);
+				recHist = historyOpen(recBuffer, "XFX Sampler record");
 				store.clearInsert(recBuffer);
 				store.setOrigin(recBuffer, 0);
 				store.setLength(recBuffer, 0);
@@ -1302,14 +1635,20 @@ struct XFXSamplerModule : Module {
 			else {
 				recBuffer = store.active;
 				recAway = 0;
+				if (recHist >= 0)
+					historyAbort(recHist);
+				recHist = historyOpen(recBuffer, "XFX Sampler record");
 				if (store.length(recBuffer) < 2 || mode == 0) {
-					store.pushUndo(recBuffer);
 					store.clearInsert(recBuffer);
 					store.setOrigin(recBuffer, 0);
 					store.setLength(recBuffer, 0);
 					loopClock = 0.0;
 				}
 			}
+		}
+		if (recHist >= 0 && recLatched == 0 && recClosing == 0) {
+			historyClose(recHist);
+			recHist = -1;
 		}
 		if (!recButton && recOn) {
 			if (quantize > 0 && clockPeriod > 0)
@@ -1421,10 +1760,16 @@ struct XFXSamplerModule : Module {
 			odubLive = 0;
 		}
 		if (odubArm && !odubLive && boundary && len >= 2) {
-			store.pushUndo(store.active);
+			if (odubHist >= 0)
+				historyAbort(odubHist);
+			odubHist = historyOpen(store.active, "XFX Sampler overdub");
 			odubLive = 1;
 			odubArm = 0;
 			armSeam(32);
+		}
+		if (odubHist >= 0 && !odubLive) {
+			historyClose(odubHist);
+			odubHist = -1;
 		}
 		odubOn = odub ? 1 : 0;
 		float feedback = params[LOOP_FEEDBACK].getValue() + cvOffset(LOOP_FEEDBACK, 1.f);
@@ -1445,7 +1790,9 @@ struct XFXSamplerModule : Module {
 
 		bool mult = params[FN_MULT].getValue() > 0.5f;
 		if (mult && !multOn && len >= 2) {
-			store.pushUndo(store.active);
+			if (multHist >= 0)
+				historyAbort(multHist);
+			multHist = historyOpen(store.active, "XFX Sampler multiply");
 			baseLen = len;
 			multPos = len;
 			armSeam(32);
@@ -1453,6 +1800,10 @@ struct XFXSamplerModule : Module {
 		if (mult && (baseLen < 2 || baseLen > len)) {
 			baseLen = len;
 			multPos = len;
+		}
+		if (multHist >= 0 && !mult) {
+			historyClose(multHist);
+			multHist = -1;
 		}
 		multOn = mult ? 1 : 0;
 		if (mult && baseLen >= 2 && multPos < cap) {
@@ -1466,7 +1817,9 @@ struct XFXSamplerModule : Module {
 
 		bool ins = params[FN_INS].getValue() > 0.5f;
 		if (ins && !insOn && len >= 2) {
-			store.pushUndo(store.active);
+			if (insHist >= 0)
+				historyAbort(insHist);
+			insHist = historyOpen(store.active, "XFX Sampler insert");
 			insertAt = (int)loopClock;
 			if (insertAt < 0)
 				insertAt = 0;
@@ -1479,24 +1832,15 @@ struct XFXSamplerModule : Module {
 			if (store.write(store.active, insertBase + insertAdded, L, R))
 				insertAdded++;
 		}
-		if (!ins && insOn)
+		if (!ins && insOn) {
 			finishInsert();
+			if (insHist >= 0) {
+				historyClose(insHist);
+				insHist = -1;
+			}
+		}
 		insOn = ins ? 1 : 0;
 
-		if (params[FN_UNDO].getValue() > 0.5f && !undoOn) {
-			armSeam(32);
-			store.undo(store.active);
-			baseLen = 0;
-		}
-		undoOn = params[FN_UNDO].getValue() > 0.5f ? 1 : 0;
-		if (undoOn)
-			params[FN_UNDO].setValue(0.f);
-		if (requestRedo) {
-			armSeam(32);
-			store.redo(store.active);
-			baseLen = 0;
-			requestRedo = 0;
-		}
 		if (requestDivide)
 			divideLoop();
 
@@ -1509,22 +1853,14 @@ struct XFXSamplerModule : Module {
 			cvHigh[i] = high ? 1 : 0;
 			if (!edge)
 				continue;
-			if (target == kTargetRedo)
-				requestRedo = 1;
-			else if (target == kTargetDivide)
+			if (target == kTargetDivide)
 				requestDivide = 1;
-			else if (target >= FN_REC && target <= FN_SWAP) {
-				if (target == FN_UNDO || target == FN_SWAP)
+			else if (target >= FN_REC && target <= FN_SWAP && target != FN_UNDO) {
+				if (target == FN_SWAP)
 					params[target].setValue(1.f);
 				else
 					params[target].setValue(params[target].getValue() > 0.5f ? 0.f : 1.f);
 			}
-		}
-		if (requestRedo) {
-			armSeam(32);
-			store.redo(store.active);
-			baseLen = 0;
-			requestRedo = 0;
 		}
 		if (requestDivide)
 			divideLoop();
@@ -1733,13 +2069,14 @@ struct XFXSamplerModule : Module {
 			bool region = startKnob > 0.001f || lenKnob < 0.999f;
 			if (region && len >= 2 && win >= 2 && (origin > 0 || win < len)) {
 				int base = store.origin[store.active];
-				store.pushUndo(store.active);
+				int slot = historyOpen(store.active, "XFX Sampler crop");
 				store.setOrigin(store.active, base + origin);
 				store.setLength(store.active, win);
 				params[PLAY_START].setValue(0.f);
 				params[PLAY_LENGTH].setValue(1.f);
 				len = win;
 				origin = 0;
+				historyClose(slot);
 			}
 			else if (!region && len >= 2) {
 				float thr = std::pow(10.f, cropThresholdDb / 20.f);
@@ -1770,7 +2107,7 @@ struct XFXSamplerModule : Module {
 							fadeN = span / 2;
 						if (fadeN < 1)
 							fadeN = 1;
-						store.pushUndo(store.active);
+						int slot = historyOpen(store.active, "XFX Sampler crop");
 						if (start > 0) {
 							for (int i = 0; i < fadeN; i++) {
 								float g = (float)(i + 1) / (float)fadeN;
@@ -1795,6 +2132,7 @@ struct XFXSamplerModule : Module {
 						len = span;
 						origin = 0;
 						win = span;
+						historyClose(slot);
 					}
 				}
 			}
@@ -2317,6 +2655,28 @@ struct XFXSamplerModule : Module {
 	}
 };
 
+void SamplerEditAction::applyTo(XFXSamplerModule* module, bool oldState) {
+	if (!module)
+		return;
+	const SamplerPcm* sides = oldState ? before : after;
+	int activeBuffer = oldState ? activeBefore : activeAfter;
+	module->applyBufferHistory(activeBuffer, touch, sides);
+}
+
+void SamplerEditAction::undo() {
+	XFXSamplerModule* module = NULL;
+	if (APP && APP->engine)
+		module = dynamic_cast<XFXSamplerModule*>(APP->engine->getModule(moduleId));
+	applyTo(module, true);
+}
+
+void SamplerEditAction::redo() {
+	XFXSamplerModule* module = NULL;
+	if (APP && APP->engine)
+		module = dynamic_cast<XFXSamplerModule*>(APP->engine->getModule(moduleId));
+	applyTo(module, false);
+}
+
 struct XFXSamplerKnob : SvgKnob {
 	XFXSamplerKnob() {
 		minAngle = -0.75 * M_PI;
@@ -2488,7 +2848,7 @@ struct BankTab : Widget {
 	}
 };
 
-static const char* kCellNames[] = {"REC", "PLAY", "ODUB", "LOAD", "CROP", "REV", "UNDO", "SWAP"};
+static const char* kCellNames[] = {"REC", "PLAY", "ODUB", "LOAD", "CROP", "REV", "SWAP"};
 
 // Two decimals in the normal range ("1.00x", "0.82x", "-8.00x"). At 10x
 // and beyond, one decimal stays compact ("10.0x"). The audio clamp is ±8.
@@ -2509,10 +2869,11 @@ struct LcdCell : ParamWidget {
 		if (index == 4 && shown && shown->cropFlash > 0)
 			on = true;
 		NVGcolor col = on ? nvgRGB(0xff, 0xce, 0x3a) : nvgRGB(0xc6, 0xc6, 0xc6);
-		// Painted cell stays 38.38×18 inside the larger hit box that covers the strip.
+		// Painted cell is 18 px tall inside the 26 px strip. Width fills the box
+		// with a 2 px pad and a 3 px gap, same rules as the eight-cell strip.
 		float x = 0.f;
 		float y = 4.f;
-		float w = 38.38f;
+		float w = samplerLcdCellW();
 		float h = 18.f;
 		nvgBeginPath(args.vg);
 		nvgRoundedRect(args.vg, x, y, w, h, h * 0.25f);
@@ -2535,11 +2896,8 @@ struct LcdCell : ParamWidget {
 	// hit-test and is not the event Rack's own buttons use.
 	void activate(int button, int mods) {
 		XFXSamplerModule* sampler = dynamic_cast<XFXSamplerModule*>(module);
-		if (button == GLFW_MOUSE_BUTTON_RIGHT) {
-			if (index == 6 && sampler)
-				sampler->requestRedo = 1;
+		if (button == GLFW_MOUSE_BUTTON_RIGHT)
 			return;
-		}
 		if (button != GLFW_MOUSE_BUTTON_LEFT)
 			return;
 		if (!sampler)
@@ -2888,17 +3246,17 @@ struct XFXSamplerWidget : ModuleWidget {
 
 		// Added last so the strip is the topmost hit target. A click that misses
 		// a cell falls through to ModuleWidget::onButton, which opens the module menu.
-		static const float cellX[] = {16.f, 57.38f, 98.75f, 140.12f, 181.50f, 222.88f, 264.25f, 305.62f};
-		for (int i = 0; i < 8; i++) {
+		for (int i = 0; i < kLcdCells; i++) {
 			LcdCell* cell = new LcdCell();
 			cell->index = i;
-			cell->box.pos = Vec(cellX[i], 214.f);
-			float next = (i < 7) ? cellX[i + 1] : 346.f;
-			cell->box.size = Vec(next - cellX[i], 26.f);
+			float x = samplerLcdCellX(i);
+			cell->box.pos = Vec(x, kLcdY);
+			float next = (i < kLcdCells - 1) ? samplerLcdCellX(i + 1) : (kLcdBoxX + kLcdBoxW);
+			cell->box.size = Vec(next - x, kLcdHitH);
 			cell->module = module;
 			static const int cellParam[] = {
 				XFXSamplerModule::FN_REC, XFXSamplerModule::FN_PLAY, XFXSamplerModule::FN_ODUB, XFXSamplerModule::FN_LOAD,
-				XFXSamplerModule::FN_CROP, XFXSamplerModule::FN_REV, XFXSamplerModule::FN_UNDO, XFXSamplerModule::FN_SWAP
+				XFXSamplerModule::FN_CROP, XFXSamplerModule::FN_REV, XFXSamplerModule::FN_SWAP
 			};
 			cell->paramId = cellParam[i];
 			cell->initParamQuantity();
@@ -2920,8 +3278,10 @@ struct XFXSamplerWidget : ModuleWidget {
 
 	void step() override {
 		ModuleWidget::step();
-		if (mod)
+		if (mod) {
 			mod->refreshCvPorts();
+			mod->drainHistory();
+		}
 		applyTab(mod ? mod->tab : 0);
 	}
 
@@ -2996,9 +3356,10 @@ struct XFXSamplerWidget : ModuleWidget {
 				add(-1, "Unassigned");
 				add(kTargetVelocity, "Velocity");
 				add(kTargetPhasor, "Phasor");
-				add(kTargetRedo, "Redo");
 				add(kTargetDivide, "Divide");
 				for (int p = 0; p < XFXSamplerModule::CV_ATTEN1; p++) {
+					if (p == XFXSamplerModule::FN_UNDO)
+						continue;
 					std::string name = m->paramQuantities[p] ? m->paramQuantities[p]->name : "Parameter";
 					add(p, name.c_str());
 				}
@@ -3374,24 +3735,6 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(std::fabs(l - 0.25f) < 1e-6f && std::fabs(r + 0.5f) < 1e-6f, "read across a page boundary");
 		pages.read(0, 16384, l, r);
 		fails += samplerFail(std::fabs(l + 0.25f) < 1e-6f && std::fabs(r - 0.5f) < 1e-6f, "read the second page");
-		pages.pushUndo(0);
-		pages.write(0, 16383, 0.75f, 0.f);
-		fails += samplerFail(pages.undo(0), "undo the page edit");
-		pages.read(0, 16383, l, r);
-		fails += samplerFail(std::fabs(l - 0.25f) < 1e-6f, "undo restores the first take");
-		fails += samplerFail(pages.redo(0), "redo the page edit");
-		pages.read(0, 16383, l, r);
-		fails += samplerFail(std::fabs(l - 0.75f) < 1e-6f, "redo restores the edit");
-		pages.write(0, 0, 0.1f, 0.f);
-		for (int i = 0; i < 8; i++) {
-			pages.pushUndo(0);
-			pages.write(0, 0, 0.1f * (float)(i + 2), 0.f);
-		}
-		bool undid = true;
-		for (int i = 0; i < 8; i++)
-			undid = pages.undo(0) && undid;
-		pages.read(0, 0, l, r);
-		fails += samplerFail(undid && std::fabs(l - 0.1f) < 1e-5f, "eight undo levels return to the first take");
 		int before = pages.poolFill.load();
 		for (int i = 0; i < 12; i++)
 			pages.popSpare();
@@ -3434,8 +3777,24 @@ int samplerCheckAll(const char* pluginDir) {
 	loop->store.read(0, 3, stored, storedR);
 	fails += samplerFail(std::fabs(stored) < 1e-3f, "overdub with zero feedback replaces the loop");
 	loop->params[XFXSamplerModule::FN_ODUB].setValue(0.f);
-	loop->params[XFXSamplerModule::FN_UNDO].setValue(1.f);
 	loop->process(pargs);
+	loop->drainHistory();
+	SamplerEditAction* odubHist = 0;
+	for (;;) {
+		SamplerEditAction* parked = loop->takeParked();
+		if (!parked)
+			break;
+		if (parked->name == "XFX Sampler overdub")
+			odubHist = parked;
+		else
+			delete parked;
+	}
+	fails += samplerFail(odubHist && odubHist->name == "XFX Sampler overdub", "overdub pushes a Rack history action");
+	if (odubHist) {
+		odubHist->applyTo(loop, true);
+		loop->process(pargs);
+		delete odubHist;
+	}
 	loop->store.read(0, 3, stored, storedR);
 	fails += samplerFail(std::fabs(stored - 0.5f) < 1e-3f, "undo restores the overdub");
 
@@ -3883,7 +4242,6 @@ int samplerCheckAll(const char* pluginDir) {
 		edit->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 16;
 		for (int i = 0; i < 4000; i++)
 			edit->store.write(0, i, 0.2f, 0.f);
-		int undos = edit->store.undoCount[0];
 		edit->loopClock = 2000.0;
 		edit->params[XFXSamplerModule::FN_INS].setValue(1.f);
 		edit->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(5.f, 0);
@@ -3891,7 +4249,10 @@ int samplerCheckAll(const char* pluginDir) {
 			edit->process(pargs);
 		edit->params[XFXSamplerModule::FN_INS].setValue(0.f);
 		edit->process(pargs);
-		fails += samplerFail(edit->store.undoCount[0] == undos + 1, "insert pushes one undo level");
+		edit->drainHistory();
+		SamplerEditAction* insHist = edit->takeParked();
+		fails += samplerFail(insHist && insHist->name == "XFX Sampler insert", "insert pushes one history action");
+		delete insHist;
 		std::this_thread::sleep_for(std::chrono::milliseconds(25));
 		edit->params[XFXSamplerModule::FN_REC].setValue(1.f);
 		edit->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(2.5f, 0);
@@ -3921,7 +4282,8 @@ int samplerCheckAll(const char* pluginDir) {
 		rateEvent.sampleTime = 1.f / 96000.f;
 		rate->onSampleRateChange(rateEvent);
 		fails += samplerFail(rate->store.length(0) == frames * 2, "20 seconds at 48 kHz becomes 40 seconds at 96 kHz");
-		fails += samplerFail(rate->store.undoCount[0] == 0 && rate->store.redoCount[0] == 0, "a sample-rate change clears undo");
+		rate->drainHistory();
+		fails += samplerFail(rate->takeParked() == 0, "a sample-rate change does not push a buffer history action");
 		float endL = 0.f, endR = 0.f;
 		rate->store.read(0, rate->store.length(0) - 1, endL, endR);
 		fails += samplerFail(samplerFinite(endL) && samplerFinite(endR), "resampled tail stays finite");
@@ -3976,13 +4338,13 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(release(play, GLFW_MOUSE_BUTTON_LEFT), "play release is consumed");
 		fails += samplerFail(m->params[XFXSamplerModule::FN_PLAY].getValue() > 0.5f, "drag end does not toggle play back");
 		m->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
-		LcdCell* undo = new LcdCell;
-		undo->module = m;
-		undo->index = 6;
-		undo->paramId = XFXSamplerModule::FN_UNDO;
-		m->requestRedo = 0;
-		fails += samplerFail(press(undo, GLFW_MOUSE_BUTTON_RIGHT, 0), "undo right press is consumed");
-		fails += samplerFail(m->requestRedo == 1, "right press on undo requests redo");
+		LcdCell* swapCell = new LcdCell;
+		swapCell->module = m;
+		swapCell->index = 6;
+		swapCell->paramId = XFXSamplerModule::FN_SWAP;
+		m->params[XFXSamplerModule::FN_SWAP].setValue(0.f);
+		fails += samplerFail(press(swapCell, GLFW_MOUSE_BUTTON_RIGHT, 0), "swap right press is consumed");
+		fails += samplerFail(m->params[XFXSamplerModule::FN_SWAP].getValue() < 0.5f, "right press on swap does not arm it");
 		LcdCell* load = new LcdCell;
 		load->module = m;
 		load->index = 3;
@@ -4008,7 +4370,7 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(press(tab, GLFW_MOUSE_BUTTON_LEFT, 0), "tab left press is consumed");
 		fails += samplerFail(m->tab == 2, "left press switches the tab");
 		delete play;
-		delete undo;
+		delete swapCell;
 		delete load;
 		delete rec;
 		delete tab;
@@ -4075,19 +4437,33 @@ int samplerCheckAll(const char* pluginDir) {
 			w->onDragEnd(end);
 			return consumed && releaseEv.isConsumed();
 		};
-		// UNDO slot: x 264.25–305.62, y 214–240. The old 38×18 box left the bezel padding and the
-		// gap before SWAP on the panel, and a right-click there opens the module menu.
-		Widget* undoHit = HitWalk::find(live, Vec(284.9f, 227.f));
-		LcdCell* undoCell = dynamic_cast<LcdCell*>(undoHit);
-		fails += samplerFail(undoCell && undoCell->parent == live, "undo cell is parented to the module");
-		fails += samplerFail(undoCell && undoCell->index == 6, "undo center hits the undo cell");
-		Widget* undoPad = HitWalk::find(live, Vec(280.f, 215.f));
-		fails += samplerFail(dynamic_cast<LcdCell*>(undoPad) && dynamic_cast<LcdCell*>(undoPad)->index == 6, "undo bezel padding hits the undo cell");
-		Widget* undoGap = HitWalk::find(live, Vec(304.f, 227.f));
-		fails += samplerFail(dynamic_cast<LcdCell*>(undoGap) && dynamic_cast<LcdCell*>(undoGap)->index == 6, "gap before swap hits the undo cell");
-		m->requestRedo = 0;
-		fails += samplerFail(undoCell && fire(undoCell, GLFW_MOUSE_BUTTON_RIGHT, 0), "undo right click is consumed on press and release");
-		fails += samplerFail(m->requestRedo == 1, "undo right click requests redo once");
+		float cellW = samplerLcdCellW();
+		fails += samplerFail(std::fabs(cellW * 7.f + 6.f * kLcdGap + 2.f * kLcdPad - kLcdBoxW) < 0.05f, "seven LCD cells fill the strip");
+		fails += samplerFail(std::fabs(kLcdPad - 2.f) < 0.01f && std::fabs(kLcdGap - 3.f) < 0.01f, "LCD pad is 2 px and the gap is 3 px");
+		const char* cellName[] = {"REC", "PLAY", "ODUB", "LOAD", "CROP", "REV", "SWAP"};
+		bool lcdOk = true;
+		for (int i = 0; i < kLcdCells; i++) {
+			float x = samplerLcdCellX(i);
+			float next = (i < kLcdCells - 1) ? samplerLcdCellX(i + 1) : (kLcdBoxX + kLcdBoxW);
+			if (i > 0 && std::fabs((x - (samplerLcdCellX(i - 1) + cellW)) - kLcdGap) > 0.05f)
+				lcdOk = false;
+			Widget* hit = HitWalk::find(live, Vec(x + cellW * 0.5f, kLcdY + 13.f));
+			LcdCell* cell = dynamic_cast<LcdCell*>(hit);
+			if (!cell || cell->index != i || cell->parent != live)
+				lcdOk = false;
+			if (std::fabs(cell ? cell->box.pos.x - x : 99.f) > 0.05f)
+				lcdOk = false;
+			if (std::fabs(cell ? cell->box.size.x - (next - x) : 99.f) > 0.05f)
+				lcdOk = false;
+			(void)cellName[i];
+		}
+		fails += samplerFail(lcdOk, "LCD cells are even, gapped, and hit at their centers");
+		float swapX = samplerLcdCellX(6);
+		Widget* swapHit = HitWalk::find(live, Vec(swapX + cellW * 0.5f, kLcdY + 13.f));
+		LcdCell* swapLive = dynamic_cast<LcdCell*>(swapHit);
+		m->params[XFXSamplerModule::FN_SWAP].setValue(0.f);
+		fails += samplerFail(swapLive && swapLive->index == 6 && fire(swapLive, GLFW_MOUSE_BUTTON_RIGHT, 0), "swap right click is consumed");
+		fails += samplerFail(m->params[XFXSamplerModule::FN_SWAP].getValue() < 0.5f, "swap right click does not arm swap");
 		Widget* playHit = HitWalk::find(live, Vec(76.f, 227.f));
 		LcdCell* playCell = dynamic_cast<LcdCell*>(playHit);
 		m->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
@@ -4471,10 +4847,52 @@ int samplerCheckAll(const char* pluginDir) {
 		crop->store.read(0, 240 + 400, mid, midR);
 		fails += samplerFail(after < before - 1000 && after > 800, "crop removes leading and trailing silence");
 		fails += samplerFail(std::fabs(mid - 0.5f) < 0.05f, "crop keeps the recorded audio");
-		crop->params[XFXSamplerModule::FN_UNDO].setValue(1.f);
-		crop->process(pargs);
+		crop->id = 42;
+		crop->drainHistory();
+		SamplerEditAction* cropHist = crop->takeParked();
+		fails += samplerFail(cropHist && cropHist->name == "XFX Sampler crop", "crop pushes a Rack history action");
+		int cropBytes = cropHist ? cropHist->pcmBytes() : 0;
+		std::printf("crop history stores %d bytes of 16-bit PCM\n", cropBytes);
+		fails += samplerFail(cropHist && cropHist->moduleId == 42, "history action stores the module id");
+		if (cropHist)
+			cropHist->undo();
+		fails += samplerFail(crop->store.length(0) == after, "undo with no engine leaves the live module alone");
+		if (cropHist) {
+			cropHist->applyTo(crop, true);
+			crop->process(pargs);
+			delete cropHist;
+		}
 		fails += samplerFail(crop->store.length(0) == before, "undo restores the uncropped buffer");
 		delete crop;
+	}
+	{
+		// Delete and Rack's undo of that delete rebuild the module from its JSON.
+		// Save and reopen use the same JSON. Both must bring the buffers back.
+		XFXSamplerModule* src = new XFXSamplerModule;
+		for (int i = 0; i < 1000; i++)
+			src->store.write(0, i, (i == 10) ? 0.25f : 0.f, (i == 10) ? -0.5f : 0.f);
+		src->loadedPath[0] = "bufferA.wav";
+		json_t* saved = src->dataToJson();
+		delete src;
+		XFXSamplerModule* restored = new XFXSamplerModule;
+		restored->dataFromJson(saved);
+		for (int i = 0; i < 8; i++)
+			restored->process(pargs);
+		float l = 0.f, r = 0.f;
+		restored->store.read(0, 10, l, r);
+		fails += samplerFail(restored->store.length(0) == 1000, "deleting and restoring the module brings the buffer length back");
+		fails += samplerFail(std::fabs(l - 0.25f) < 1e-3f && std::fabs(r + 0.5f) < 1e-3f, "deleting and restoring the module brings the samples back");
+		json_t* again = restored->dataToJson();
+		json_decref(saved);
+		XFXSamplerModule* reopened = new XFXSamplerModule;
+		reopened->dataFromJson(again);
+		json_decref(again);
+		for (int i = 0; i < 8; i++)
+			reopened->process(pargs);
+		reopened->store.read(0, 10, l, r);
+		fails += samplerFail(reopened->store.length(0) == 1000 && std::fabs(l - 0.25f) < 1e-3f && std::fabs(r + 0.5f) < 1e-3f, "saving and reopening the patch restores the buffer");
+		delete restored;
+		delete reopened;
 	}
 	{
 		XFXSamplerModule* rt = new XFXSamplerModule;

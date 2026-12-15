@@ -114,7 +114,7 @@ SamplerPage* SamplerStore::createPage() {
 }
 
 SamplerStore::SamplerStore()
-	: active(0), poolFill(0), spareHead(0), spareTail(0), garbageHead(0), garbageTail(0), stop(0), allocsInProcess(0), flattenInbox(0), flattenRequest(-1), saveInbox(0), saveRelease(0) {
+	: active(0), poolFill(0), spareHead(0), spareTail(0), garbageHead(0), garbageTail(0), stop(0), allocsInProcess(0), flattenInbox(0), flattenRequest(-1), saveInbox(0), saveRelease(0), skipEditHistory(0) {
 	loadSlot[0].store(0);
 	loadSlot[1].store(0);
 	gen[0].store(0);
@@ -131,8 +131,6 @@ SamplerStore::SamplerStore()
 		discardSlots[i] = 0;
 	extraOwned.reserve(kPagePool);
 	for (int b = 0; b < 2; b++) {
-		undoCount[b] = 0;
-		redoCount[b] = 0;
 		origin[b] = 0;
 		envPeak[b] = new float[kEnvBlocks];
 		std::memset(envPeak[b], 0, sizeof(float) * kEnvBlocks);
@@ -176,13 +174,8 @@ SamplerStore::~SamplerStore() {
 	unregisterStore(this);
 	// Release every table while the pages are still alive. A pending save
 	// snapshot shares those pages; freeing the pool first is a use-after-free.
-	for (int b = 0; b < 2; b++) {
+	for (int b = 0; b < 2; b++)
 		releaseTable(this, buf[b]);
-		for (int i = 0; i < undoCount[b]; i++)
-			releaseTable(this, undoStack[b][i]);
-		for (int i = 0; i < redoCount[b]; i++)
-			releaseTable(this, redoStack[b][i]);
-	}
 	SamplerSnapshot* save = saveInbox.exchange(0);
 	if (save)
 		releaseTable(this, save->table);
@@ -345,12 +338,6 @@ void SamplerStore::clear(int buffer) {
 	if (buffer < 0 || buffer > 1)
 		return;
 	releaseTable(this, buf[buffer]);
-	for (int i = 0; i < undoCount[buffer]; i++)
-		releaseTable(this, undoStack[buffer][i]);
-	for (int i = 0; i < redoCount[buffer]; i++)
-		releaseTable(this, redoStack[buffer][i]);
-	undoCount[buffer] = 0;
-	redoCount[buffer] = 0;
 	origin[buffer] = 0;
 	insertMap[buffer] = SamplerInsert();
 	dirty[buffer].store(1);
@@ -650,88 +637,34 @@ void SamplerStore::clearInsert(int buffer) {
 	bump(buffer);
 }
 
-void SamplerStore::pushUndo(int buffer) {
-	if (buffer < 0 || buffer > 1)
+void SamplerStore::holdBuffer(SamplerTable& dst, int& originOut, SamplerInsert& mapOut, int buffer) {
+	if (buffer < 0 || buffer > 1) {
+		dst = SamplerTable();
+		originOut = 0;
+		mapOut = SamplerInsert();
 		return;
-	if (undoCount[buffer] == kUndoLevels) {
-		releaseTable(this, undoStack[buffer][0]);
-		for (int i = 1; i < kUndoLevels; i++) {
-			undoStack[buffer][i - 1] = undoStack[buffer][i];
-			undoOrigin[buffer][i - 1] = undoOrigin[buffer][i];
-			undoMap[buffer][i - 1] = undoMap[buffer][i];
-		}
-		undoStack[buffer][kUndoLevels - 1] = SamplerTable();
-		undoCount[buffer] = kUndoLevels - 1;
 	}
-	undoStack[buffer][undoCount[buffer]] = buf[buffer];
-	undoOrigin[buffer][undoCount[buffer]] = origin[buffer];
-	undoMap[buffer][undoCount[buffer]] = insertMap[buffer];
-	retainTable(undoStack[buffer][undoCount[buffer]]);
-	undoCount[buffer]++;
-	for (int i = 0; i < redoCount[buffer]; i++)
-		releaseTable(this, redoStack[buffer][i]);
-	redoCount[buffer] = 0;
+	dst = buf[buffer];
+	originOut = origin[buffer];
+	mapOut = insertMap[buffer];
+	retainTable(dst);
 }
 
-bool SamplerStore::undo(int buffer) {
-	if (buffer < 0 || buffer > 1 || undoCount[buffer] <= 0) {
-		setStatus("NO UNDO");
-		return false;
-	}
-	SamplerTable previous = buf[buffer];
-	int previousOrigin = origin[buffer];
-	SamplerInsert previousMap = insertMap[buffer];
-	if (redoCount[buffer] < kUndoLevels) {
-		redoStack[buffer][redoCount[buffer]] = previous;
-		redoOrigin[buffer][redoCount[buffer]] = previousOrigin;
-		redoMap[buffer][redoCount[buffer]] = previousMap;
-		retainTable(redoStack[buffer][redoCount[buffer]]);
-		redoCount[buffer]++;
-	}
-	undoCount[buffer]--;
-	buf[buffer] = undoStack[buffer][undoCount[buffer]];
-	origin[buffer] = undoOrigin[buffer][undoCount[buffer]];
-	insertMap[buffer] = undoMap[buffer][undoCount[buffer]];
-	undoStack[buffer][undoCount[buffer]] = SamplerTable();
-	releaseTable(this, previous);
-	dirty[buffer].store(1);
-	bump(buffer);
-	envInvalidate(buffer);
-	setStatus("");
-	return true;
+void SamplerStore::dropHeld(SamplerTable& table) {
+	releaseTable(this, table);
 }
 
-bool SamplerStore::redo(int buffer) {
-	if (buffer < 0 || buffer > 1 || redoCount[buffer] <= 0)
-		return false;
-	SamplerTable previous = buf[buffer];
-	int previousOrigin = origin[buffer];
-	SamplerInsert previousMap = insertMap[buffer];
-	if (undoCount[buffer] == kUndoLevels) {
-		releaseTable(this, undoStack[buffer][0]);
-		for (int i = 1; i < kUndoLevels; i++) {
-			undoStack[buffer][i - 1] = undoStack[buffer][i];
-			undoOrigin[buffer][i - 1] = undoOrigin[buffer][i];
-			undoMap[buffer][i - 1] = undoMap[buffer][i];
-		}
-		undoStack[buffer][kUndoLevels - 1] = SamplerTable();
-		undoCount[buffer] = kUndoLevels - 1;
+void SamplerStore::readHeld(const SamplerTable& table, int origin, const SamplerInsert& map, int frame, float& l, float& r) const {
+	int physical = origin + frame;
+	if (map.on) {
+		if (frame < map.head)
+			physical = map.base + frame;
+		else if (frame < map.head + map.added)
+			physical = map.src + (frame - map.head);
+		else
+			physical = map.base + map.head + (frame - map.head - map.added);
 	}
-	undoStack[buffer][undoCount[buffer]] = previous;
-	undoOrigin[buffer][undoCount[buffer]] = previousOrigin;
-	undoMap[buffer][undoCount[buffer]] = previousMap;
-	retainTable(undoStack[buffer][undoCount[buffer]]);
-	undoCount[buffer]++;
-	redoCount[buffer]--;
-	buf[buffer] = redoStack[buffer][redoCount[buffer]];
-	origin[buffer] = redoOrigin[buffer][redoCount[buffer]];
-	insertMap[buffer] = redoMap[buffer][redoCount[buffer]];
-	redoStack[buffer][redoCount[buffer]] = SamplerTable();
-	releaseTable(this, previous);
-	dirty[buffer].store(1);
-	bump(buffer);
-	envInvalidate(buffer);
-	return true;
+	readPhysical(table, physical, l, r);
 }
 
 static void destroyTake(SamplerTake* take) {
@@ -772,7 +705,6 @@ void SamplerStore::installTake(SamplerTake* take) {
 		queueDiscard(take);
 		return;
 	}
-	pushUndo(buffer);
 	releaseTable(this, buf[buffer]);
 	buf[buffer] = take->table;
 	origin[buffer] = 0;
@@ -802,18 +734,6 @@ void SamplerStore::installFlatten(SamplerTake* take) {
 	status[0] = 0;
 	bump(buffer);
 	envInvalidate(buffer);
-}
-
-void SamplerStore::clearHistory(int buffer) {
-	if (buffer < 0 || buffer > 1)
-		return;
-	for (int i = 0; i < undoCount[buffer]; i++)
-		releaseTable(this, undoStack[buffer][i]);
-	for (int i = 0; i < redoCount[buffer]; i++)
-		releaseTable(this, redoStack[buffer][i]);
-	undoCount[buffer] = 0;
-	redoCount[buffer] = 0;
-	bump(buffer);
 }
 
 void SamplerStore::serviceHandoff() {

@@ -275,7 +275,6 @@ bool samplerStoreLoadWav(SamplerStore& store, int buffer, const char* path, int 
 	}
 	if (!samplerDecodeWav(path, hostRate, cap, left, right))
 		return false;
-	store.pushUndo(buffer);
 	store.clearInsert(buffer);
 	store.setOrigin(buffer, 0);
 	store.setLength(buffer, 0);
@@ -299,7 +298,6 @@ void samplerResample(SamplerStore& store, int buffer, int fromRate, int toRate) 
 		left.resize(kRecordCapFrames);
 		right.resize(kRecordCapFrames);
 	}
-	store.pushUndo(buffer);
 	store.clearInsert(buffer);
 	store.setOrigin(buffer, 0);
 	store.setLength(buffer, 0);

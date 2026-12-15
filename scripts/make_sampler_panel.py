@@ -63,7 +63,11 @@ KNOBS = {
     'PLAY':  [['MODE', 'START', 'LENGTH', 'ROOT', 'PITCH'], ['ATTACK', 'RELEASE', 'SPEED', 'GLIDE']],
     'GRAIN': [['DENSITY', 'POSITION', 'SPRAY', 'SCAN'], ['SIZE', 'SHAPE', 'DETUNE', 'SPREAD', 'BLUR']],
 }
-LCD = ['REC', 'PLAY', 'ODUB', 'LOAD', 'CROP', 'REV', 'UNDO', 'SWAP']
+LCD = ['REC', 'PLAY', 'ODUB', 'LOAD', 'CROP', 'REV', 'SWAP']
+LCD_BOX_X, LCD_BOX_W, LCD_PAD, LCD_GAP = 14.0, 332.0, 2.0, 3.0
+LCD_CELL_W = (LCD_BOX_W - 2 * LCD_PAD - (len(LCD) - 1) * LCD_GAP) / len(LCD)
+def lcd_x(i):
+    return LCD_BOX_X + LCD_PAD + i * (LCD_CELL_W + LCD_GAP)
 LCD_ON, LCD_OFF = '#ffce3a', '#c6c6c6'
 MARGIN = 14
 TAB_PAD = 13.31
@@ -224,9 +228,15 @@ def spacing_problems(tab_idx):
         steps = [round(b - a, 3) for a, b in zip(xs, xs[1:])]
         if steps and set(steps) != {64.0}:
             problems_pitch.append(tab)
-    cell_x = [16.0, 57.38, 98.75, 140.12, 181.50, 222.88, 264.25, 305.62]
     for i, lab in enumerate(LCD):
-        add('cell ' + lab, (cell_x[i], FUNC_Y + 4, cell_x[i] + 38.38, FUNC_Y + 22))
+        x = lcd_x(i)
+        add('cell ' + lab, (x, FUNC_Y + 4, x + LCD_CELL_W, FUNC_Y + 22))
+    if abs(LCD_PAD - 2.0) > 0.01 or abs(LCD_GAP - 3.0) > 0.01:
+        problems_pitch.append('lcd pad')
+    if abs(lcd_x(0) - (LCD_BOX_X + LCD_PAD)) > 0.01:
+        problems_pitch.append('lcd left pad')
+    if abs((lcd_x(len(LCD) - 1) + LCD_CELL_W) - (LCD_BOX_X + LCD_BOX_W - LCD_PAD)) > 0.05:
+        problems_pitch.append('lcd right pad')
     # A/B above the display. Subtitle and logo stay clear of them.
     sw = text_width('SAMPLER', TER, 2.6)
     add('subtitle', (W / 2 - sw / 2, 43.35 - 7, W / 2 + sw / 2, 43.35))
@@ -329,6 +339,10 @@ if __name__ == '__main__':
     print('PLAY MODE', knob_at('PLAY', 'MODE'))
     print('GRAIN DENSITY', knob_at('GRAIN', 'DENSITY'))
     print('ENGINE switch center', round(ENG_CX, 2), ENG_CY)
+    print('LCD cells %d width %.4f gap %.2f pad %.2f' % (len(LCD), LCD_CELL_W, LCD_GAP, LCD_PAD))
+    for i, lab in enumerate(LCD):
+        x = lcd_x(i)
+        print('LCD %s x %.4f..%.4f' % (lab, x, x + LCD_CELL_W))
     print('GRAIN SIZE', knob_at('GRAIN', 'SIZE'))
     sw = inner_svg(SWITCH, 0, 0)[1]
     def body_edge(a_c, a_w, b_c, b_w):

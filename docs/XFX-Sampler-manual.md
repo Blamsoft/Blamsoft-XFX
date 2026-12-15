@@ -2,7 +2,7 @@
 
 XFX Sampler is a 24 HP sampler in the Blamsoft XFX plugin. The module slug is Sampler. It plays one-shot and gated notes from a keyboard, and it can still loop. One shared recorder fills two stereo buffers, A and B. Up to 16 voices play the active buffer.
 
-The panel is 360 by 380 pixels. PLAY, LOOP, and GRAIN are the three tabs, top to bottom. The function strip is REC, PLAY, ODUB, LOAD, CROP, REV, UNDO, and SWAP. A function fires on mouse press. Right-click UNDO to redo. LOAD opens a WAV into the active buffer, and dropping a WAV on the module does the same. CROP trims leading and trailing silence below the crop threshold (default −60 dBFS), keeps a 5 ms fade, and can be undone. If Start or Length is off its default, CROP keeps that window instead. The cell flashes when pressed. Right-click sets the threshold.
+The panel is 360 by 380 pixels. PLAY, LOOP, and GRAIN are the three tabs, top to bottom. The function strip is REC, PLAY, ODUB, LOAD, CROP, REV, and SWAP. A function fires on mouse press. LOAD opens a WAV into the active buffer, and dropping a WAV on the module does the same. CROP trims leading and trailing silence below the crop threshold (default −60 dBFS) and keeps a 5 ms fade. If Start or Length is off its default, CROP keeps that window instead. The cell flashes when pressed. Right-click sets the threshold. Record, overdub, load, crop, swap, and clear are undone with Rack's Edit menu.
 
 The PLAY tab is MODE, START, LENGTH, ROOT, and PITCH, then ATTACK, RELEASE, SPEED, and GLIDE. ENGINE sits on the GRAIN tab. Slices, Slice, Direction, Multiply, and Divide are on the right-click Playback menu. Insert stays a CV target. A new module opens on PLAY, in One-shot. CV 1, CV 2, and CV 3 default to Speed, Start, and Length. This alpha does not load cables or play mode from an older Sampler patch.
 
@@ -34,7 +34,7 @@ With no zones, every voice plays the whole loop. That is the default.
 
 Audio is stored in pages of 16384 stereo frames. The page table addresses 120 seconds at the host rate, and it stops at 11,520,000 frames, which is 120 seconds at 96 kHz. The module keeps two buffers, A and B.
 
-A worker thread keeps spare pages ready. The audio thread never allocates. If the spare pool is empty, recording stops and the module reports NO MEMORY. Writing a page that undo still holds copies that page first, so undo stays bit-exact.
+A worker thread keeps spare pages ready. The audio thread never allocates. If the spare pool is empty, recording stops and the module reports NO MEMORY. Writing a page that a history snapshot still holds copies that page first. The snapshot is copied into the Rack action off the audio thread.
 
 SWAP arms a switch to the other buffer. It happens at the next loop start, and the two buffers crossfade with an equal-power curve for the Fade time. Fade is `50` to the power of the knob, from 1 ms to 50 ms.
 
@@ -50,11 +50,11 @@ ATTACK runs from 1 ms to 2 s, and RELEASE runs from 2 ms to 5 s. Both minimums s
 
 REC captures into the active buffer. While that buffer is already playing, REC writes the other buffer instead, and the screen shows A READY or B READY until SWAP. A second press, or a REC gate, closes the recording. With Quantize set to Beat or Bar, the start, the overdub, and the end wait for the clock. Bars are counted from the loop start. The REC gate is a Schmitt trigger, low at 0.1 V and high at 2 V. In Loop the GATE jack is the same kind of trigger and toggles PLAY. In One-shot, One-shot gated, and Loop gated, each channel of that jack is a key, high at 1 V.
 
-Overdub mixes the input with the existing audio: new = old × Feedback + input. Feedback is 0 to 100 percent. The rising edge of ODUB pushes an undo point.
+Overdub mixes the input with the existing audio: new = old × Feedback + input. Feedback is 0 to 100 percent. Releasing ODUB stores the buffer in Rack's undo history.
 
 Multiply, Divide, and Insert stay in the module. Multiply and Divide are on the Playback menu. Divide is also a CV target. Insert is a CV target. Multiply keeps layering whole cycles onto the end of the loop. Divide keeps the half of the loop that contains the playhead. Insert records a section and splices it in at the playhead when the Insert control is released. Reverse flips the play direction.
 
-Undo and Redo keep 8 levels per buffer. Undo is the UNDO cell. Redo is a right-click on that cell, or a Redo CV. Levels past 8 drop the oldest one.
+Rack's Edit > Undo and Redo restore a buffer edit. The action keeps the before and after audio as 16-bit stereo plus the peak, and it finds the module by id, including after the module was deleted and restored. Deleting the module is Rack's own history: the buffers are in the module JSON, so undoing the delete brings them back. Saving and reopening the patch does the same.
 
 Record mode selects Overdub, Replace, or Dynamic. Overdub is the ODUB cell above. Replace punches new audio into the current loop without clearing it. Dynamic waits until the input crosses Threshold, writes a 20 ms pre-roll, and stops after 400 ms of silence.
 
@@ -74,10 +74,10 @@ On this machine, BLUR costs about 0.3 µs per sample for one voice and about 3.1
 
 ## CV, WAV, and sample rate
 
-Each of the three CV inputs can target any knob, any function cell, or Redo, Divide, Phasor, and Velocity. The trim is −100 to +100 percent. A bipolar Speed, Pitch, or Scan control uses its full span. Other continuous knobs move by the raw volts, scaled by the trim. Assignments are stored in the patch.
+Each of the three CV inputs can target any knob, any function cell, or Divide, Phasor, and Velocity. The trim is −100 to +100 percent. A bipolar Speed, Pitch, or Scan control uses its full span. Other continuous knobs move by the raw volts, scaled by the trim. Assignments are stored in the patch.
 
-Load WAV into A, Load WAV into B, Save A as WAV, and Save B as WAV are on the right-click menu. Files are 32-bit float. A mono file is copied to both channels, and extra channels keep the first two. If the file rate differs from the host, the buffer is resampled with an 8-point windowed sinc before the 120 second cap. The same resampler runs when the host sample rate changes, so pitch stays put. Saving the patch writes bufferA.wav and bufferB.wav next to the module, and opening the patch loads them back. One undo level is pushed when a file lands.
+Load WAV into A, Load WAV into B, Save A as WAV, and Save B as WAV are on the right-click menu. Files are 32-bit float. A mono file is copied to both channels, and extra channels keep the first two. If the file rate differs from the host, the buffer is resampled with an 8-point windowed sinc before the 120 second cap. The same resampler runs when the host sample rate changes, so pitch stays put. The patch also stores each buffer in the module JSON as 16-bit stereo plus a peak, so deleting the module and undoing that delete restores the audio, and saving and reopening the patch does too. Loading a file stores that edit in Rack's undo history.
 
 ## What this build does not do yet
 
-The original single-voice budget of a few microseconds per frame was for one OFF voice. Sixteen voices of the reduced STRETCH, GRANULAR, and Blur engines are in this build and covered by the headless checks. A 2048-point WSOLA, 32 grains on every voice, and a 2048-point BLUR STFT are not. The loop audio is not embedded in the patch. Click-to-set start, MIDI mapping, and a sanitizer job in CI are not in this branch.
+The original single-voice budget of a few microseconds per frame was for one OFF voice. Sixteen voices of the reduced STRETCH, GRANULAR, and Blur engines are in this build and covered by the headless checks. A 2048-point WSOLA, 32 grains on every voice, and a 2048-point BLUR STFT are not. Click-to-set start and MIDI mapping are not in this branch.

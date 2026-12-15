@@ -13,7 +13,6 @@ static const int kPageFrames = 16384;
 static const int kMaxPages = 704;
 static const int kPagePool = 2048;
 static const int kPageQueue = 4096;
-static const int kUndoLevels = 8;
 static const int kRecordCapFrames = 11520000;
 static const int kEnvBlock = 64;
 static const int kEnvBlocks = (kRecordCapFrames + kEnvBlock - 1) / kEnvBlock;
@@ -75,10 +74,6 @@ struct SamplerSnapshot {
 struct SamplerStore {
 	SamplerTable buf[2];
 	int active;
-	SamplerTable undoStack[2][kUndoLevels];
-	int undoCount[2];
-	SamplerTable redoStack[2][kUndoLevels];
-	int redoCount[2];
 	SamplerPage* pool[kPagePool];
 	std::atomic<int> poolFill;
 	SamplerPage* spareSlots[kPageQueue];
@@ -93,10 +88,9 @@ struct SamplerStore {
 	char status[32];
 	int origin[2];
 	SamplerInsert insertMap[2];
-	int undoOrigin[2][kUndoLevels];
-	int redoOrigin[2][kUndoLevels];
-	SamplerInsert undoMap[2][kUndoLevels];
-	SamplerInsert redoMap[2][kUndoLevels];
+	// Set while a Rack history restore is queued, so installing that take
+	// does not record another edit.
+	std::atomic<int> skipEditHistory;
 	std::atomic<SamplerTake*> loadSlot[2];
 	std::atomic<SamplerTake*> flattenInbox;
 	std::atomic<unsigned> gen[2];
@@ -139,12 +133,13 @@ struct SamplerStore {
 	void installFlatten(SamplerTake* take);
 	void serviceHandoff();
 	void publishSave(int buffer, int sampleRate, const char* path);
-	void clearHistory(int buffer);
 	void bump(int buffer);
 	void queueDiscard(SamplerTake* take);
-	void pushUndo(int buffer);
-	bool undo(int buffer);
-	bool redo(int buffer);
+	// Retain the live table so a later write copies the page instead of
+	// changing this snapshot. No allocation.
+	void holdBuffer(SamplerTable& dst, int& originOut, SamplerInsert& mapOut, int buffer);
+	void dropHeld(SamplerTable& table);
+	void readHeld(const SamplerTable& table, int origin, const SamplerInsert& map, int frame, float& l, float& r) const;
 	int spareCount() const;
 	void stopWorker();
 	void envSetRate(float sr);
