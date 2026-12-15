@@ -914,7 +914,9 @@ static void applyBlur(SamplerVoice& voice, float blur, float inL, float inR, flo
 // Mean source period from positive-going zero crossings. A steady tone or
 // saw gives one crossing per cycle, so folding by this period keeps the
 // phase. A noisy or multi-crossing wave returns 0 and is not folded.
-static double sourcePeriodAt(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, double pos, int forward) {
+static void readClamp(SamplerStore& store, int buffer, int origin, int length, double pos, float& l, float& r);
+
+static double sourcePeriodAt(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, double pos, int forward, int clampEnds) {
 	const int n = 4096;
 	double prev = -1.0;
 	double sum = 0.0;
@@ -924,7 +926,11 @@ static double sourcePeriodAt(SamplerVoice& voice, SamplerStore& store, int buffe
 	int dir = forward ? 1 : -1;
 	for (int i = 0; i < n; i++) {
 		float l, r;
-		readLoop(voice, store, buffer, origin, length, pos + (double)(i * dir), 0, forward, l, r);
+		double at = pos + (double)(i * dir);
+		if (clampEnds)
+			readClamp(store, buffer, origin, length, at, l, r);
+		else
+			readLoop(voice, store, buffer, origin, length, at, 0, forward, l, r);
 		float y = 0.5f * (l + r);
 		if (i > 0 && y0 <= 0.f && y > 0.f) {
 			float den = y - y0;
@@ -941,7 +947,9 @@ static double sourcePeriodAt(SamplerVoice& voice, SamplerStore& store, int buffe
 		}
 		y0 = y;
 	}
-	if (cycles < 3)
+	// A handful of cycles at the edge of a one-shot burst is not a stable
+	// period, and a clean tone in this window has many more than eight.
+	if (cycles < 8)
 		return 0.0;
 	double mean = sum / (double)cycles;
 	double var = sumSq / (double)cycles - mean * mean;
@@ -1018,98 +1026,25 @@ static void readClamp(SamplerStore& store, int buffer, int origin, int length, d
 		return;
 	}
 	int i0 = (int)pos;
-	float frac = (float)(pos - (double)i0);
-	float l0 = 0.f, r0 = 0.f, l1 = 0.f, r1 = 0.f;
-	if (i0 >= 0 && i0 < length)
-		store.read(buffer, origin + i0, l0, r0);
-	if (i0 + 1 >= 0 && i0 + 1 < length)
-		store.read(buffer, origin + i0 + 1, l1, r1);
-	l = l0 + (l1 - l0) * frac;
-	r = r0 + (r1 - r0) * frac;
-}
-
-// A short pitched hop whose first sample is the source at frameStart.
-// The hop is short so the speed timeline and the pitch read stay within a
-// couple of milliseconds. Samples outside the window are silence.
-static void fillPitchedHop(resample_t* rs, circular_buffer_t* in, circular_buffer_t* out,
-	SamplerStore& store, int buffer, int origin, int length,
-	double frameStart, double step, int hop, float* dstL, float* dstR) {
-	rs->reset();
-	double pitch = step < 0.0 ? -step : step;
-	if (pitch < 0.001)
-		pitch = 0.001;
-	double rho = 1.0 / pitch;
-	int kMax = rho < 1.0 ? (int)ceil((double)NUMBER_OF_ZERO_CROSSINGS / rho) : NUMBER_OF_ZERO_CROSSINGS;
-	if (kMax > 4096)
-		kMax = 4096;
-	int skipOut = (int)ceil((double)kMax * rho) + 2;
-	if (skipOut < 1)
-		skipOut = 1;
-	double dir = step >= 0.0 ? 1.0 : -1.0;
-	int nIn = (int)((double)(hop + skipOut + 4) * pitch) + kMax + 8;
-	if (nIn < kMax + hop + 8)
-		nIn = kMax + hop + 8;
-	if (nIn > 8000)
-		nIn = 8000;
-	in->rewind(kMax + 8);
-	out->rewind(8);
-	double begin = frameStart - (double)kMax * dir;
-	for (int i = 0; i < nIn; i++) {
-		float l, r;
-		readClamp(store, buffer, origin, length, begin + (double)i * dir, l, r);
-		float4x32 s;
-		s[0] = l;
-		s[1] = r;
-		s[2] = 0.f;
-		s[3] = 0.f;
-		in->pushSample(s);
-	}
-	rs->ccrma(in, out, rho);
-	for (int i = 0; i < skipOut && out->offset() > 0; i++)
-		out->popSample();
-	for (int i = 0; i < hop; i++) {
-		float l = 0.f;
-		float r = 0.f;
-		if (out->offset() > 0) {
-			float4x32 s = out->popSample();
-			l = s[0];
-			r = s[1];
+	float t = (float)(pos - (double)i0);
+	float t2 = t * t;
+	float t3 = t2 * t;
+	float h0 = -0.5f * t3 + t2 - 0.5f * t;
+	float h1 = 1.5f * t3 - 2.5f * t2 + 1.f;
+	float h2 = -1.5f * t3 + 2.f * t2 + 0.5f * t;
+	float h3 = 0.5f * t3 - 0.5f * t2;
+	float smL[4], smR[4];
+	for (int k = 0; k < 4; k++) {
+		int idx = i0 - 1 + k;
+		if (idx >= 0 && idx < length)
+			store.read(buffer, origin + idx, smL[k], smR[k]);
+		else {
+			smL[k] = 0.f;
+			smR[k] = 0.f;
 		}
-		dstL[i] = l;
-		dstR[i] = r;
 	}
-}
-
-// One-shot and one-shot gated. The burst stays on the SPEED timeline: each
-// hop is taken from `analysis`, which advances by SPEED, and the resampler
-// only changes pitch inside that hop. Loop keeps the continuous reader.
-static void renderOneShotResample(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR) {
-	float pitchAbs = render.pitchRatio < 0.f ? -render.pitchRatio : render.pitchRatio;
-	float speedAbs = render.timeRate < 0.f ? -render.timeRate : render.timeRate;
-	float pitch = pitchAbs < 0.001f ? 0.001f : pitchAbs;
-	double dir = render.timeRate < 0.f ? -1.0 : 1.0;
-	const int hop = 16;
-	if (!voice.stretchHasPrev || voice.stretchAge >= hop || voice.stretchFrame != hop) {
-		double nominal = voice.analysis;
-		double step = (double)pitch * dir;
-		fillPitchedHop(render.pitchShift, render.shiftIn, render.shiftOut, store, buffer, origin, length, nominal, step, hop, voice.stretchL, voice.stretchR);
-		voice.stretchOrigin = nominal;
-		voice.stretchFrame = hop;
-		voice.stretchHop = hop;
-		voice.stretchHasPrev = 1;
-		voice.stretchAge = 0;
-		voice.analysis = nominal + (double)hop * (double)speedAbs * dir;
-	}
-	int age = voice.stretchAge;
-	if (age < 0)
-		age = 0;
-	if (age >= hop)
-		age = hop - 1;
-	voice.readPos = voice.stretchOrigin + (double)age * (double)speedAbs * dir;
-	voice.readValid = 1;
-	voice.stretchAge++;
-	outL = voice.stretchL[age] * voice.level;
-	outR = voice.stretchR[age] * voice.level;
+	l = h0 * smL[0] + h1 * smL[1] + h2 * smL[2] + h3 * smL[3];
+	r = h0 * smR[0] + h1 * smR[1] + h2 * smR[2] + h3 * smR[3];
 }
 
 // Pitch comes from a continuous CCRMA read. Duration stays with SPEED by
@@ -1140,12 +1075,6 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 		voice.stretchHasPrev = 0;
 		return;
 	}
-	// One-shot does not loop. A continuous pitch-rate read walks into the
-	// burst early and, once it passes the end, wraps around and plays it again.
-	if (render.loopFade <= 1) {
-		renderOneShotResample(voice, store, buffer, origin, length, render, outL, outR);
-		return;
-	}
 	// Spread the first fill so a chord does not prime every voice at once.
 	if (!voice.stretchHasPrev && voice.stretchWait < voice.stretchPhase) {
 		voice.stretchWait++;
@@ -1164,7 +1093,9 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 		float sl, sr;
 		double pos = voice.resampleCursor;
 		double ip = floor(pos);
-		if (voice.loopFadeN <= 1 && fabs(pos - ip) < 1e-9)
+		if (render.loopFade <= 1)
+			readClamp(store, buffer, origin, length, pos, sl, sr);
+		else if (voice.loopFadeN <= 1 && fabs(pos - ip) < 1e-9)
 			readAt(store, buffer, origin, length, (int)ip, sl, sr);
 		else
 			readLoop(voice, store, buffer, origin, length, pos, 0, forward, sl, sr);
@@ -1212,10 +1143,15 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 		voice.stretchHop = 0;
 	}
 	if (render.shiftOut->offset() == 0) {
+		int clampEnds = render.loopFade <= 1 ? 1 : 0;
+		double measureAt = voice.analysis;
+		if (clampEnds)
+			measureAt = floor(measureAt + 0.5);
 		if (render.periodCache) {
 			if (voice.stretchPhase == 0 && voice.stretchPeriodHold <= 0) {
-				*render.periodCache = sourcePeriodAt(voice, store, buffer, origin, length, voice.analysis, forward);
-				voice.stretchPeriodHold = 8192;
+				*render.periodCache = sourcePeriodAt(voice, store, buffer, origin, length, measureAt, forward, clampEnds);
+				double measured = *render.periodCache;
+				voice.stretchPeriodHold = (clampEnds && measured < 2.0) ? 32 : 8192;
 			}
 			else if (voice.stretchPhase == 0)
 				voice.stretchPeriodHold--;
@@ -1225,19 +1161,55 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 			}
 		}
 		else if (voice.stretchPeriodHold <= 0) {
-			voice.stretchPeriod = sourcePeriodAt(voice, store, buffer, origin, length, voice.analysis, forward);
+			voice.stretchPeriod = sourcePeriodAt(voice, store, buffer, origin, length, measureAt, forward, clampEnds);
 			voice.stretchHop = integerCycleSkip(voice.stretchPeriod);
-			voice.stretchPeriodHold = 8192;
+			voice.stretchPeriodHold = (clampEnds && voice.stretchPeriod < 2.0) ? 32 : 8192;
 		}
 		else
 			voice.stretchPeriodHold--;
 		int cycle = voice.stretchHop;
 		double drift = voice.resampleEmitted - voice.analysis;
-		if (cycle >= 2 && (drift >= (double)cycle || drift <= -(double)cycle)) {
+		float ahead = 0.f;
+		if (clampEnds) {
+			for (int k = 0; k < 8; k++) {
+				float sl, sr;
+				readClamp(store, buffer, origin, length, voice.analysis + (double)k * dir, sl, sr);
+				ahead += sl * sl + sr * sr;
+			}
+		}
+		bool hereSilent = clampEnds && ahead < 1e-8f;
+		if (hereSilent || (clampEnds && voice.stretchPeriod < 2.0)) {
+			// Silence, or no stable cycle yet. Keep the source cursor on the
+			// Speed position, on a whole sample so the filter keeps seeing the
+			// raw waveform. The filter is not reset; until the burst this
+			// stream is zeros either way.
+			voice.resampleCursor = floor(voice.analysis + 0.5);
+			voice.resampleEmitted = voice.analysis;
+		}
+		else if (cycle >= 2 && (drift >= (double)cycle || drift <= -(double)cycle)) {
 			double n = drift / (double)cycle;
 			n = n >= 0.0 ? floor(n) : ceil(n);
 			voice.resampleCursor -= n * (double)cycle * dir;
 			voice.resampleEmitted -= n * (double)cycle;
+		}
+		// One-shot: the Speed position is still inside the window, but the
+		// pitch read has reached the end. Repeat an exact cycle instead of
+		// the silence past the end, and do not wrap.
+		if (clampEnds && cycle >= 2 && dir > 0.0) {
+			int guard = 0;
+			while (voice.resampleCursor >= (double)length && voice.analysis < (double)length && guard < 8) {
+				voice.resampleCursor -= (double)cycle;
+				voice.resampleEmitted -= (double)cycle;
+				guard++;
+			}
+		}
+		else if (clampEnds && cycle >= 2 && dir < 0.0) {
+			int guard = 0;
+			while (voice.resampleCursor < 0.0 && voice.analysis >= 0.0 && guard < 8) {
+				voice.resampleCursor += (double)cycle;
+				voice.resampleEmitted += (double)cycle;
+				guard++;
+			}
 		}
 		int guardMax = 8 + (int)pitch;
 		if (guardMax > 64)
@@ -1264,19 +1236,26 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 	outR = r * voice.level;
 }
 
-static void readResampleAt(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, double pos, int forward, float& l, float& r) {
+static void readResampleAt(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, double pos, int forward, int clampEnds, float& l, float& r) {
 	double ip = floor(pos);
-	if (voice.loopFadeN <= 1 && fabs(pos - ip) < 1e-9)
+	if (clampEnds)
+		readClamp(store, buffer, origin, length, pos, l, r);
+	else if (voice.loopFadeN <= 1 && fabs(pos - ip) < 1e-9)
 		readAt(store, buffer, origin, length, (int)ip, l, r);
 	else
 		readLoop(voice, store, buffer, origin, length, pos, 0, forward, l, r);
 }
 
 static void refreshPeriod(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, int forward) {
+	int clampEnds = render.loopFade <= 1 ? 1 : 0;
+	double measureAt = voice.analysis;
+	if (clampEnds)
+		measureAt = floor(measureAt + 0.5);
 	if (render.periodCache) {
 		if (voice.stretchPhase == 0 && voice.stretchPeriodHold <= 0) {
-			*render.periodCache = sourcePeriodAt(voice, store, buffer, origin, length, voice.analysis, forward);
-			voice.stretchPeriodHold = 8192;
+			*render.periodCache = sourcePeriodAt(voice, store, buffer, origin, length, measureAt, forward, clampEnds);
+			double measured = *render.periodCache;
+			voice.stretchPeriodHold = (clampEnds && measured < 2.0) ? 32 : 8192;
 		}
 		else if (voice.stretchPhase == 0)
 			voice.stretchPeriodHold--;
@@ -1287,9 +1266,9 @@ static void refreshPeriod(SamplerVoice& voice, SamplerStore& store, int buffer, 
 		return;
 	}
 	if (voice.stretchPeriodHold <= 0) {
-		voice.stretchPeriod = sourcePeriodAt(voice, store, buffer, origin, length, voice.analysis, forward);
+		voice.stretchPeriod = sourcePeriodAt(voice, store, buffer, origin, length, measureAt, forward, clampEnds);
 		voice.stretchHop = integerCycleSkip(voice.stretchPeriod);
-		voice.stretchPeriodHold = 8192;
+		voice.stretchPeriodHold = (clampEnds && voice.stretchPeriod < 2.0) ? 32 : 8192;
 	}
 	else
 		voice.stretchPeriodHold--;
@@ -1313,8 +1292,7 @@ void samplerVoiceRenderPair(SamplerVoice& a, SamplerVoice& b, SamplerStore& stor
 	float sb = rb.timeRate < 0.f ? -rb.timeRate : rb.timeRate;
 	bool same = fabsf(pa - pb) < 1e-4f && fabsf(sa - sb) < 1e-4f && ((ra.timeRate < 0.f) == (rb.timeRate < 0.f));
 	bool bypass = (pa > 0.001f && fabsf(pa - sa) < 1e-3f) || (pb > 0.001f && fabsf(pb - sb) < 1e-3f);
-	bool oneShot = ra.loopFade <= 1 || rb.loopFade <= 1;
-	if (!ra.simd4 || !same || bypass || oneShot || length < 2) {
+	if (!ra.simd4 || !same || bypass || length < 2) {
 		if (a.resampleLane != 0)
 			a.stretchHasPrev = 0;
 		if (b.resampleLane != 0)
@@ -1345,8 +1323,9 @@ void samplerVoiceRenderPair(SamplerVoice& a, SamplerVoice& b, SamplerStore& stor
 	}
 	auto pushBoth = [&]() {
 		float al, ar, bl, br;
-		readResampleAt(a, store, buffer, origin, length, a.resampleCursor, forward, al, ar);
-		readResampleAt(b, store, buffer, origin, length, b.resampleCursor, forward, bl, br);
+		int clampEnds = ra.loopFade <= 1 ? 1 : 0;
+		readResampleAt(a, store, buffer, origin, length, a.resampleCursor, forward, clampEnds, al, ar);
+		readResampleAt(b, store, buffer, origin, length, b.resampleCursor, forward, clampEnds, bl, br);
 		samplerSimd4Push(ra.simd4, al, ar, bl, br, rho);
 		a.resampleCursor += dir;
 		b.resampleCursor += dir;
@@ -1394,8 +1373,39 @@ void samplerVoiceRenderPair(SamplerVoice& a, SamplerVoice& b, SamplerStore& stor
 		refreshPeriod(a, store, buffer, origin, length, ra, forward);
 		b.stretchPeriod = a.stretchPeriod;
 		b.stretchHop = a.stretchHop;
-		foldCursor(a, dir);
-		foldCursor(b, dir);
+		float aheadA = 0.f;
+		if (ra.loopFade <= 1) {
+			for (int k = 0; k < 8; k++) {
+				float sl, sr;
+				readClamp(store, buffer, origin, length, a.analysis + (double)k * dir, sl, sr);
+				aheadA += sl * sl + sr * sr;
+			}
+		}
+		bool silentA = ra.loopFade <= 1 && aheadA < 1e-8f;
+		if (silentA || (ra.loopFade <= 1 && a.stretchPeriod < 2.0)) {
+			a.resampleCursor = floor(a.analysis + 0.5);
+			a.resampleEmitted = a.analysis;
+			b.resampleCursor = floor(b.analysis + 0.5);
+			b.resampleEmitted = b.analysis;
+		}
+		else {
+			foldCursor(a, dir);
+			foldCursor(b, dir);
+		}
+		if (ra.loopFade <= 1 && a.stretchHop >= 2 && dir > 0.0) {
+			int guard = 0;
+			while (a.resampleCursor >= (double)length && a.analysis < (double)length && guard < 8) {
+				a.resampleCursor -= (double)a.stretchHop;
+				a.resampleEmitted -= (double)a.stretchHop;
+				guard++;
+			}
+			guard = 0;
+			while (b.resampleCursor >= (double)length && b.analysis < (double)length && guard < 8) {
+				b.resampleCursor -= (double)b.stretchHop;
+				b.resampleEmitted -= (double)b.stretchHop;
+				guard++;
+			}
+		}
 		int guardMax = 8 + (int)pitch;
 		if (guardMax > 64)
 			guardMax = 64;

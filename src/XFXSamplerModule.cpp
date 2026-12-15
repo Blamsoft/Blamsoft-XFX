@@ -5228,7 +5228,7 @@ int samplerCheckAll(const char* pluginDir) {
 			}
 			cr->store.setLength(0, totalN);
 			cr->store.active = 0;
-			auto playBurst = [&](int mode, int engine, float semis, float speed, int& bursts, int& onset, int& dur) {
+			auto playBurst = [&](int mode, int engine, float semis, float speed, int& bursts, int& onset, int& dur, std::vector<float>* rec) {
 				cr->resetTransport();
 				for (int c = 0; c < kSamplerVoices; c++)
 					cr->voices[c].reset();
@@ -5256,9 +5256,13 @@ int samplerCheckAll(const char* pluginDir) {
 				int firstOn = -1;
 				int firstEnd = -1;
 				int runOn = -1;
+				if (rec)
+					rec->assign((size_t)renderN, 0.f);
 				for (int i = 0; i < renderN; i++) {
 					cr->process(pargs);
 					float v = cr->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+					if (rec)
+						(*rec)[(size_t)i] = v;
 					bool hot = std::fabs(v) > thresh;
 					if (hot) {
 						if (!inBurst) {
@@ -5289,7 +5293,7 @@ int samplerCheckAll(const char* pluginDir) {
 			int offDur[2];
 			for (int si = 0; si < 2; si++) {
 				int bursts = 0, onset = 0, dur = 0;
-				playBurst(0, 0, 0.f, shotSpeeds[si], bursts, onset, dur);
+				playBurst(0, 0, 0.f, shotSpeeds[si], bursts, onset, dur, NULL);
 				offOnset[si] = onset;
 				offDur[si] = dur;
 				std::printf("oneshot OFF speed %.2f  bursts %d onset %d dur %d\n", shotSpeeds[si], bursts, onset, dur);
@@ -5297,26 +5301,167 @@ int samplerCheckAll(const char* pluginDir) {
 			}
 			const float shotSt[] = {-24.f, -12.f, -7.f, 0.f, 5.f, 7.f, 12.f, 24.f};
 			const int shotModes[] = {0, 1};
+			const int fftN = 8192;
+			auto spectrum = [&](const std::vector<float>& y, int start, std::vector<double>& mag) {
+				mag.assign((size_t)fftN, 0.0);
+				std::vector<double> re((size_t)fftN), im((size_t)fftN);
+				for (int i = 0; i < fftN; i++) {
+					double p = ((double)i + 0.5) / (double)fftN;
+					double w = 0.35875 - 0.48829 * std::cos(2.0 * 3.141592653589793 * p) + 0.14128 * std::cos(4.0 * 3.141592653589793 * p) - 0.01168 * std::cos(6.0 * 3.141592653589793 * p);
+					int idx = start + i;
+					re[(size_t)i] = (idx >= 0 && idx < (int)y.size()) ? (double)y[(size_t)idx] * w : 0.0;
+					im[(size_t)i] = 0.0;
+				}
+				for (int i = 1, j = 0; i < fftN; i++) {
+					int bit = fftN >> 1;
+					for (; j & bit; bit >>= 1)
+						j ^= bit;
+					j ^= bit;
+					if (i < j) {
+						std::swap(re[(size_t)i], re[(size_t)j]);
+						std::swap(im[(size_t)i], im[(size_t)j]);
+					}
+				}
+				for (int len = 2; len <= fftN; len <<= 1) {
+					double ang = -2.0 * 3.141592653589793 / (double)len;
+					double wRe = std::cos(ang);
+					double wIm = std::sin(ang);
+					for (int i = 0; i < fftN; i += len) {
+						double cRe = 1.0, cIm = 0.0;
+						for (int k = 0; k < len / 2; k++) {
+							int a = i + k;
+							int b = a + len / 2;
+							double tRe = cRe * re[(size_t)b] - cIm * im[(size_t)b];
+							double tIm = cRe * im[(size_t)b] + cIm * re[(size_t)b];
+							re[(size_t)b] = re[(size_t)a] - tRe;
+							im[(size_t)b] = im[(size_t)a] - tIm;
+							re[(size_t)a] += tRe;
+							im[(size_t)a] += tIm;
+							double nRe = cRe * wRe - cIm * wIm;
+							cIm = cRe * wIm + cIm * wRe;
+							cRe = nRe;
+						}
+					}
+				}
+				for (int i = 0; i < fftN; i++)
+					mag[(size_t)i] = std::sqrt(re[(size_t)i] * re[(size_t)i] + im[(size_t)i] * im[(size_t)i]);
+			};
+			auto toneOf = [&](const std::vector<float>& y, int onset, int dur, float& hz, float& spurDb, float& spurHz, float& spur2Hz, float& spur2Db) {
+				hz = 0.f;
+				spurDb = 0.f;
+				spurHz = 0.f;
+				spur2Hz = 0.f;
+				spur2Db = -200.f;
+				if (dur < fftN + 64)
+					return;
+				int start = onset + (dur - fftN) / 2;
+				std::vector<double> mag;
+				spectrum(y, start, mag);
+				int peak = 1;
+				for (int i = 2; i < fftN / 2; i++) {
+					if (mag[(size_t)i] > mag[(size_t)peak])
+						peak = i;
+				}
+				double denom = mag[(size_t)(peak - 1)] - 2.0 * mag[(size_t)peak] + mag[(size_t)(peak + 1)];
+				double delta = 0.0;
+				if (std::fabs(denom) > 1e-18)
+					delta = 0.5 * (mag[(size_t)(peak - 1)] - mag[(size_t)(peak + 1)]) / denom;
+				if (delta > 0.5)
+					delta = 0.5;
+				if (delta < -0.5)
+					delta = -0.5;
+				hz = (float)((peak + delta) * (double)sr / (double)fftN);
+				double fund = mag[(size_t)peak];
+				double binHz = (double)sr / (double)fftN;
+				double worst = 0.0;
+				double second = 0.0;
+				int worstBin = 0;
+				int secondBin = 0;
+				for (int i = 2; i < fftN / 2 - 1; i++) {
+					if (mag[(size_t)i] < mag[(size_t)(i - 1)] || mag[(size_t)i] < mag[(size_t)(i + 1)])
+						continue;
+					double f = (double)i * binHz;
+					if (f < 20.0 || f > 20000.0)
+						continue;
+					bool harmonic = false;
+					for (int h = 1; h < 64; h++) {
+						double hf = (double)h * (double)hz;
+						if (hf - 12.0 * binHz > 20000.0)
+							break;
+						if (std::fabs(f - hf) <= 8.0 * binHz)
+							harmonic = true;
+					}
+					if (!harmonic && mag[(size_t)i] > worst) {
+						second = worst;
+						secondBin = worstBin;
+						worst = mag[(size_t)i];
+						worstBin = i;
+					}
+					else if (!harmonic && mag[(size_t)i] > second) {
+						second = mag[(size_t)i];
+						secondBin = i;
+					}
+				}
+				spurHz = (float)(worstBin * binHz);
+				spur2Hz = (float)(secondBin * binHz);
+				spurDb = fund > 0.0 ? (float)(20.0 * std::log10(std::max(worst, 1e-18) / fund)) : 0.f;
+				spur2Db = fund > 0.0 ? (float)(20.0 * std::log10(std::max(second, 1e-18) / fund)) : 0.f;
+			};
+			float loopSpur[8][2];
+			for (int si = 0; si < 2; si++) {
+				for (int pi = 0; pi < 8; pi++) {
+					const int toneN = 48000;
+					for (int i = 0; i < toneN; i++) {
+						float s = 0.5f * std::sin(2.f * 3.14159265f * 440.f * (float)i / (float)sr);
+						cr->store.write(0, i, s, s);
+					}
+					cr->store.setLength(0, toneN);
+					std::vector<float> loopY;
+					int bursts = 0, onset = 0, dur = 0;
+					playBurst(2, 1, shotSt[pi], shotSpeeds[si], bursts, onset, dur, &loopY);
+					float hz = 0.f, spur = 0.f, spurHz = 0.f, spur2Hz = 0.f, spur2Db = 0.f;
+					toneOf(loopY, 4096, fftN + 128, hz, spur, spurHz, spur2Hz, spur2Db);
+					loopSpur[pi][si] = spur;
+				}
+			}
+			for (int i = 0; i < totalN; i++) {
+				float s = 0.f;
+				if (i >= silenceN)
+					s = 0.5f * std::sin(2.f * 3.14159265f * 440.f * (float)(i - silenceN) / (float)sr);
+				cr->store.write(0, i, s, s);
+			}
+			cr->store.setLength(0, totalN);
 			for (int mi = 0; mi < 2; mi++) {
 				for (int si = 0; si < 2; si++) {
 					for (int pi = 0; pi < 8; pi++) {
-				int bursts = 0, onset = 0, dur = 0;
-				playBurst(shotModes[mi], 1, shotSt[pi], shotSpeeds[si], bursts, onset, dur);
-				int dOn = onset - offOnset[si];
-				int dDur = dur - offDur[si];
-				if (dOn < 0)
-					dOn = -dOn;
-				if (dDur < 0)
-					dDur = -dDur;
-				std::printf("oneshot mode %d %+.0f st speed %.2f  bursts %d onset %d (%d from OFF) dur %d (%d from OFF)\n",
-					shotModes[mi], shotSt[pi], shotSpeeds[si], bursts, onset, onset - offOnset[si], dur, dur - offDur[si]);
-				char msg[140];
-				std::snprintf(msg, sizeof msg, "one-shot mode %d %+.0f st speed %.2f is a single burst", shotModes[mi], shotSt[pi], shotSpeeds[si]);
-				fails += samplerFail(bursts == 1, msg);
-				std::snprintf(msg, sizeof msg, "one-shot mode %d %+.0f st speed %.2f onset stays within the resampler latency of OFF", shotModes[mi], shotSt[pi], shotSpeeds[si]);
-				fails += samplerFail(dOn <= (int)(0.002f * sr), msg);
-				std::snprintf(msg, sizeof msg, "one-shot mode %d %+.0f st speed %.2f duration matches OFF within 2 ms", shotModes[mi], shotSt[pi], shotSpeeds[si]);
-				fails += samplerFail(dDur <= (int)(0.002f * sr), msg);
+						std::vector<float> y;
+						int bursts = 0, onset = 0, dur = 0;
+						playBurst(shotModes[mi], 1, shotSt[pi], shotSpeeds[si], bursts, onset, dur, &y);
+						int dOn = onset - offOnset[si];
+						int dDur = dur - offDur[si];
+						if (dOn < 0)
+							dOn = -dOn;
+						if (dDur < 0)
+							dDur = -dDur;
+						float expect = 440.f * std::pow(2.f, shotSt[pi] / 12.f);
+						float hz = 0.f, spur = 0.f, spurHz = 0.f, spur2Hz = 0.f, spur2Db = 0.f;
+						toneOf(y, onset, dur, hz, spur, spurHz, spur2Hz, spur2Db);
+						float cents = (hz > 1.f) ? (float)(1200.0 * std::log(hz / expect) / std::log(2.0)) : 999.f;
+						std::printf("oneshot mode %d %+.0f st speed %.2f  bursts %d onset %d (%d) dur %d (%d)  %.2f Hz %+.2f cents  spur %.1f dB at %.0f Hz  next %.1f at %.0f  loop %.1f dB\n",
+							shotModes[mi], shotSt[pi], shotSpeeds[si], bursts, onset, onset - offOnset[si], dur, dur - offDur[si], hz, cents, spur, spurHz, spur2Db, spur2Hz, loopSpur[pi][si]);
+						char msg[160];
+						std::snprintf(msg, sizeof msg, "one-shot mode %d %+.0f st speed %.2f is a single burst", shotModes[mi], shotSt[pi], shotSpeeds[si]);
+						fails += samplerFail(bursts == 1, msg);
+						std::snprintf(msg, sizeof msg, "one-shot mode %d %+.0f st speed %.2f onset stays within 2 ms of OFF", shotModes[mi], shotSt[pi], shotSpeeds[si]);
+						fails += samplerFail(dOn <= (int)(0.002f * sr), msg);
+						std::snprintf(msg, sizeof msg, "one-shot mode %d %+.0f st speed %.2f duration matches OFF within 2 ms", shotModes[mi], shotSt[pi], shotSpeeds[si]);
+						fails += samplerFail(dDur <= (int)(0.002f * sr), msg);
+						std::snprintf(msg, sizeof msg, "one-shot mode %d %+.0f st speed %.2f pitch within 5 cents", shotModes[mi], shotSt[pi], shotSpeeds[si]);
+						fails += samplerFail(std::fabs(cents) <= 5.f, msg);
+						std::snprintf(msg, sizeof msg, "one-shot mode %d %+.0f st speed %.2f spur under -60 dB", shotModes[mi], shotSt[pi], shotSpeeds[si]);
+						fails += samplerFail(spur <= -60.f, msg);
+						std::snprintf(msg, sizeof msg, "one-shot mode %d %+.0f st speed %.2f spur at least as good as Loop", shotModes[mi], shotSt[pi], shotSpeeds[si]);
+						fails += samplerFail(spur <= loopSpur[pi][si] + 3.f, msg);
 					}
 				}
 			}
