@@ -258,13 +258,19 @@ struct SamplerPcm {
 	}
 };
 
-// Record and overdub keep one overwritten span. Crop keeps the discarded
-// head and tail. Load keeps the previous buffer. Swap keeps the index.
+// Record and overdub keep one overwritten span. Crop and divide keep the
+// discarded head and tail. Multiply and insert keep only the added frames.
+// Load keeps the previous buffer and the loaded audio. Swap keeps the index.
+// Clear keeps each buffer that was wiped.
 static const int kHistRecord = 1;
 static const int kHistOverdub = 2;
 static const int kHistLoad = 3;
 static const int kHistCrop = 4;
 static const int kHistSwap = 5;
+static const int kHistMultiply = 6;
+static const int kHistInsert = 7;
+static const int kHistDivide = 8;
+static const int kHistClear = 9;
 static const size_t kSamplerHistCap = 256u * 1024u * 1024u;
 
 struct XFXSamplerModule;
@@ -506,6 +512,8 @@ struct XFXSamplerModule : Module {
 	HistSlot hist[kSamplerHistSlots];
 	int recHist;
 	int odubHist;
+	int multHist;
+	int insHist;
 	std::atomic<int> histSuppress;
 	int histAlive;
 	size_t histBytes;
@@ -640,6 +648,8 @@ struct XFXSamplerModule : Module {
 		histBytes = 0;
 		recHist = -1;
 		odubHist = -1;
+		multHist = -1;
+		insHist = -1;
 		statusCode.store(0);
 		armedSaveBuffer = 0;
 		armedSaveChars[0] = 0;
@@ -942,7 +952,11 @@ struct XFXSamplerModule : Module {
 		s.cropStart = 0;
 		s.cropKeep = 0;
 		s.cropFade = 0;
-		if (buffer < 0)
+		if (kind == kHistClear) {
+			s.buffer = -1;
+			s.touch = 3;
+		}
+		else if (buffer < 0)
 			s.touch = 0;
 		else
 			s.touch = 1 << buffer;
@@ -956,6 +970,10 @@ struct XFXSamplerModule : Module {
 				store.holdBuffer(s.before[b], s.originBefore[b], s.mapBefore[b], b);
 				s.oldFrames = s.before[b].frames;
 			}
+		}
+		if (kind == kHistClear) {
+			s.oldFrames = s.before[0].frames;
+			s.newFrames = s.before[1].frames;
 		}
 		return slot;
 	}
@@ -979,7 +997,7 @@ struct XFXSamplerModule : Module {
 			return;
 		HistSlot& s = hist[slot];
 		s.activeAfter = store.active;
-		if (s.buffer >= 0 && s.buffer <= 1)
+		if (s.kind != kHistClear && s.buffer >= 0 && s.buffer <= 1)
 			s.newFrames = store.length(s.buffer);
 		for (int b = 0; b < 2; b++) {
 			if (s.touch & (1 << b))
@@ -1000,7 +1018,9 @@ struct XFXSamplerModule : Module {
 	void abortOpenEdits() {
 		historyAbort(recHist);
 		historyAbort(odubHist);
-		recHist = odubHist = -1;
+		historyAbort(multHist);
+		historyAbort(insHist);
+		recHist = odubHist = multHist = insHist = -1;
 	}
 
 	void detachAction(SamplerEditAction* action) {
@@ -1082,10 +1102,15 @@ struct XFXSamplerModule : Module {
 			action->cropKeep = s.cropKeep;
 			action->cropFade = s.cropFade;
 			bool keep = true;
-			if (s.kind == kHistSwap)
+			if (s.kind == kHistClear) {
+				samplerEncodeSpan(store, s.before[0], s.originBefore[0], s.mapBefore[0], 0, s.oldFrames, action->beforePcm);
+				samplerEncodeSpan(store, s.before[1], s.originBefore[1], s.mapBefore[1], 0, s.newFrames, action->afterPcm);
+				keep = s.oldFrames > 0 || s.newFrames > 0;
+			}
+			else if (s.kind == kHistSwap)
 				keep = s.activeBefore != s.activeAfter;
 			else if (b >= 0 && b <= 1 && (s.touch & (1 << b))) {
-				if (s.kind == kHistCrop) {
+				if (s.kind == kHistCrop || s.kind == kHistDivide) {
 					int headEnd = s.cropStart + s.cropFade;
 					int tailStart = s.cropStart + s.cropKeep - s.cropFade;
 					if (headEnd < 0)
@@ -1098,10 +1123,20 @@ struct XFXSamplerModule : Module {
 				}
 				else if (s.kind == kHistLoad) {
 					samplerEncodeSpan(store, s.before[b], s.originBefore[b], s.mapBefore[b], 0, s.oldFrames, action->beforePcm);
+					samplerEncodeSpan(store, s.after[b], s.originAfter[b], s.mapAfter[b], 0, s.newFrames, action->afterPcm);
 					action->loadPath = pathChars[b];
-					if (action->loadPath.empty())
-						samplerEncodeSpan(store, s.after[b], s.originAfter[b], s.mapAfter[b], 0, s.newFrames, action->afterPcm);
 					keep = true;
+				}
+				else if (s.kind == kHistMultiply) {
+					samplerEncodeSpan(store, s.after[b], s.originAfter[b], s.mapAfter[b], s.oldFrames, s.newFrames, action->afterPcm);
+					keep = s.newFrames > s.oldFrames;
+				}
+				else if (s.kind == kHistInsert) {
+					int added = s.newFrames - s.oldFrames;
+					if (added < 0)
+						added = 0;
+					samplerEncodeSpan(store, s.after[b], s.originAfter[b], s.mapAfter[b], s.rangeLo, s.rangeLo + added, action->afterPcm);
+					keep = added > 0;
 				}
 				else if (s.cleared) {
 					samplerEncodeSpan(store, s.before[b], s.originBefore[b], s.mapBefore[b], 0, s.oldFrames, action->beforePcm);
@@ -1160,7 +1195,11 @@ struct XFXSamplerModule : Module {
 	}
 
 	void onReset(const ResetEvent& e) override {
+		bool hadAudio = store.length(0) > 0 || store.length(1) > 0;
 		abortOpenEdits();
+		int slot = -1;
+		if (hadAudio)
+			slot = historyOpen(-1, kHistClear, "XFX Sampler clear");
 		if (APP && APP->engine)
 			Module::onReset(e);
 		tab = 0;
@@ -1180,6 +1219,8 @@ struct XFXSamplerModule : Module {
 			voices[c].reset();
 		for (int i = 0; i < 8; i++)
 			params[FN_REC + i].setValue(0.f);
+		if (slot >= 0)
+			historyClose(slot);
 	}
 
 	json_t* dataToJson() override {
@@ -1221,6 +1262,10 @@ struct XFXSamplerModule : Module {
 			json_array_append_new(audio, one);
 		}
 		json_object_set_new(root, "audio", audio);
+		json_object_set_new(root, "active", json_integer(store.active));
+		json_object_set_new(root, "rev", json_integer(params[FN_REV].getValue() > 0.5f ? 1 : 0));
+		json_object_set_new(root, "mult", json_integer(params[FN_MULT].getValue() > 0.5f ? 1 : 0));
+		json_object_set_new(root, "ins", json_integer(params[FN_INS].getValue() > 0.5f ? 1 : 0));
 		return root;
 	}
 
@@ -1326,12 +1371,25 @@ struct XFXSamplerModule : Module {
 				jsonAudio |= 1 << b;
 			}
 		}
-		for (int i = 0; i < 8; i++)
-			params[FN_REC + i].setValue(0.f);
-		params[FN_MULT].setValue(0.f);
-		params[FN_INS].setValue(0.f);
+		params[FN_REC].setValue(0.f);
+		params[FN_PLAY].setValue(0.f);
+		params[FN_ODUB].setValue(0.f);
+		params[FN_SWAP].setValue(0.f);
 		params[FN_LOAD].setValue(0.f);
 		params[FN_CROP].setValue(0.f);
+		params[FN_UNDO].setValue(0.f);
+		json_t* rev = json_object_get(root, "rev");
+		if (rev)
+			params[FN_REV].setValue(json_integer_value(rev) ? 1.f : 0.f);
+		json_t* mult = json_object_get(root, "mult");
+		if (mult)
+			params[FN_MULT].setValue(json_integer_value(mult) ? 1.f : 0.f);
+		json_t* ins = json_object_get(root, "ins");
+		if (ins)
+			params[FN_INS].setValue(json_integer_value(ins) ? 1.f : 0.f);
+		json_t* act = json_object_get(root, "active");
+		if (act)
+			store.active = json_integer_value(act) ? 1 : 0;
 		monitorMix = 0.f;
 		recOn = 0;
 		playOn = 0;
@@ -1463,6 +1521,7 @@ struct XFXSamplerModule : Module {
 		if (len < 4)
 			return;
 		armSeam(32);
+		int slot = historyOpen(buffer, kHistDivide, "XFX Sampler divide");
 		int half = len / 2;
 		int head = (int)loopClock;
 		if (head < 0)
@@ -1470,6 +1529,12 @@ struct XFXSamplerModule : Module {
 		if (head >= len)
 			head = len - 1;
 		baseLen = 0;
+		if (slot >= 0) {
+			hist[slot].cropKeep = half;
+			hist[slot].cropFade = 0;
+			hist[slot].cropStart = head >= half ? half : 0;
+			hist[slot].oldFrames = len;
+		}
 		if (head >= half) {
 			store.setOrigin(buffer, store.origin[buffer] + half);
 			loopClock = (double)(head - half);
@@ -1477,6 +1542,8 @@ struct XFXSamplerModule : Module {
 				loopClock = 0.0;
 		}
 		store.setLength(buffer, half);
+		if (slot >= 0)
+			historyClose(slot);
 	}
 
 	void finishInsert() {
@@ -2002,6 +2069,9 @@ struct XFXSamplerModule : Module {
 
 		bool mult = params[FN_MULT].getValue() > 0.5f;
 		if (mult && !multOn && len >= 2) {
+			if (multHist >= 0)
+				historyAbort(multHist);
+			multHist = historyOpen(store.active, kHistMultiply, "XFX Sampler multiply");
 			baseLen = len;
 			multPos = len;
 			armSeam(32);
@@ -2009,6 +2079,10 @@ struct XFXSamplerModule : Module {
 		if (mult && (baseLen < 2 || baseLen > len)) {
 			baseLen = len;
 			multPos = len;
+		}
+		if (multHist >= 0 && !mult) {
+			historyClose(multHist);
+			multHist = -1;
 		}
 		multOn = mult ? 1 : 0;
 		if (mult && baseLen >= 2 && multPos < cap) {
@@ -2022,6 +2096,9 @@ struct XFXSamplerModule : Module {
 
 		bool ins = params[FN_INS].getValue() > 0.5f;
 		if (ins && !insOn && len >= 2) {
+			if (insHist >= 0)
+				historyAbort(insHist);
+			insHist = historyOpen(store.active, kHistInsert, "XFX Sampler insert");
 			insertAt = (int)loopClock;
 			if (insertAt < 0)
 				insertAt = 0;
@@ -2034,8 +2111,18 @@ struct XFXSamplerModule : Module {
 			if (store.write(store.active, insertBase + insertAdded, L, R))
 				insertAdded++;
 		}
-		if (!ins && insOn)
-			finishInsert();
+		if (!ins && insOn) {
+			if (insertAdded < 1)
+				historyAbort(insHist);
+			else {
+				finishInsert();
+				if (insHist >= 0) {
+					hist[insHist].rangeLo = insertAt;
+					historyClose(insHist);
+				}
+			}
+			insHist = -1;
+		}
 		insOn = ins ? 1 : 0;
 
 		if (requestDivide)
@@ -2895,21 +2982,26 @@ void SamplerEditAction::applyTo(XFXSamplerModule* module, bool oldState) {
 		module->store.active = oldState ? activeBefore : activeAfter;
 		return;
 	}
-	int b = buffer;
-	if (b < 0 || b > 1)
-		return;
-	if (kind == kHistLoad && !oldState && !loadPath.empty()) {
-		std::vector<float> left;
-		std::vector<float> right;
-		int rate = module->sampleRateHeld > 0 ? module->sampleRateHeld : 48000;
-		int cap = module->recordCap((float)rate);
-		if (samplerDecodeWav(loadPath.c_str(), rate, cap, left, right)) {
-			module->setPathChars(b, loadPath);
-			module->queueQuietSamples(b, left, right);
+	if (kind == kHistClear) {
+		if (oldState) {
+			std::vector<float> left, right;
+			samplerDecodePcm(beforePcm, left, right);
+			module->queueQuietSamples(0, left, right);
+			samplerDecodePcm(afterPcm, left, right);
+			module->queueQuietSamples(1, left, right);
+		}
+		else {
+			std::vector<float> empty;
+			module->queueQuietSamples(0, empty, empty);
+			module->queueQuietSamples(1, empty, empty);
 		}
 		return;
 	}
-	if (kind == kHistCrop && !oldState) {
+	int b = buffer;
+	if (b < 0 || b > 1)
+		return;
+	if (kind == kHistCrop || kind == kHistDivide) {
+		if (!oldState) {
 		std::vector<float> curL, curR, left, right;
 		samplerReadBuffer(module, b, curL, curR);
 		int start = cropStart;
@@ -2936,8 +3028,7 @@ void SamplerEditAction::applyTo(XFXSamplerModule* module, bool oldState) {
 		}
 		module->queueQuietSamples(b, left, right);
 		return;
-	}
-	if (kind == kHistCrop && oldState) {
+		}
 		std::vector<float> curL, curR, headL, headR, tailL, tailR;
 		samplerReadBuffer(module, b, curL, curR);
 		samplerDecodePcm(cropHead, headL, headR);
@@ -2971,12 +3062,70 @@ void SamplerEditAction::applyTo(XFXSamplerModule* module, bool oldState) {
 		module->queueQuietSamples(b, left, right);
 		return;
 	}
+	if (kind == kHistInsert) {
+		std::vector<float> curL, curR, addL, addR, left, right;
+		samplerReadBuffer(module, b, curL, curR);
+		samplerDecodePcm(afterPcm, addL, addR);
+		int at = rangeLo;
+		if (at < 0)
+			at = 0;
+		if (oldState) {
+			int cut1 = at + (int)addL.size();
+			if (at > (int)curL.size())
+				at = (int)curL.size();
+			if (cut1 > (int)curL.size())
+				cut1 = (int)curL.size();
+			left.insert(left.end(), curL.begin(), curL.begin() + at);
+			left.insert(left.end(), curL.begin() + cut1, curL.end());
+			right.insert(right.end(), curR.begin(), curR.begin() + at);
+			right.insert(right.end(), curR.begin() + cut1, curR.end());
+		}
+		else {
+			if (at > (int)curL.size())
+				at = (int)curL.size();
+			left.insert(left.end(), curL.begin(), curL.begin() + at);
+			left.insert(left.end(), addL.begin(), addL.end());
+			left.insert(left.end(), curL.begin() + at, curL.end());
+			right.insert(right.end(), curR.begin(), curR.begin() + at);
+			right.insert(right.end(), addR.begin(), addR.end());
+			right.insert(right.end(), curR.begin() + at, curR.end());
+		}
+		module->queueQuietSamples(b, left, right);
+		return;
+	}
+	if (kind == kHistMultiply) {
+		std::vector<float> curL, curR, addL, addR;
+		samplerReadBuffer(module, b, curL, curR);
+		samplerDecodePcm(afterPcm, addL, addR);
+		if (oldState) {
+			if ((int)curL.size() > oldLen) {
+				curL.resize((size_t)oldLen);
+				curR.resize((size_t)oldLen);
+			}
+		}
+		else {
+			if ((int)curL.size() < oldLen) {
+				curL.resize((size_t)oldLen, 0.f);
+				curR.resize((size_t)oldLen, 0.f);
+			}
+			else {
+				curL.resize((size_t)oldLen);
+				curR.resize((size_t)oldLen);
+			}
+			curL.insert(curL.end(), addL.begin(), addL.end());
+			curR.insert(curR.end(), addR.begin(), addR.end());
+		}
+		module->queueQuietSamples(b, curL, curR);
+		return;
+	}
 	const SamplerPcm& pcm = oldState ? beforePcm : afterPcm;
 	if (cleared || kind == kHistLoad) {
 		std::vector<float> left, right;
 		samplerDecodePcm(pcm, left, right);
 		if (kind == kHistLoad && oldState)
 			module->setPathChars(b, "");
+		else if (kind == kHistLoad && !loadPath.empty())
+			module->setPathChars(b, loadPath);
 		module->queueQuietSamples(b, left, right);
 		return;
 	}
@@ -4592,7 +4741,21 @@ int samplerCheckAll(const char* pluginDir) {
 		edit->params[XFXSamplerModule::FN_INS].setValue(0.f);
 		edit->process(pargs);
 		edit->drainHistory();
-		fails += samplerFail(edit->takeParked() == 0, "insert does not push a Rack history action");
+		SamplerEditAction* insAct = edit->takeParked();
+		int insBytes = insAct ? insAct->pcmBytes() : 0;
+		std::printf("insert history stores %d bytes of 16-bit PCM\n", insBytes);
+		fails += samplerFail(insAct && insAct->name == "XFX Sampler insert", "insert pushes one history action");
+		fails += samplerFail(insBytes == 4 * 4, "insert stores only the spliced frames");
+		if (insAct) {
+			int withInsert = edit->store.length(0);
+			insAct->applyTo(edit, true);
+			edit->process(pargs);
+			fails += samplerFail(edit->store.length(0) == 4000, "undo of insert removes the splice");
+			insAct->applyTo(edit, false);
+			edit->process(pargs);
+			fails += samplerFail(edit->store.length(0) == withInsert, "redo of insert puts the splice back");
+			delete insAct;
+		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(25));
 		edit->params[XFXSamplerModule::FN_REC].setValue(1.f);
 		edit->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(2.5f, 0);
@@ -4877,7 +5040,7 @@ int samplerCheckAll(const char* pluginDir) {
 		json_t* old = json_object();
 		fresh->dataFromJson(old);
 		fails += samplerFail(fresh->params[XFXSamplerModule::PLAY_MODE].getValue() < 0.5f, "loading does not force loop mode");
-		fails += samplerFail(fresh->params[XFXSamplerModule::FN_MULT].getValue() < 0.5f, "multiply is cleared on load");
+		fails += samplerFail(fresh->params[XFXSamplerModule::FN_MULT].getValue() > 0.5f, "a patch without a multiply key leaves the latch alone");
 		json_decref(old);
 		json_t* saved = fresh->dataToJson();
 		json_t* ver = json_object_get(saved, "version");
@@ -5333,17 +5496,18 @@ int samplerCheckAll(const char* pluginDir) {
 		int loadBytes = loadAct ? loadAct->pcmBytes() : 0;
 		std::printf("load history stores %d bytes of 16-bit PCM\n", loadBytes);
 		fails += samplerFail(loadCount == 1, "a file load pushes exactly one history action");
-		fails += samplerFail(loadAct && loadBytes == 4 * 4, "load stores the previous buffer and not a second copy");
+		fails += samplerFail(loadAct && loadBytes == 4 * 4 + 8 * 4, "load stores the previous buffer and the loaded audio");
 		if (loadAct) {
 			loadAct->applyTo(load, true);
 			load->process(pargs);
 			float s = 0.f, sr = 0.f;
 			load->store.read(0, 0, s, sr);
 			fails += samplerFail(load->store.length(0) == 4 && std::fabs(s - 0.2f) < 1e-3f, "undo of load restores the previous buffer");
+			std::remove("/tmp/xfx-sampler-hist-load.wav");
 			loadAct->applyTo(load, false);
 			load->process(pargs);
 			load->store.read(0, 0, s, sr);
-			fails += samplerFail(load->store.length(0) == 8 && std::fabs(s - 0.4f) < 1e-3f, "redo of load reads the file again");
+			fails += samplerFail(load->store.length(0) == 8 && std::fabs(s - 0.4f) < 1e-3f, "redo of load restores the audio without the file");
 			delete loadAct;
 		}
 		load->store.write(1, 0, -0.7f, -0.7f);
@@ -5361,6 +5525,101 @@ int samplerCheckAll(const char* pluginDir) {
 		}
 		delete load;
 		delete rec;
+	}
+	{
+		XFXSamplerModule* edit = new XFXSamplerModule;
+		edit->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		for (int i = 0; i < 8; i++)
+			edit->store.write(0, i, 0.3f, 0.f);
+		edit->params[XFXSamplerModule::FN_MULT].setValue(1.f);
+		edit->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+		edit->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(0.f, 0);
+		edit->params[XFXSamplerModule::LOOP_FEEDBACK].setValue(1.f);
+		for (int i = 0; i < 3; i++)
+			edit->process(pargs);
+		edit->params[XFXSamplerModule::FN_MULT].setValue(0.f);
+		edit->process(pargs);
+		edit->drainHistory();
+		SamplerEditAction* multAct = edit->takeParked();
+		int multBytes = multAct ? multAct->pcmBytes() : 0;
+		std::printf("multiply history stores %d bytes of 16-bit PCM\n", multBytes);
+		fails += samplerFail(multAct && multAct->name == "XFX Sampler multiply", "multiply pushes one history action");
+		fails += samplerFail(multBytes == 3 * 4, "multiply stores only the appended frames");
+		if (multAct) {
+			multAct->applyTo(edit, true);
+			edit->process(pargs);
+			float s = 0.f, sr = 0.f;
+			edit->store.read(0, 0, s, sr);
+			fails += samplerFail(edit->store.length(0) == 8 && std::fabs(s - 0.3f) < 1e-3f, "undo of multiply drops the appended frames");
+			multAct->applyTo(edit, false);
+			edit->process(pargs);
+			fails += samplerFail(edit->store.length(0) == 11, "redo of multiply appends those frames again");
+			delete multAct;
+		}
+		edit->store.setLength(0, 0);
+		for (int i = 0; i < 8; i++)
+			edit->store.write(0, i, 0.1f * (float)(i + 1), 0.f);
+		edit->loopClock = 0.0;
+		edit->requestDivide = 1;
+		edit->process(pargs);
+		edit->drainHistory();
+		SamplerEditAction* divAct = edit->takeParked();
+		int divBytes = divAct ? divAct->pcmBytes() : 0;
+		std::printf("divide history stores %d bytes of 16-bit PCM\n", divBytes);
+		fails += samplerFail(divAct && divAct->name == "XFX Sampler divide", "divide pushes one history action");
+		fails += samplerFail(edit->store.length(0) == 4, "divide keeps half the loop");
+		fails += samplerFail(divBytes == 4 * 4, "divide stores only the discarded half");
+		if (divAct) {
+			divAct->applyTo(edit, true);
+			edit->process(pargs);
+			float s = 0.f, sr = 0.f;
+			edit->store.read(0, 6, s, sr);
+			fails += samplerFail(edit->store.length(0) == 8 && std::fabs(s - 0.7f) < 1e-3f, "undo of divide restores the discarded half");
+			divAct->applyTo(edit, false);
+			edit->process(pargs);
+			fails += samplerFail(edit->store.length(0) == 4, "redo of divide keeps half again");
+			delete divAct;
+		}
+		for (int i = 0; i < 6; i++)
+			edit->store.write(0, i, 0.6f, 0.f);
+		for (int i = 0; i < 2; i++)
+			edit->store.write(1, i, 0.1f, 0.f);
+		edit->onReset({});
+		edit->drainHistory();
+		SamplerEditAction* clearAct = edit->takeParked();
+		int clearBytes = clearAct ? clearAct->pcmBytes() : 0;
+		std::printf("clear history stores %d bytes of 16-bit PCM\n", clearBytes);
+		fails += samplerFail(clearAct && clearAct->name == "XFX Sampler clear", "clear pushes one history action");
+		fails += samplerFail(clearBytes == 6 * 4 + 2 * 4, "clear stores both buffers that were wiped");
+		fails += samplerFail(edit->store.length(0) == 0 && edit->store.length(1) == 0, "reset clears both buffers");
+		if (clearAct) {
+			clearAct->applyTo(edit, true);
+			edit->process(pargs);
+			float s = 0.f, sr = 0.f;
+			edit->store.read(0, 0, s, sr);
+			fails += samplerFail(edit->store.length(0) == 6 && std::fabs(s - 0.6f) < 1e-3f && edit->store.length(1) == 2, "undo of clear restores both buffers");
+			clearAct->applyTo(edit, false);
+			edit->process(pargs);
+			fails += samplerFail(edit->store.length(0) == 0 && edit->store.length(1) == 0, "redo of clear wipes both buffers");
+			delete clearAct;
+		}
+		edit->store.active = 1;
+		edit->params[XFXSamplerModule::FN_REV].setValue(1.f);
+		edit->params[XFXSamplerModule::FN_MULT].setValue(1.f);
+		edit->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		edit->params[XFXSamplerModule::FN_REC].setValue(1.f);
+		json_t* saved = edit->dataToJson();
+		XFXSamplerModule* back = new XFXSamplerModule;
+		back->params[XFXSamplerModule::FN_REV].setValue(0.f);
+		back->dataFromJson(saved);
+		json_decref(saved);
+		fails += samplerFail(back->store.active == 1, "the patch restores the active buffer");
+		fails += samplerFail(back->params[XFXSamplerModule::FN_REV].getValue() > 0.5f, "the patch restores the reverse latch");
+		fails += samplerFail(back->params[XFXSamplerModule::FN_MULT].getValue() > 0.5f, "the patch restores multiply");
+		fails += samplerFail(back->params[XFXSamplerModule::FN_PLAY].getValue() < 0.5f, "play stays off when a patch loads");
+		fails += samplerFail(back->params[XFXSamplerModule::FN_REC].getValue() < 0.5f, "record stays off when a patch loads");
+		delete back;
+		delete edit;
 	}
 	{
 		XFXSamplerModule* rt = new XFXSamplerModule;
