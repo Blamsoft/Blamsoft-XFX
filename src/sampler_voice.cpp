@@ -1047,6 +1047,53 @@ static void readClamp(SamplerStore& store, int buffer, int origin, int length, d
 	r = h0 * smR[0] + h1 * smR[1] + h2 * smR[2] + h3 * smR[3];
 }
 
+// Energy of the next few reads. Exact silence is 0; a tone zero-crossing is not.
+static float clampEnergy(SamplerStore& store, int buffer, int origin, int length, double pos, double dir) {
+	float e = 0.f;
+	for (int k = 0; k < 8; k++) {
+		float l, r;
+		readClamp(store, buffer, origin, length, pos + (double)k * dir, l, r);
+		e += l * l + r * r;
+	}
+	return e;
+}
+
+// The integer hop keeps the steady tone on the same grid as Loop. That hop is
+// longer than the 2 ms timing window, so once the pitch read steps into the
+// silence after the tone it has to come back by single periods. A fractional
+// period lands on the same phase through the cubic reader.
+static void pullOntoSound(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, double dir, float timelineEnergy) {
+	if (!(voice.stretchPeriod >= 2.0) || timelineEnergy < 1e-8f)
+		return;
+	// The speed position has to be inside the tone. A window that only looks
+	// forward would see the tone while the read is still in the opening silence
+	// and the pull would skip the attack.
+	float at = 0.f;
+	for (int k = -4; k <= 3; k++) {
+		float l, r;
+		readClamp(store, buffer, origin, length, voice.analysis + (double)k * dir, l, r);
+		at += l * l + r * r;
+	}
+	if (at < 1e-8f)
+		return;
+	int guard = 0;
+	while (guard < 16) {
+		bool ahead = dir > 0.0 ? voice.resampleCursor > voice.analysis : voice.resampleCursor < voice.analysis;
+		if (!ahead)
+			break;
+		if (clampEnergy(store, buffer, origin, length, voice.resampleCursor, dir) >= 1e-8f)
+			break;
+		// Jump back only when that lands on the tone. Silence behind the cursor
+		// is the opening, and stepping back would move away from the attack.
+		double landed = voice.resampleCursor - voice.stretchPeriod * dir;
+		if (clampEnergy(store, buffer, origin, length, landed, dir) < 1e-8f)
+			break;
+		voice.resampleCursor = landed;
+		voice.resampleEmitted -= voice.stretchPeriod;
+		guard++;
+	}
+}
+
 // Pitch comes from a continuous CCRMA read. Duration stays with SPEED by
 // skipping or repeating a whole number of cycles of the sampled waveform.
 // That repeat is an integer sample count, so a short period is not spliced
@@ -1211,6 +1258,8 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 				guard++;
 			}
 		}
+		if (clampEnds)
+			pullOntoSound(voice, store, buffer, origin, length, dir, ahead);
 		int guardMax = 8 + (int)pitch;
 		if (guardMax > 64)
 			guardMax = 64;
@@ -1405,6 +1454,10 @@ void samplerVoiceRenderPair(SamplerVoice& a, SamplerVoice& b, SamplerStore& stor
 				b.resampleEmitted -= (double)b.stretchHop;
 				guard++;
 			}
+		}
+		if (ra.loopFade <= 1) {
+			pullOntoSound(a, store, buffer, origin, length, dir, aheadA);
+			pullOntoSound(b, store, buffer, origin, length, dir, aheadA);
 		}
 		int guardMax = 8 + (int)pitch;
 		if (guardMax > 64)

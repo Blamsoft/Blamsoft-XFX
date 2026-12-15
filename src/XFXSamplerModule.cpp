@@ -5465,6 +5465,127 @@ int samplerCheckAll(const char* pluginDir) {
 					}
 				}
 			}
+		// Padded buffer: silence, tone, silence. The tone is an integer-sample
+		// phase in double, stored as float. One-shot must stay on the Speed
+		// timeline and must not drop out where the pitch read meets that silence.
+		{
+			const int silenceN = (int)(0.2 * sr);
+			const int burstN = (int)(0.3 * sr);
+			const int totalN = sr * 2;
+			for (int i = 0; i < totalN; i++) {
+				float s = 0.f;
+				if (i >= silenceN && i < silenceN + burstN) {
+					double phase = (double)(i - silenceN) * 440.0 / (double)sr;
+					s = (float)(0.5 * std::sin(2.0 * 3.141592653589793 * phase));
+				}
+				cr->store.write(0, i, s, s);
+			}
+			cr->store.setLength(0, totalN);
+			cr->store.active = 0;
+			auto playPad = [&](int mode, int engine, float semis, float speed, std::vector<float>& rec) {
+				cr->resetTransport();
+				for (int c = 0; c < kSamplerVoices; c++)
+					cr->voices[c].reset();
+				cr->params[XFXSamplerModule::PLAY_MODE].setValue((float)mode);
+				cr->params[XFXSamplerModule::PLAY_ENGINE].setValue((float)engine);
+				cr->params[XFXSamplerModule::PLAY_PITCH].setValue(semis);
+				cr->params[XFXSamplerModule::PLAY_SPEED].setValue(speed);
+				cr->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+				cr->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+				cr->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+				cr->params[XFXSamplerModule::PLAY_START].setValue(0.f);
+				cr->params[XFXSamplerModule::PLAY_LENGTH].setValue(1.f);
+				cr->inputs[XFXSamplerModule::VOCT_INPUT].channels = 1;
+				cr->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(0.f, 0);
+				if (mode == 1) {
+					cr->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+					cr->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+				}
+				else
+					cr->inputs[XFXSamplerModule::GATE_INPUT].channels = 0;
+				cr->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+				rec.assign((size_t)totalN, 0.f);
+				for (int i = 0; i < totalN; i++) {
+					cr->process(pargs);
+					rec[(size_t)i] = cr->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+				}
+			};
+			auto burstsOf = [&](const std::vector<float>& y, float th, int& bursts, int& onset, int& dur) {
+				int gapLim = (int)(0.001f * sr);
+				int inb = 0, gap = 0, first = -1, last = -1, count = 0;
+				for (int i = 0; i < (int)y.size(); i++) {
+					bool hot = std::fabs(y[(size_t)i]) > th;
+					if (hot) {
+						if (!inb && (count == 0 || gap > gapLim))
+							count++;
+						inb = 1;
+						gap = 0;
+						if (first < 0)
+							first = i;
+						if (count == 1)
+							last = i;
+					}
+					else if (inb) {
+						gap++;
+						if (gap > gapLim)
+							inb = 0;
+					}
+				}
+				bursts = count;
+				onset = first < 0 ? 0 : first;
+				dur = (first < 0 || last < first) ? 0 : last - first + 1;
+			};
+			int padOn[2], padDur[2];
+			float padPeak[2];
+			for (int si = 0; si < 2; si++) {
+				std::vector<float> y;
+				playPad(0, 0, 0.f, shotSpeeds[si], y);
+				float peak = 0.f;
+				for (size_t i = 0; i < y.size(); i++)
+					peak = std::max(peak, std::fabs(y[i]));
+				int bursts = 0, onset = 0, dur = 0;
+				burstsOf(y, peak * std::pow(10.f, -40.f / 20.f), bursts, onset, dur);
+				padOn[si] = onset;
+				padDur[si] = dur;
+				padPeak[si] = peak;
+				std::printf("pad OFF speed %.2f bursts %d onset %d dur %d\n", shotSpeeds[si], bursts, onset, dur);
+				fails += samplerFail(bursts == 1, "padded one-shot OFF reference is a single burst");
+			}
+			for (int mi = 0; mi < 2; mi++) {
+				for (int si = 0; si < 2; si++) {
+					for (int pi = 0; pi < 8; pi++) {
+						std::vector<float> y;
+						playPad(shotModes[mi], 1, shotSt[pi], shotSpeeds[si], y);
+						float th = padPeak[si] * std::pow(10.f, -40.f / 20.f);
+						int bursts = 0, onset = 0, dur = 0;
+						burstsOf(y, th, bursts, onset, dur);
+						int dOn = onset - padOn[si];
+						int dDur = dur - padDur[si];
+						if (dOn < 0)
+							dOn = -dOn;
+						if (dDur < 0)
+							dDur = -dDur;
+						float hz = 0.f, spur = 0.f, spurHz = 0.f, spur2Hz = 0.f, spur2Db = 0.f;
+						toneOf(y, onset, dur, hz, spur, spurHz, spur2Hz, spur2Db);
+						float expect = 440.f * std::pow(2.f, shotSt[pi] / 12.f);
+						float cents = hz > 1.f ? (float)(1200.0 * std::log(hz / expect) / std::log(2.0)) : 999.f;
+						std::printf("pad mode %d %+.0f st speed %.2f bursts %d onset %d (%d) dur %d (%d) %.2f Hz %+.2f c spur %.1f dB at %.0f Hz\n",
+							shotModes[mi], shotSt[pi], shotSpeeds[si], bursts, onset, onset - padOn[si], dur, dur - padDur[si], hz, cents, spur, spurHz);
+						char msg[180];
+						std::snprintf(msg, sizeof msg, "padded one-shot mode %d %+.0f st speed %.2f is a single burst", shotModes[mi], shotSt[pi], shotSpeeds[si]);
+						fails += samplerFail(bursts == 1, msg);
+						std::snprintf(msg, sizeof msg, "padded one-shot mode %d %+.0f st speed %.2f onset within 2 ms of OFF", shotModes[mi], shotSt[pi], shotSpeeds[si]);
+						fails += samplerFail(dOn <= (int)(0.002f * sr), msg);
+						std::snprintf(msg, sizeof msg, "padded one-shot mode %d %+.0f st speed %.2f duration within 2 ms of OFF", shotModes[mi], shotSt[pi], shotSpeeds[si]);
+						fails += samplerFail(dDur <= (int)(0.002f * sr), msg);
+						std::snprintf(msg, sizeof msg, "padded one-shot mode %d %+.0f st speed %.2f pitch within 5 cents", shotModes[mi], shotSt[pi], shotSpeeds[si]);
+						fails += samplerFail(std::fabs(cents) <= 5.f, msg);
+						std::snprintf(msg, sizeof msg, "padded one-shot mode %d %+.0f st speed %.2f spur under -60 dB", shotModes[mi], shotSt[pi], shotSpeeds[si]);
+						fails += samplerFail(spur <= -60.f, msg);
+					}
+				}
+			}
+		}
 		}
 		delete cr;
 	}
