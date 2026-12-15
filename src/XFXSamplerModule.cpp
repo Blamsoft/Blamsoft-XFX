@@ -897,7 +897,7 @@ struct XFXSamplerModule : Module {
 	}
 
 	// Knob plus CV, clamped the same way the audio rate is, before the
-	// near-1 snap. The readout hides when this would print as 1.00x.
+	// near-1 snap. The waveform caption prints this, including 1.00x.
 	float effectiveSpeed() {
 		float speed = params[PLAY_SPEED].getValue() + cvOffset(PLAY_SPEED, 4.f);
 		if (speed > 8.f)
@@ -2377,11 +2377,13 @@ struct BankTab : Widget {
 
 static const char* kCellNames[] = {"REC", "PLAY", "ODUB", "LOAD", "CROP", "REV", "UNDO", "SWAP"};
 
-static bool samplerSpeedText(float speed, char* buf, int n) {
-	if (std::fabs(speed - 1.f) < 0.005f)
-		return false;
-	std::snprintf(buf, n, "%.2fx", speed);
-	return true;
+// Two decimals in the normal range ("1.00x", "0.82x", "-8.00x"). At 10x
+// and beyond, one decimal stays compact ("10.0x"). The audio clamp is ±8.
+static void samplerSpeedText(float speed, char* buf, int n) {
+	if (std::fabs(speed) >= 10.f)
+		std::snprintf(buf, n, "%.1fx", speed);
+	else
+		std::snprintf(buf, n, "%.2fx", speed);
 }
 
 struct LcdCell : ParamWidget {
@@ -2610,138 +2612,44 @@ struct WaveDisplay : Widget {
 				engine = 3;
 			static const char* kEngineLcd[] = {"OFF", "RESAMPLE", "STRETCH", "GRANULAR"};
 			int root = (int)(module->params[XFXSamplerModule::PLAY_ROOT].getValue() + 0.5f);
-			char right[32];
-			std::snprintf(right, sizeof(right), "%s  ROOT %s", module->store.active ? "B" : "A", samplerNoteName(root));
-			// The caption uses Rack's UI face. Segment14's "." is a middle bar and
-			// its "x" reads as a percent-like blob, so those two marks are not
-			// taken from that font.
+			char rootText[32];
+			std::snprintf(rootText, sizeof(rootText), "%s  ROOT %s", module->store.active ? "B" : "A", samplerNoteName(root));
+			char speedText[16];
+			samplerSpeedText(module->effectiveSpeed(), speedText, (int)sizeof speedText);
+			// Mode, engine, and speed share the amber caption. Root stays grey.
+			// All four use one face, size, and top edge, spaced by the ink widths.
 			std::shared_ptr<Font> uiFont;
 			if (APP && APP->window)
 				uiFont = APP->window->loadFont(asset::system("res/fonts/DejaVuSans.ttf"));
 			if (uiFont)
 				nvgFontFaceId(args.vg, uiFont->handle);
 			nvgFontSize(args.vg, 9.f);
-			nvgFillColor(args.vg, nvgRGB(0xff, 0xce, 0x3a));
 			nvgTextAlign(args.vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
-			nvgText(args.vg, 6.f, 1.f, modeName, NULL);
-			nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_TOP);
-			nvgText(args.vg, box.size.x * 0.5f, 1.f, kEngineLcd[engine], NULL);
-			char speedText[16];
-			bool showSpeed = samplerSpeedText(module->effectiveSpeed(), speedText, (int)sizeof speedText);
-			char head[8];
-			char tail[8];
-			head[0] = 0;
-			tail[0] = 0;
-			float badgeW = 0.f;
-			float badgeH = 14.f;
-			const float segPx = 8.f;
-			const float xPx = 11.f;
-			const float dotSize = 1.8f;
-			const float dotPad = 1.2f;
-			const float xGap = 1.6f;
-			const float padX = 3.5f;
-			std::shared_ptr<Font> segFont;
-			std::shared_ptr<Font> xFont;
-			if (showSpeed && APP && APP->window) {
-				segFont = APP->window->loadFont(asset::plugin(pluginInstance, "res/Segment14.ttf"));
-				xFont = APP->window->loadFont(asset::plugin(pluginInstance, "res/fonts/Barlow-ExtraBold.ttf"));
-				const char* dot = std::strchr(speedText, '.');
-				const char* ex = std::strrchr(speedText, 'x');
-				if (dot && ex && ex > dot) {
-					int n = (int)(dot - speedText);
-					if (n > 6)
-						n = 6;
-					std::memcpy(head, speedText, (size_t)n);
-					head[n] = 0;
-					int m = (int)(ex - (dot + 1));
-					if (m > 6)
-						m = 6;
-					std::memcpy(tail, dot + 1, (size_t)m);
-					tail[m] = 0;
-				}
-				float hb[4] = {0.f, 0.f, 0.f, 0.f};
-				float tb[4] = {0.f, 0.f, 0.f, 0.f};
-				float xb[4] = {0.f, 0.f, 0.f, 0.f};
-				nvgTextAlign(args.vg, NVG_ALIGN_LEFT | NVG_ALIGN_BASELINE);
-				if (segFont)
-					nvgFontFaceId(args.vg, segFont->handle);
-				nvgFontSize(args.vg, segPx);
-				if (head[0])
-					nvgTextBounds(args.vg, 0.f, 0.f, head, NULL, hb);
-				if (tail[0])
-					nvgTextBounds(args.vg, 0.f, 0.f, tail, NULL, tb);
-				if (xFont)
-					nvgFontFaceId(args.vg, xFont->handle);
-				nvgFontSize(args.vg, xPx);
-				nvgTextBounds(args.vg, 0.f, 0.f, "x", NULL, xb);
-				float inner = (hb[2] - hb[0]) + dotPad + dotSize + dotPad + (tb[2] - tb[0]) + xGap + (xb[2] - xb[0]);
-				badgeW = inner + padX * 2.f;
+			const char* labels[4] = {modeName, kEngineLcd[engine], speedText, rootText};
+			NVGcolor colors[4] = {
+				nvgRGB(0xff, 0xce, 0x3a),
+				nvgRGB(0xff, 0xce, 0x3a),
+				nvgRGB(0xff, 0xce, 0x3a),
+				nvgRGB(0xc6, 0xc6, 0xc6)
+			};
+			float inkL[4];
+			float inkW[4];
+			float sum = 0.f;
+			for (int i = 0; i < 4; i++) {
+				float b[4];
+				nvgTextBounds(args.vg, 0.f, 0.f, labels[i], NULL, b);
+				inkL[i] = b[0];
+				inkW[i] = b[2] - b[0];
+				sum += inkW[i];
 			}
-			// 6 px between the root caption's advance and the badge, which is
-			// more than 4 px of clear space. The badge stays on the caption row
-			// unless that gap would run the caption into the engine name.
-			float rootB[4] = {0.f, 0.f, 0.f, 0.f};
-			float engB[4] = {0.f, 0.f, 0.f, 0.f};
-			if (uiFont)
-				nvgFontFaceId(args.vg, uiFont->handle);
-			nvgFontSize(args.vg, 9.f);
-			nvgTextAlign(args.vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
-			nvgTextBounds(args.vg, 0.f, 0.f, right, NULL, rootB);
-			nvgTextBounds(args.vg, 0.f, 0.f, kEngineLcd[engine], NULL, engB);
-			float rootW = rootB[2] - rootB[0];
-			float engRight = box.size.x * 0.5f + (engB[2] - engB[0]) * 0.5f;
-			float badgeX = box.size.x - 4.f - badgeW;
-			float badgeY = 4.f;
-			float rootRight = box.size.x - 6.f;
-			if (showSpeed && badgeW > 0.f) {
-				rootRight = badgeX - 6.f;
-				if (rootRight - rootW < engRight + 4.f) {
-					badgeY = 14.f;
-					rootRight = box.size.x - 6.f;
-				}
-			}
-			nvgFillColor(args.vg, nvgRGB(0xc6, 0xc6, 0xc6));
-			nvgTextAlign(args.vg, NVG_ALIGN_RIGHT | NVG_ALIGN_TOP);
-			nvgText(args.vg, rootRight, 1.f, right, NULL);
-			if (showSpeed && badgeW > 0.f) {
-				// Drawn after the playheads, so a line through this corner stays
-				// visible below the digits instead of cutting them.
-				nvgBeginPath(args.vg);
-				nvgRoundedRect(args.vg, badgeX, badgeY, badgeW, badgeH, 2.f);
-				nvgFillColor(args.vg, nvgRGB(0x20, 0x20, 0x20));
-				nvgFill(args.vg);
-				NVGcolor amber = nvgRGB(0xff, 0xce, 0x3a);
-				nvgFillColor(args.vg, amber);
-				float baseline = badgeY + badgeH - 3.2f;
-				float cursor = badgeX + padX;
-				nvgTextAlign(args.vg, NVG_ALIGN_LEFT | NVG_ALIGN_BASELINE);
-				if (segFont)
-					nvgFontFaceId(args.vg, segFont->handle);
-				nvgFontSize(args.vg, segPx);
-				float hb[4] = {0.f, 0.f, 0.f, 0.f};
-				float tb[4] = {0.f, 0.f, 0.f, 0.f};
-				if (head[0]) {
-					nvgTextBounds(args.vg, 0.f, 0.f, head, NULL, hb);
-					nvgText(args.vg, cursor - hb[0], baseline, head, NULL);
-					cursor += hb[2] - hb[0];
-				}
-				cursor += dotPad;
-				nvgBeginPath(args.vg);
-				nvgRect(args.vg, cursor, baseline - dotSize - 0.4f, dotSize, dotSize);
-				nvgFill(args.vg);
-				cursor += dotSize + dotPad;
-				if (tail[0]) {
-					nvgTextBounds(args.vg, 0.f, 0.f, tail, NULL, tb);
-					nvgText(args.vg, cursor - tb[0], baseline, tail, NULL);
-					cursor += tb[2] - tb[0];
-				}
-				cursor += xGap;
-				if (xFont)
-					nvgFontFaceId(args.vg, xFont->handle);
-				nvgFontSize(args.vg, xPx);
-				float xb[4] = {0.f, 0.f, 0.f, 0.f};
-				nvgTextBounds(args.vg, 0.f, 0.f, "x", NULL, xb);
-				nvgText(args.vg, cursor - xb[0], baseline, "x", NULL);
+			// Five gaps: the two borders and the three spaces between items.
+			// Playheads start at y=12, below this 9 px row.
+			float gap = (box.size.x - sum) / 5.f;
+			float cursor = gap;
+			for (int i = 0; i < 4; i++) {
+				nvgFillColor(args.vg, colors[i]);
+				nvgText(args.vg, cursor - inkL[i], 1.f, labels[i], NULL);
+				cursor += inkW[i] + gap;
 			}
 		}
 	}
@@ -4097,18 +4005,27 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(engineQ && engineQ->description.find("OFF is varispeed") != std::string::npos && engineQ->description.find("RESAMPLE changes pitch") != std::string::npos, "engine description explains the four settings");
 		fails += samplerFail(fresh->paramQuantities[XFXSamplerModule::PLAY_SPEED]->description.find("varispeed") != std::string::npos && fresh->paramQuantities[XFXSamplerModule::PLAY_SPEED]->description.find("time only") != std::string::npos, "speed tooltip says varispeed in OFF and time only in RESAMPLE and STRETCH");
 		char speedText[16];
-		fails += samplerFail(!samplerSpeedText(fresh->effectiveSpeed(), speedText, (int)sizeof speedText), "speed 1.00x hides the readout");
+		samplerSpeedText(fresh->effectiveSpeed(), speedText, (int)sizeof speedText);
+		fails += samplerFail(std::string(speedText) == "1.00x", "speed 1.00x shows 1.00x");
 		fresh->params[XFXSamplerModule::PLAY_SPEED].setValue(0.8202f);
-		fails += samplerFail(samplerSpeedText(fresh->effectiveSpeed(), speedText, (int)sizeof speedText) && std::string(speedText) == "0.82x", "speed 0.82 shows 0.82x");
+		samplerSpeedText(fresh->effectiveSpeed(), speedText, (int)sizeof speedText);
+		fails += samplerFail(std::string(speedText) == "0.82x", "speed 0.82 shows 0.82x");
 		fresh->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
 		fresh->params[XFXSamplerModule::CV_ATTEN1].setValue(1.f);
 		fresh->inputs[XFXSamplerModule::CV1_INPUT].channels = 1;
 		fresh->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(-0.45f, 0);
-		fails += samplerFail(samplerSpeedText(fresh->effectiveSpeed(), speedText, (int)sizeof speedText) && std::string(speedText) == "0.82x", "CV on speed shows the effective value");
+		samplerSpeedText(fresh->effectiveSpeed(), speedText, (int)sizeof speedText);
+		fails += samplerFail(std::string(speedText) == "0.82x", "CV on speed shows the effective value");
 		fresh->params[XFXSamplerModule::CV_ATTEN1].setValue(0.f);
 		fresh->inputs[XFXSamplerModule::CV1_INPUT].channels = 0;
 		fresh->params[XFXSamplerModule::PLAY_SPEED].setValue(1.004f);
-		fails += samplerFail(!samplerSpeedText(fresh->effectiveSpeed(), speedText, (int)sizeof speedText), "speed within 0.005 of 1 stays hidden");
+		samplerSpeedText(fresh->effectiveSpeed(), speedText, (int)sizeof speedText);
+		fails += samplerFail(std::string(speedText) == "1.00x", "speed within 0.005 of 1 still shows 1.00x");
+		fresh->params[XFXSamplerModule::PLAY_SPEED].setValue(-8.f);
+		samplerSpeedText(fresh->effectiveSpeed(), speedText, (int)sizeof speedText);
+		fails += samplerFail(std::string(speedText) == "-8.00x", "speed -8 shows -8.00x");
+		samplerSpeedText(10.f, speedText, (int)sizeof speedText);
+		fails += samplerFail(std::string(speedText) == "10.0x", "speed 10 shows one decimal");
 		fresh->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
 		auto* grainSize = dynamic_cast<XFXSamplerModule::SamplerQuantity*>(fresh->paramQuantities[XFXSamplerModule::GRAIN_SIZE]);
 		fresh->params[XFXSamplerModule::GRAIN_SIZE].setValue(0.f);
