@@ -13,6 +13,7 @@
 #include <cstring>
 #include <atomic>
 #include <chrono>
+#include <time.h>
 #include <cstdlib>
 #include <mutex>
 #include <string>
@@ -263,8 +264,8 @@ struct XFXSamplerModule : Module {
 	SamplerZone zones[kSamplerZones];
 	SamplerVoice voices[kSamplerVoices];
 	resample_t* pitchResample[kSamplerVoices];
-	circular_buffer_t* shiftIn;
-	circular_buffer_t* shiftOut;
+	circular_buffer_t* shiftIn[kSamplerVoices];
+	circular_buffer_t* shiftOut[kSamplerVoices];
 	SamplerStore store;
 	dsp::SchmittTrigger recGate;
 	dsp::SchmittTrigger playGate;
@@ -581,14 +582,14 @@ struct XFXSamplerModule : Module {
 		for (int c = 0; c < kSamplerVoices; c++)
 			playheadCh[c].store(-1.f);
 		resetTransport();
-		shiftIn = new circular_buffer_t();
-		shiftOut = new circular_buffer_t();
 		for (int c = 0; c < kSamplerVoices; c++) {
 			voices[c].reset();
 			voices[c].rng = 0xA341316Cu ^ (uint32_t)(c * 0x9E3779B9u);
 			if (voices[c].rng == 0)
 				voices[c].rng = 1;
 			pitchResample[c] = new resample_t();
+			shiftIn[c] = new circular_buffer_t();
+			shiftOut[c] = new circular_buffer_t();
 		}
 	}
 
@@ -951,10 +952,11 @@ struct XFXSamplerModule : Module {
 			loadThread.join();
 		if (saveThread.joinable())
 			saveThread.join();
-		for (int c = 0; c < kSamplerVoices; c++)
+		for (int c = 0; c < kSamplerVoices; c++) {
 			delete pitchResample[c];
-		delete shiftIn;
-		delete shiftOut;
+			delete shiftIn[c];
+			delete shiftOut[c];
+		}
 	}
 
 	void divideLoop() {
@@ -2011,8 +2013,8 @@ struct XFXSamplerModule : Module {
 			render.holdPhase = 0;
 			render.loopFade = 0;
 			render.pitchShift = pitchResample[c];
-			render.shiftIn = shiftIn;
-			render.shiftOut = shiftOut;
+			render.shiftIn = shiftIn[c];
+			render.shiftOut = shiftOut[c];
 			if ((playMode == kModeLoop || playMode == kModeLoopGate) && win > 16) {
 				int fade = (int)(0.008f * args.sampleRate + 0.5f);
 				if (fade < 8)
@@ -2022,7 +2024,7 @@ struct XFXSamplerModule : Module {
 				render.loopFade = fade;
 			}
 			if ((voices[c].seek || armSeek) && win >= 2)
-				samplerVoiceSeek(voices[c], win, playSign < 0);
+				samplerVoiceSeek(voices[c], win, playSign < 0, c * (512 / kSamplerVoices));
 			if (phasorOn && win >= 2) {
 				voices[c].phase = (double)(phasorVolt[c] / 10.f) * (double)win;
 				render.holdPhase = 1;
@@ -4955,6 +4957,153 @@ int samplerCheckAll(const char* pluginDir) {
 		double us1 = std::chrono::duration<double, std::micro>(t1 - t0).count() / 2048.0;
 		double us16 = std::chrono::duration<double, std::micro>(t3 - t2).count() / 2048.0;
 		std::printf("cpu resample +12  1 voice %.2f us/sample, 16 voices %.2f us/sample\n", us1, us16);
+		auto sideDb = [&](const std::vector<float>& y, float toneHz) {
+			const int fftN = 8192;
+			auto powerAt = [&](float hz) {
+				double w = 2.0 * 3.141592653589793 * (double)hz / 48000.0;
+				double coeff = 2.0 * std::cos(w);
+				double s1 = 0.0;
+				double s2 = 0.0;
+				for (int i = 0; i < fftN; i++) {
+					double p = (double)i / (double)fftN;
+					double win = 0.35875 - 0.48829 * std::cos(2.0 * 3.141592653589793 * p) + 0.14128 * std::cos(4.0 * 3.141592653589793 * p) - 0.01168 * std::cos(6.0 * 3.141592653589793 * p);
+					double s0 = (double)y[skip + i] * win + coeff * s1 - s2;
+					s2 = s1;
+					s1 = s0;
+				}
+				return s1 * s1 + s2 * s2 - coeff * s1 * s2;
+			};
+			double carrier = powerAt(toneHz);
+			if (carrier < 1e-18)
+				return 0.f;
+			float worst = -200.f;
+			const float offsets[] = {46.875f, 93.75f};
+			for (int oi = 0; oi < 2; oi++) {
+				for (int sign = -1; sign <= 1; sign += 2) {
+					float hz = toneHz + (float)sign * offsets[oi];
+					if (hz < 20.f || hz > 20000.f)
+						continue;
+					float db = (float)(10.0 * std::log10(std::max(powerAt(hz), 1e-18) / carrier));
+					if (db > worst)
+						worst = db;
+				}
+			}
+			return worst;
+		};
+		const float hfHz[] = {3500.f, 4000.f, 6000.f, 10000.f};
+		const float hfSt[] = {-12.f, -7.f, -3.f, 3.f, 7.f, 12.f};
+		for (int hi = 0; hi < 4; hi++) {
+			for (int si = 0; si < 6; si++) {
+				const int nBuf = 48000;
+				for (int i = 0; i < nBuf; i++) {
+					float s = 0.45f * std::sin(2.f * 3.14159265f * hfHz[hi] * (float)i / 48000.f);
+					cr->store.write(0, i, s, s);
+				}
+				cr->store.active = 0;
+				cr->resetTransport();
+				for (int c = 0; c < kSamplerVoices; c++)
+					cr->voices[c].reset();
+				cr->params[XFXSamplerModule::PLAY_PITCH].setValue(hfSt[si]);
+				cr->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+				cr->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+				cr->inputs[XFXSamplerModule::VOCT_INPUT].channels = 1;
+				cr->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(0.f, 0);
+				cr->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+				std::vector<float> hf((size_t)nOut, 0.f);
+				for (int i = 0; i < nOut; i++) {
+					cr->process(pargs);
+					hf[i] = cr->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+				}
+				float outHz = hfHz[hi] * std::pow(2.f, hfSt[si] / 12.f);
+				float db = sideDb(hf, outHz);
+				float dbHop = -200.f;
+				float dbHalf = -200.f;
+				{
+					auto one = [&](float hz) {
+						if (hz < 20.f || hz > 20000.f)
+							return -200.f;
+						const int fftN = 8192;
+						double w = 2.0 * 3.141592653589793 * (double)hz / 48000.0;
+						double coeff = 2.0 * std::cos(w);
+						double s1 = 0.0, s2 = 0.0;
+						for (int i = 0; i < fftN; i++) {
+							double p = (double)i / (double)fftN;
+							double win = 0.35875 - 0.48829 * std::cos(2.0 * 3.141592653589793 * p) + 0.14128 * std::cos(4.0 * 3.141592653589793 * p) - 0.01168 * std::cos(6.0 * 3.141592653589793 * p);
+							double s0 = (double)hf[skip + i] * win + coeff * s1 - s2;
+							s2 = s1;
+							s1 = s0;
+						}
+						double pow = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+						double w0 = 2.0 * 3.141592653589793 * (double)outHz / 48000.0;
+						double c0 = 2.0 * std::cos(w0);
+						double a1 = 0.0, a2 = 0.0;
+						for (int i = 0; i < fftN; i++) {
+							double p = (double)i / (double)fftN;
+							double win = 0.35875 - 0.48829 * std::cos(2.0 * 3.141592653589793 * p) + 0.14128 * std::cos(4.0 * 3.141592653589793 * p) - 0.01168 * std::cos(6.0 * 3.141592653589793 * p);
+							double s0 = (double)hf[skip + i] * win + c0 * a1 - a2;
+							a2 = a1;
+							a1 = s0;
+						}
+						double car = a1 * a1 + a2 * a2 - c0 * a1 * a2;
+						return (float)(10.0 * std::log10(std::max(pow, 1e-18) / std::max(car, 1e-18)));
+					};
+					dbHop = std::max(one(outHz + 93.75f), one(outHz - 93.75f));
+					dbHalf = std::max(one(outHz + 46.875f), one(outHz - 46.875f));
+				}
+				float envLo = 1e9f;
+				float envHi = 0.f;
+				for (int s0 = skip; s0 + 64 <= nOut; s0 += 64) {
+					double acc = 0.0;
+					for (int i = 0; i < 64; i++)
+						acc += (double)hf[s0 + i] * hf[s0 + i];
+					float r = (float)std::sqrt(acc / 64.0);
+					if (r < envLo)
+						envLo = r;
+					if (r > envHi)
+						envHi = r;
+				}
+				float envDb = (envLo > 1e-8f) ? (float)(20.0 * std::log10(envHi / envLo)) : 99.f;
+				std::printf("hf flutter %.0f Hz %+.0f st  side %.1f dB  hop %.1f half %.1f  envelope %.2f dB\n", hfHz[hi], hfSt[si], db, dbHop, dbHalf, envDb);
+				char msg[96];
+				std::snprintf(msg, sizeof msg, "resample %.0f Hz %+.0f st hop sidebands stay under -80 dB", hfHz[hi], hfSt[si]);
+				fails += samplerFail(db < -80.f, msg);
+				std::snprintf(msg, sizeof msg, "resample %.0f Hz %+.0f st envelope stays flat", hfHz[hi], hfSt[si]);
+				fails += samplerFail(envDb < 1.f, msg);
+			}
+		}
+		auto worstBlockMs = [&](float semis) {
+			cr->resetTransport();
+			for (int c = 0; c < kSamplerVoices; c++)
+				cr->voices[c].reset();
+			cr->params[XFXSamplerModule::PLAY_PITCH].setValue(semis);
+			cr->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+			cr->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+			cr->inputs[XFXSamplerModule::VOCT_INPUT].channels = 16;
+			for (int c = 0; c < 16; c++)
+				cr->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(0.f, c);
+			cr->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 16;
+			cr->outputs[XFXSamplerModule::OUT_R_OUTPUT].channels = 16;
+			double worst = 0.0;
+			for (int b = 0; b < 40; b++) {
+				struct timespec tb0;
+				struct timespec tb1;
+				clock_gettime(CLOCK_THREAD_CPUTIME_ID, &tb0);
+				for (int i = 0; i < 256; i++)
+					cr->process(pargs);
+				clock_gettime(CLOCK_THREAD_CPUTIME_ID, &tb1);
+				double ms = (double)(tb1.tv_sec - tb0.tv_sec) * 1000.0 + (double)(tb1.tv_nsec - tb0.tv_nsec) / 1.0e6;
+				if (ms > worst)
+					worst = ms;
+			}
+			return worst;
+		};
+		for (int st = -24; st <= 24; st++) {
+			double ms = worstBlockMs((float)st);
+			std::printf("cpu worst 256-block 16 voices %+d st  %.2f ms (budget 5.33, half 2.67)\n", st, ms);
+			char msg[96];
+			std::snprintf(msg, sizeof msg, "16-voice resample %+d st worst block stays under half the budget", st);
+			fails += samplerFail(ms < 2.67, msg);
+		}
 		delete cr;
 	}
 	{

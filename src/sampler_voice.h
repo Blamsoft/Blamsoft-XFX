@@ -53,6 +53,14 @@ struct SamplerVoice {
 	int stretchDry;
 	int stretchFrame;
 	int stretchHop;
+	// Samples to wait before the first RESAMPLE fill, so voices do not
+	// all prime the resampler on the same sample.
+	int stretchPhase;
+	int stretchWait;
+	double stretchPeriod;
+	int stretchPeriodHold;
+	double resampleCursor;
+	double resampleEmitted;
 	int loopSeam;
 	int loopFadeN;
 	int loopLaw;
@@ -115,6 +123,12 @@ struct SamplerVoice {
 		stretchDry = 1;
 		stretchFrame = 1024;
 		stretchHop = 512;
+		stretchPhase = 0;
+		stretchWait = 0;
+		stretchPeriod = 0.0;
+		stretchPeriodHold = 0;
+		resampleCursor = 0.0;
+		resampleEmitted = 0.0;
 		loopSeam = 0;
 		loopFadeN = 0;
 		loopLaw = 0;
@@ -249,7 +263,7 @@ inline float samplerZoneGain(const SamplerZone& zone, float vel) {
 
 // Place every read head at the start of this play. Reverse starts on the last
 // sample of the window so the first read is the end of the slice.
-void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse);
+void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse, int grainPhase);
 
 // One voice. Engine 0 is tape, 1 is resample, 2 is stretch, 3 is grain.
 // BLUR is applied after the engine and is a straight copy when the amount is 0.

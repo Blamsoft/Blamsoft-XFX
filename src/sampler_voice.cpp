@@ -358,7 +358,7 @@ static void readWrapped(SamplerStore& store, int buffer, int origin, int length,
 	r = h0 * rsm[0] + h1 * rsm[1] + h2 * rsm[2] + h3 * rsm[3];
 }
 
-void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse) {
+void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse, int grainPhase) {
 	if (length < 1)
 		length = 1;
 	double start = reverse ? (double)(length - 1) : 0.0;
@@ -373,6 +373,10 @@ void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse) {
 	voice.stretchDry = 1;
 	voice.stretchFrame = 1024;
 	voice.stretchHop = 512;
+	voice.stretchPhase = grainPhase < 0 ? 0 : grainPhase;
+	voice.stretchWait = 0;
+	voice.stretchPeriod = 0.0;
+	voice.stretchPeriodHold = 0;
 	voice.loopSeam = 0;
 	voice.loopFadeN = 0;
 	voice.loopLaw = 0;
@@ -945,58 +949,69 @@ static double sourcePeriodAt(SamplerVoice& voice, SamplerStore& store, int buffe
 	return mean;
 }
 
-// One bandlimited grain. rho = 1/pitch, so pitching up lowpasses and pitching
-// down interpolates. Output sample 0 is the buffer at frameStart.
-static void resampleGrain(resample_t* rs, circular_buffer_t* in, circular_buffer_t* out,
-	SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length,
-	double frameStart, double step, int frame, int forward) {
-	rs->reset();
-	double pitch = step < 0.0 ? -step : step;
-	if (pitch < 0.001)
-		pitch = 0.001;
-	double rho = 1.0 / pitch;
-	int kMax = rho < 1.0 ? (int)ceil((double)NUMBER_OF_ZERO_CROSSINGS / rho) : NUMBER_OF_ZERO_CROSSINGS;
-	int skipOut = (int)((double)kMax * rho + 0.5);
-	if (skipOut < 1)
-		skipOut = 1;
-	double dir = step >= 0.0 ? 1.0 : -1.0;
-	int nIn = (int)((double)(frame + skipOut) * pitch + (double)kMax + 24.0);
-	if (nIn < kMax + frame + 8)
-		nIn = kMax + frame + 8;
-	if (nIn > 30000)
-		nIn = 30000;
-	in->rewind(kMax + 8);
-	out->rewind(8);
-	double begin = frameStart - (double)kMax * dir;
-	for (int i = 0; i < nIn; i++) {
-		float l, r;
-		readLoop(voice, store, buffer, origin, length, begin + (double)i * dir, 0, forward, l, r);
-		float4x32 s;
-		s[0] = l;
-		s[1] = r;
-		s[2] = 0.f;
-		s[3] = 0.f;
-		in->pushSample(s);
-	}
-	rs->ccrma(in, out, rho);
-	for (int i = 0; i < skipOut && out->offset() > 0; i++)
-		out->popSample();
-	for (int i = 0; i < frame; i++) {
-		float l = 0.f;
-		float r = 0.f;
-		if (out->offset() > 0) {
-			float4x32 s = out->popSample();
-			l = s[0];
-			r = s[1];
+// A non-integer period is not a period of the sampled waveform, so jumping by
+// it puts a step into the resampler. An integer sample count that lands on a
+// whole number of those cycles is a true repeat and is silent.
+static int integerCycleSkip(double period) {
+	if (!(period >= 2.0))
+		return 0;
+	double x = period;
+	long p0 = 0;
+	long q0 = 1;
+	long p1 = 1;
+	long q1 = 0;
+	int bestK = 0;
+	double bestErr = 0.002;
+	for (int iter = 0; iter < 24; iter++) {
+		double aReal = floor(x);
+		if (aReal < 1.0)
+			break;
+		long aFull = (long)aReal;
+		long aStop = aFull > 48 ? 48 : aFull;
+		for (long a = 1; a <= aStop; a++) {
+			long p = a * p1 + p0;
+			long q = a * q1 + q0;
+			if (p > 8192 || q > 8192)
+				break;
+			if (p >= 2 && q >= 1) {
+				double err = fabs((double)p - (double)q * period);
+				if (err < bestErr) {
+					bestErr = err;
+					bestK = (int)p;
+				}
+			}
 		}
-		voice.stretchL[i] = l;
-		voice.stretchR[i] = r;
+		if (aFull > aStop) {
+			long p = aFull * p1 + p0;
+			long q = aFull * q1 + q0;
+			if (p <= 8192 && q <= 8192 && p >= 2 && q >= 1) {
+				double err = fabs((double)p - (double)q * period);
+				if (err < bestErr) {
+					bestErr = err;
+					bestK = (int)p;
+				}
+			}
+		}
+		if (bestErr < 1e-6)
+			break;
+		double frac = x - aReal;
+		if (frac < 1e-12)
+			break;
+		x = 1.0 / frac;
+		long np = aFull * p1 + p0;
+		long nq = aFull * q1 + q0;
+		p0 = p1;
+		q0 = q1;
+		p1 = np;
+		q1 = nq;
 	}
+	return bestK;
 }
 
-// Pitch comes from the CCRMA resampler. Duration stays with SPEED: each grain
-// is placed on the analysis timeline, then folded by one source period so a
-// periodic waveform does not walk off and snap back.
+// Pitch comes from a continuous CCRMA read. Duration stays with SPEED by
+// skipping or repeating a whole number of cycles of the sampled waveform.
+// That repeat is an integer sample count, so a short period is not spliced
+// a fraction of a cycle off, and the filter is not restarted on each hop.
 static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR) {
 	if (length < 2 || !render.pitchShift || !render.shiftIn || !render.shiftOut) {
 		renderStretch(voice, store, buffer, origin, length, render, outL, outR);
@@ -1017,94 +1032,95 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 		voice.stretchHasPrev = 0;
 		return;
 	}
-	const int frame = 1024;
-	const int hop = frame / 2;
-	int playHop = voice.stretchHop > 1 ? voice.stretchHop : hop;
-	if (voice.stretchAge <= 0 || voice.stretchAge >= playHop || voice.stretchFrame != frame) {
-		float pitch = pitchAbs < 0.001f ? 0.001f : pitchAbs;
-		double dir = render.timeRate < 0.f ? -1.0 : 1.0;
-		double speed = speedAbs;
-		double step = (double)pitch * dir;
-		double len = (double)length;
-		double nominalRaw = voice.analysis;
-		// Fold the read into the window. The placement lag stays unwrapped so a
-		// long note does not jump by a whole buffer length.
-		double nominal = nominalRaw;
-		while (nominal >= len)
-			nominal -= len;
-		while (nominal < 0.0)
-			nominal += len;
-		int forward = step >= 0.0 ? 1 : 0;
-		bool canOverlap = voice.stretchHasPrev && voice.stretchFrame == frame && voice.stretchHop == hop;
-		double frameStart = nominal;
-		if (canOverlap) {
-			memcpy(voice.prevL, voice.stretchL, sizeof(float) * (size_t)frame);
-			memcpy(voice.prevR, voice.stretchR, sizeof(float) * (size_t)frame);
-			voice.stretchPrevOrigin = voice.stretchOrigin;
-			// Exact continuation of the previous grain. Skipping a whole number
-			// of source periods puts that same phase back on the speed timeline
-			// without the old search's off-period snap.
-			double continuous = voice.stretchOrigin + (double)hop * step;
-			double drift = continuous - nominalRaw;
-			double period = sourcePeriodAt(voice, store, buffer, origin, length, nominal, forward);
-			double found = drift;
-			if (period > 16.0) {
-				double n = round(drift / period);
-				found = drift - n * period;
-			}
-			else if (found > 512.0)
-				found = 512.0;
-			else if (found < -512.0)
-				found = -512.0;
-			frameStart = nominal + found;
-			voice.stretchDry = 0;
-		}
-		else {
-			voice.stretchDry = 1;
-		}
+	// Spread the first fill so a chord does not prime every voice at once.
+	if (!voice.stretchHasPrev && voice.stretchWait < voice.stretchPhase) {
+		voice.stretchWait++;
+		outL = 0.f;
+		outR = 0.f;
+		return;
+	}
+	float pitch = pitchAbs < 0.001f ? 0.001f : pitchAbs;
+	double dir = render.timeRate < 0.f ? -1.0 : 1.0;
+	double rho = 1.0 / (double)pitch;
+	int kMax = rho < 1.0 ? (int)ceil((double)NUMBER_OF_ZERO_CROSSINGS / rho) : NUMBER_OF_ZERO_CROSSINGS;
+	int forward = dir > 0.0 ? 1 : 0;
+	auto pushOne = [&]() {
+		float sl, sr;
+		readLoop(voice, store, buffer, origin, length, voice.resampleCursor, 0, forward, sl, sr);
+		float4x32 s;
+		s[0] = sl;
+		s[1] = sr;
+		s[2] = 0.f;
+		s[3] = 0.f;
+		render.shiftIn->pushSample(s);
+		voice.resampleCursor += dir;
+	};
+	auto produce = [&]() {
+		render.pitchShift->ccrma(render.shiftIn, render.shiftOut, rho);
+	};
+	if (!voice.stretchHasPrev) {
 		if (render.loopFade > 1)
 			prepareLoopSeam(voice, store, buffer, origin, length, render.loopFade, render.sampleRate);
-		resampleGrain(render.pitchShift, render.shiftIn, render.shiftOut, voice, store, buffer, origin, length, frameStart, step, frame, forward);
-		voice.stretchOrigin = frameStart;
-		voice.stretchFrame = frame;
-		voice.stretchHop = hop;
-		voice.analysis = nominal + (double)hop * speed * dir;
+		render.pitchShift->reset();
+		render.shiftIn->clear();
+		render.shiftOut->clear();
+		voice.resampleCursor = voice.analysis - (double)kMax * dir;
+		voice.resampleEmitted = voice.analysis;
+		int skip = (int)ceil(2.0 * (double)kMax * rho) + 4;
+		int need = skip + 1;
+		int guardMax = kMax + (int)((double)(skip + 4) * (double)pitch) + 32;
+		if (guardMax > 4000)
+			guardMax = 4000;
+		int guard = 0;
+		while (render.shiftOut->offset() < need && guard < guardMax) {
+			pushOne();
+			produce();
+			guard++;
+		}
+		for (int i = 0; i < skip && render.shiftOut->offset() > 0; i++)
+			render.shiftOut->popSample();
 		voice.stretchHasPrev = 1;
-		voice.stretchAge = 0;
-		playHop = hop;
+		voice.stretchPeriod = 0.0;
+		voice.stretchPeriodHold = 0;
+		voice.stretchHop = 0;
 	}
-	int age = voice.stretchAge;
-	int useHop = voice.stretchHop > 1 ? voice.stretchHop : playHop;
-	int useFrame = voice.stretchFrame > 1 ? voice.stretchFrame : useHop * 2;
-	double dirNow = render.timeRate < 0.f ? -1.0 : 1.0;
-	float pitchNow = pitchAbs < 0.001f ? 0.001f : pitchAbs;
-	double stepNow = (double)pitchNow * dirNow;
-	float l, r;
-	if (voice.stretchDry || age >= useFrame) {
-		if (age >= useFrame)
-			age = useFrame - 1;
-		l = voice.stretchL[age];
-		r = voice.stretchR[age];
-		voice.readPos = voice.stretchOrigin + (double)age * stepNow;
-	}
-	else {
-		int tail = useHop + age;
-		if (tail >= useFrame)
-			tail = useFrame - 1;
-		float rise = olaHann(age, useFrame);
-		float fall = olaHann(tail, useFrame);
-		float sum = rise + fall;
-		if (sum < 1e-5f)
-			sum = 1.f;
-		l = (voice.prevL[tail] * fall + voice.stretchL[age] * rise) / sum;
-		r = (voice.prevR[tail] * fall + voice.stretchR[age] * rise) / sum;
-		if (fall >= rise)
-			voice.readPos = voice.stretchPrevOrigin + (double)tail * stepNow;
+	if (render.shiftOut->offset() == 0) {
+		if (voice.stretchPeriodHold <= 0) {
+			voice.stretchPeriod = sourcePeriodAt(voice, store, buffer, origin, length, voice.analysis, forward);
+			voice.stretchHop = integerCycleSkip(voice.stretchPeriod);
+			voice.stretchPeriodHold = 8192;
+		}
 		else
-			voice.readPos = voice.stretchOrigin + (double)age * stepNow;
+			voice.stretchPeriodHold--;
+		int cycle = voice.stretchHop;
+		double drift = voice.resampleEmitted - voice.analysis;
+		if (cycle >= 2 && (drift >= (double)cycle || drift <= -(double)cycle)) {
+			double n = drift / (double)cycle;
+			n = n >= 0.0 ? floor(n) : ceil(n);
+			voice.resampleCursor -= n * (double)cycle * dir;
+			voice.resampleEmitted -= n * (double)cycle;
+		}
+		int guardMax = 8 + (int)pitch;
+		if (guardMax > 64)
+			guardMax = 64;
+		int guard = 0;
+		while (render.shiftOut->offset() == 0 && guard < guardMax) {
+			pushOne();
+			produce();
+			guard++;
+		}
 	}
+	float l = 0.f;
+	float r = 0.f;
+	if (render.shiftOut->offset() > 0) {
+		float4x32 s = render.shiftOut->popSample();
+		l = s[0];
+		r = s[1];
+	}
+	voice.resampleEmitted += (double)pitch;
+	voice.analysis += speedAbs * dir;
+	voice.readPos = voice.analysis;
 	voice.readValid = 1;
-	voice.stretchAge++;
 	outL = l * voice.level;
 	outR = r * voice.level;
 }
