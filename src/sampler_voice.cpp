@@ -3,6 +3,7 @@
 #include "simd.h"
 #include "resample.h"
 #include "circular.h"
+#include "sampler_simd4.h"
 #include <math.h>
 #include <string.h>
 
@@ -1017,6 +1018,10 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 		renderStretch(voice, store, buffer, origin, length, render, outL, outR);
 		return;
 	}
+	if (voice.resampleLane != 0) {
+		voice.stretchHasPrev = 0;
+		voice.resampleLane = 0;
+	}
 	float pitchAbs = render.pitchRatio < 0.f ? -render.pitchRatio : render.pitchRatio;
 	float speedAbs = render.timeRate < 0.f ? -render.timeRate : render.timeRate;
 	if (pitchAbs > 0.001f && fabsf(pitchAbs - speedAbs) < 1e-3f) {
@@ -1043,10 +1048,17 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 	double dir = render.timeRate < 0.f ? -1.0 : 1.0;
 	double rho = 1.0 / (double)pitch;
 	int kMax = rho < 1.0 ? (int)ceil((double)NUMBER_OF_ZERO_CROSSINGS / rho) : NUMBER_OF_ZERO_CROSSINGS;
+	if (kMax > 4096)
+		kMax = 4096;
 	int forward = dir > 0.0 ? 1 : 0;
 	auto pushOne = [&]() {
 		float sl, sr;
-		readLoop(voice, store, buffer, origin, length, voice.resampleCursor, 0, forward, sl, sr);
+		double pos = voice.resampleCursor;
+		double ip = floor(pos);
+		if (voice.loopFadeN <= 1 && fabs(pos - ip) < 1e-9)
+			readAt(store, buffer, origin, length, (int)ip, sl, sr);
+		else
+			readLoop(voice, store, buffer, origin, length, pos, 0, forward, sl, sr);
 		float4x32 s;
 		s[0] = sl;
 		s[1] = sr;
@@ -1062,8 +1074,9 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 		if (render.loopFade > 1)
 			prepareLoopSeam(voice, store, buffer, origin, length, render.loopFade, render.sampleRate);
 		render.pitchShift->reset();
-		render.shiftIn->clear();
-		render.shiftOut->clear();
+		int history = kMax * 2 + 8;
+		render.shiftIn->rewind(history);
+		render.shiftOut->rewind(8);
 		voice.resampleCursor = voice.analysis - (double)kMax * dir;
 		voice.resampleEmitted = voice.analysis;
 		int skip = (int)ceil(2.0 * (double)kMax * rho) + 4;
@@ -1073,9 +1086,14 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 			guardMax = 4000;
 		int guard = 0;
 		while (render.shiftOut->offset() < need && guard < guardMax) {
-			pushOne();
+			int chunk = 32;
+			if (guard + chunk > guardMax)
+				chunk = guardMax - guard;
+			for (int n = 0; n < chunk && render.shiftOut->offset() < need; n++) {
+				pushOne();
+				guard++;
+			}
 			produce();
-			guard++;
 		}
 		for (int i = 0; i < skip && render.shiftOut->offset() > 0; i++)
 			render.shiftOut->popSample();
@@ -1085,7 +1103,19 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 		voice.stretchHop = 0;
 	}
 	if (render.shiftOut->offset() == 0) {
-		if (voice.stretchPeriodHold <= 0) {
+		if (render.periodCache) {
+			if (voice.stretchPhase == 0 && voice.stretchPeriodHold <= 0) {
+				*render.periodCache = sourcePeriodAt(voice, store, buffer, origin, length, voice.analysis, forward);
+				voice.stretchPeriodHold = 8192;
+			}
+			else if (voice.stretchPhase == 0)
+				voice.stretchPeriodHold--;
+			if (voice.stretchPeriod != *render.periodCache) {
+				voice.stretchPeriod = *render.periodCache;
+				voice.stretchHop = integerCycleSkip(voice.stretchPeriod);
+			}
+		}
+		else if (voice.stretchPeriodHold <= 0) {
 			voice.stretchPeriod = sourcePeriodAt(voice, store, buffer, origin, length, voice.analysis, forward);
 			voice.stretchHop = integerCycleSkip(voice.stretchPeriod);
 			voice.stretchPeriodHold = 8192;
@@ -1123,6 +1153,165 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 	voice.readValid = 1;
 	outL = l * voice.level;
 	outR = r * voice.level;
+}
+
+static void readResampleAt(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, double pos, int forward, float& l, float& r) {
+	double ip = floor(pos);
+	if (voice.loopFadeN <= 1 && fabs(pos - ip) < 1e-9)
+		readAt(store, buffer, origin, length, (int)ip, l, r);
+	else
+		readLoop(voice, store, buffer, origin, length, pos, 0, forward, l, r);
+}
+
+static void refreshPeriod(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, int forward) {
+	if (render.periodCache) {
+		if (voice.stretchPhase == 0 && voice.stretchPeriodHold <= 0) {
+			*render.periodCache = sourcePeriodAt(voice, store, buffer, origin, length, voice.analysis, forward);
+			voice.stretchPeriodHold = 8192;
+		}
+		else if (voice.stretchPhase == 0)
+			voice.stretchPeriodHold--;
+		if (voice.stretchPeriod != *render.periodCache) {
+			voice.stretchPeriod = *render.periodCache;
+			voice.stretchHop = integerCycleSkip(voice.stretchPeriod);
+		}
+		return;
+	}
+	if (voice.stretchPeriodHold <= 0) {
+		voice.stretchPeriod = sourcePeriodAt(voice, store, buffer, origin, length, voice.analysis, forward);
+		voice.stretchHop = integerCycleSkip(voice.stretchPeriod);
+		voice.stretchPeriodHold = 8192;
+	}
+	else
+		voice.stretchPeriodHold--;
+}
+
+static void foldCursor(SamplerVoice& voice, double dir) {
+	int cycle = voice.stretchHop;
+	double drift = voice.resampleEmitted - voice.analysis;
+	if (cycle >= 2 && (drift >= (double)cycle || drift <= -(double)cycle)) {
+		double n = drift / (double)cycle;
+		n = n >= 0.0 ? floor(n) : ceil(n);
+		voice.resampleCursor -= n * (double)cycle * dir;
+		voice.resampleEmitted -= n * (double)cycle;
+	}
+}
+
+void samplerVoiceRenderPair(SamplerVoice& a, SamplerVoice& b, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& ra, const SamplerRender& rb, float& aL, float& aR, float& bL, float& bR) {
+	float pa = ra.pitchRatio < 0.f ? -ra.pitchRatio : ra.pitchRatio;
+	float pb = rb.pitchRatio < 0.f ? -rb.pitchRatio : rb.pitchRatio;
+	float sa = ra.timeRate < 0.f ? -ra.timeRate : ra.timeRate;
+	float sb = rb.timeRate < 0.f ? -rb.timeRate : rb.timeRate;
+	bool same = fabsf(pa - pb) < 1e-4f && fabsf(sa - sb) < 1e-4f && ((ra.timeRate < 0.f) == (rb.timeRate < 0.f));
+	bool bypass = (pa > 0.001f && fabsf(pa - sa) < 1e-3f) || (pb > 0.001f && fabsf(pb - sb) < 1e-3f);
+	if (!ra.simd4 || !same || bypass || length < 2) {
+		if (a.resampleLane != 0)
+			a.stretchHasPrev = 0;
+		if (b.resampleLane != 0)
+			b.stretchHasPrev = 0;
+		a.resampleLane = 0;
+		b.resampleLane = 0;
+		samplerVoiceRender(a, store, buffer, origin, length, ra, aL, aR);
+		samplerVoiceRender(b, store, buffer, origin, length, rb, bL, bR);
+		return;
+	}
+	if (a.resampleLane != 1)
+		a.stretchHasPrev = 0;
+	if (b.resampleLane != 1)
+		b.stretchHasPrev = 0;
+	a.resampleLane = 1;
+	b.resampleLane = 1;
+	float pitch = pa < 0.001f ? 0.001f : pa;
+	double dir = ra.timeRate < 0.f ? -1.0 : 1.0;
+	double rho = 1.0 / (double)pitch;
+	int kMax = rho < 1.0 ? (int)ceil((double)NUMBER_OF_ZERO_CROSSINGS / rho) : NUMBER_OF_ZERO_CROSSINGS;
+	if (kMax > 4096)
+		kMax = 4096;
+	int forward = dir > 0.0 ? 1 : 0;
+	if (!a.stretchHasPrev && a.stretchWait < a.stretchPhase) {
+		a.stretchWait++;
+		aL = aR = bL = bR = 0.f;
+		return;
+	}
+	auto pushBoth = [&]() {
+		float al, ar, bl, br;
+		readResampleAt(a, store, buffer, origin, length, a.resampleCursor, forward, al, ar);
+		readResampleAt(b, store, buffer, origin, length, b.resampleCursor, forward, bl, br);
+		samplerSimd4Push(ra.simd4, al, ar, bl, br, rho);
+		a.resampleCursor += dir;
+		b.resampleCursor += dir;
+	};
+	if (!a.stretchHasPrev || !b.stretchHasPrev) {
+		if (ra.loopFade > 1)
+			prepareLoopSeam(a, store, buffer, origin, length, ra.loopFade, ra.sampleRate);
+		if (rb.loopFade > 1)
+			prepareLoopSeam(b, store, buffer, origin, length, rb.loopFade, rb.sampleRate);
+		samplerSimd4Reset(ra.simd4);
+		a.resampleCursor = a.analysis - (double)kMax * dir;
+		b.resampleCursor = b.analysis - (double)kMax * dir;
+		a.resampleEmitted = a.analysis;
+		b.resampleEmitted = b.analysis;
+		int skip = (int)ceil(2.0 * (double)kMax * rho) + 4;
+		int need = skip + 1;
+		int guardMax = kMax + (int)((double)(skip + 4) * (double)pitch) + 32;
+		if (guardMax > 4000)
+			guardMax = 4000;
+		int guard = 0;
+		while (samplerSimd4Count(ra.simd4) < need && guard < guardMax) {
+			int chunk = 32;
+			if (guard + chunk > guardMax)
+				chunk = guardMax - guard;
+			for (int n = 0; n < chunk && samplerSimd4Count(ra.simd4) < need; n++) {
+				pushBoth();
+				guard++;
+			}
+		}
+		for (int i = 0; i < skip; i++) {
+			float dl, dr, el, er;
+			if (!samplerSimd4Pop(ra.simd4, dl, dr, el, er))
+				break;
+		}
+		a.stretchHasPrev = 1;
+		b.stretchHasPrev = 1;
+		a.stretchPeriod = 0.0;
+		b.stretchPeriod = 0.0;
+		a.stretchPeriodHold = 0;
+		b.stretchPeriodHold = 0;
+		a.stretchHop = 0;
+		b.stretchHop = 0;
+	}
+	if (samplerSimd4Count(ra.simd4) == 0) {
+		refreshPeriod(a, store, buffer, origin, length, ra, forward);
+		b.stretchPeriod = a.stretchPeriod;
+		b.stretchHop = a.stretchHop;
+		foldCursor(a, dir);
+		foldCursor(b, dir);
+		int guardMax = 8 + (int)pitch;
+		if (guardMax > 64)
+			guardMax = 64;
+		int guard = 0;
+		while (samplerSimd4Count(ra.simd4) == 0 && guard < guardMax) {
+			pushBoth();
+			guard++;
+		}
+	}
+	float al = 0.f, ar = 0.f, bl = 0.f, br = 0.f;
+	samplerSimd4Pop(ra.simd4, al, ar, bl, br);
+	a.resampleEmitted += (double)pitch;
+	b.resampleEmitted += (double)pitch;
+	double speed = (double)sa;
+	a.analysis += speed * dir;
+	b.analysis += speed * dir;
+	a.readPos = a.analysis;
+	b.readPos = b.analysis;
+	a.readValid = 1;
+	b.readValid = 1;
+	float dryAL = al * a.level;
+	float dryAR = ar * a.level;
+	float dryBL = bl * b.level;
+	float dryBR = br * b.level;
+	applyBlur(a, ra.blur, dryAL, dryAR, aL, aR);
+	applyBlur(b, rb.blur, dryBL, dryBR, bL, bR);
 }
 
 void samplerVoiceRender(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR) {

@@ -22,6 +22,7 @@ static const int kTargetVelocity = 67;
 
 class resample_t;
 class circular_buffer_t;
+struct SamplerSimd4;
 
 struct SamplerZone {
 	int enabled;
@@ -61,6 +62,8 @@ struct SamplerVoice {
 	int stretchPeriodHold;
 	double resampleCursor;
 	double resampleEmitted;
+	// 0 scalar resampler, 1 shared 4-lane filter. A change re-primes.
+	int resampleLane;
 	int loopSeam;
 	int loopFadeN;
 	int loopLaw;
@@ -129,6 +132,7 @@ struct SamplerVoice {
 		stretchPeriodHold = 0;
 		resampleCursor = 0.0;
 		resampleEmitted = 0.0;
+		resampleLane = 0;
 		loopSeam = 0;
 		loopFadeN = 0;
 		loopLaw = 0;
@@ -204,11 +208,15 @@ struct SamplerRender {
 	resample_t* pitchShift;
 	circular_buffer_t* shiftIn;
 	circular_buffer_t* shiftOut;
+	// Shared source period for every voice on this buffer. One voice measures it.
+	double* periodCache;
+	// Two stereo voices, lanes 0-1 and 2-3. Null keeps the scalar resampler.
+	SamplerSimd4* simd4;
 	SamplerRender()
 		: engine(0), timeRate(1.f), pitchRatio(1.f), blur(0.f), grainSize(0.f), grainDensity(0.f),
 		grainPosition(0.f), grainSpray(0.f), grainScan(1.f), grainShape(0.f), grainDetune(0.f),
 		grainSpread(0.f), holdPhase(0), interp(0), loopFade(0), sampleRate(48000.f),
-		pitchShift(NULL), shiftIn(NULL), shiftOut(NULL) {}
+		pitchShift(NULL), shiftIn(NULL), shiftOut(NULL), periodCache(NULL), simd4(NULL) {}
 };
 
 // XFX Wave uses the pitch-input channel count, and 1 when that input is empty.
@@ -268,3 +276,8 @@ void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse, int grainPha
 // One voice. Engine 0 is tape, 1 is resample, 2 is stretch, 3 is grain.
 // BLUR is applied after the engine and is a straight copy when the amount is 0.
 void samplerVoiceRender(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR);
+
+// Two RESAMPLE voices through one 4-lane filter when their ratios match.
+// Falls back to two scalar renders when the SIMD resampler is absent or the
+// ratios differ.
+void samplerVoiceRenderPair(SamplerVoice& a, SamplerVoice& b, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& ra, const SamplerRender& rb, float& aL, float& aR, float& bL, float& bR);

@@ -18,6 +18,8 @@ Playback follows the same polyphony as XFX Wave and XFX F-35. The channel count 
 
 Key zones, edited from the right-click menu and stored in the patch, map a key range and a velocity range onto a slice of the loop. Velocity comes from a CV input assigned to Velocity, 0 to 10 V. Pitch tracking is per zone, relative to a root note. The recorder itself stays mono, and polyphonic audio inputs are summed into it.
 
+RESAMPLE pitches with the CCRMA resampler. On x86-64, other than Windows, two voices share one 4-lane `blamsoft_resampler` from [Blamsoft/Resample](https://github.com/Blamsoft/Resample) (`8ed7d13`, MIT). The header is `src/blamsoft_resampler32x4.hpp`. Windows and ARM64 keep the scalar `resample_t` in this repository.
+
 Product manual: [docs/XFX-Sampler-manual.md](docs/XFX-Sampler-manual.md).
 
 Headless checks, including the Chain checks:
