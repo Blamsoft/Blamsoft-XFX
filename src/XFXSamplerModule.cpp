@@ -1264,9 +1264,55 @@ struct XFXSamplerModule : Module {
 		json_object_set_new(root, "audio", audio);
 		json_object_set_new(root, "active", json_integer(store.active));
 		json_object_set_new(root, "rev", json_integer(params[FN_REV].getValue() > 0.5f ? 1 : 0));
-		json_object_set_new(root, "mult", json_integer(params[FN_MULT].getValue() > 0.5f ? 1 : 0));
-		json_object_set_new(root, "ins", json_integer(params[FN_INS].getValue() > 0.5f ? 1 : 0));
 		return root;
+	}
+
+	// Multiply and Insert record into the buffer. They are not playback
+	// state, so a restore, reset, or paste must not leave them running.
+	void disarmRecording() {
+		params[FN_REC].setValue(0.f);
+		params[FN_PLAY].setValue(0.f);
+		params[FN_ODUB].setValue(0.f);
+		params[FN_SWAP].setValue(0.f);
+		params[FN_LOAD].setValue(0.f);
+		params[FN_CROP].setValue(0.f);
+		params[FN_UNDO].setValue(0.f);
+		params[FN_MULT].setValue(0.f);
+		params[FN_INS].setValue(0.f);
+		historyAbort(recHist);
+		historyAbort(odubHist);
+		historyAbort(multHist);
+		historyAbort(insHist);
+		recHist = -1;
+		odubHist = -1;
+		multHist = -1;
+		insHist = -1;
+		recOn = 0;
+		recArm = 0;
+		recLatched = 0;
+		recClosing = 0;
+		playOn = 0;
+		odubOn = 0;
+		odubArm = 0;
+		odubLive = 0;
+		multOn = 0;
+		insOn = 0;
+		swapOn = 0;
+		swapArmed = 0;
+	}
+
+	void fromJson(json_t* rootJ) override {
+		Module::fromJson(rootJ);
+		// Paste and duplicate copy the param blob after the module is built.
+		// fromJson applies that blob, then dataFromJson. Disarm again so a
+		// param restore cannot leave Multiply or Insert running.
+		disarmRecording();
+		json_t* data = json_object_get(rootJ, "data");
+		if (data) {
+			json_t* rev = json_object_get(data, "rev");
+			if (rev)
+				params[FN_REV].setValue(json_integer_value(rev) ? 1.f : 0.f);
+		}
 	}
 
 	void dataFromJson(json_t* root) override {
@@ -1371,22 +1417,10 @@ struct XFXSamplerModule : Module {
 				jsonAudio |= 1 << b;
 			}
 		}
-		params[FN_REC].setValue(0.f);
-		params[FN_PLAY].setValue(0.f);
-		params[FN_ODUB].setValue(0.f);
-		params[FN_SWAP].setValue(0.f);
-		params[FN_LOAD].setValue(0.f);
-		params[FN_CROP].setValue(0.f);
-		params[FN_UNDO].setValue(0.f);
+		disarmRecording();
 		json_t* rev = json_object_get(root, "rev");
 		if (rev)
 			params[FN_REV].setValue(json_integer_value(rev) ? 1.f : 0.f);
-		json_t* mult = json_object_get(root, "mult");
-		if (mult)
-			params[FN_MULT].setValue(json_integer_value(mult) ? 1.f : 0.f);
-		json_t* ins = json_object_get(root, "ins");
-		if (ins)
-			params[FN_INS].setValue(json_integer_value(ins) ? 1.f : 0.f);
 		json_t* act = json_object_get(root, "active");
 		if (act)
 			store.active = json_integer_value(act) ? 1 : 0;
@@ -5037,10 +5071,11 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(XFXSamplerModule::VOCT_INPUT == 0 && XFXSamplerModule::GATE_INPUT == 1 && XFXSamplerModule::VEL_INPUT == 2, "v/oct, gate, and vel lead the input ids");
 		fails += samplerFail(XFXSamplerModule::CV1_INPUT == 3 && XFXSamplerModule::REC_GATE_INPUT == XFXSamplerModule::NUM_INPUTS - 1, "input ids follow the jacks");
 		fresh->params[XFXSamplerModule::FN_MULT].setValue(1.f);
+		fresh->params[XFXSamplerModule::FN_INS].setValue(1.f);
 		json_t* old = json_object();
 		fresh->dataFromJson(old);
 		fails += samplerFail(fresh->params[XFXSamplerModule::PLAY_MODE].getValue() < 0.5f, "loading does not force loop mode");
-		fails += samplerFail(fresh->params[XFXSamplerModule::FN_MULT].getValue() > 0.5f, "a patch without a multiply key leaves the latch alone");
+		fails += samplerFail(fresh->params[XFXSamplerModule::FN_MULT].getValue() < 0.5f && fresh->params[XFXSamplerModule::FN_INS].getValue() < 0.5f, "loading turns multiply and insert off");
 		json_decref(old);
 		json_t* saved = fresh->dataToJson();
 		json_t* ver = json_object_get(saved, "version");
@@ -5615,11 +5650,68 @@ int samplerCheckAll(const char* pluginDir) {
 		json_decref(saved);
 		fails += samplerFail(back->store.active == 1, "the patch restores the active buffer");
 		fails += samplerFail(back->params[XFXSamplerModule::FN_REV].getValue() > 0.5f, "the patch restores the reverse latch");
-		fails += samplerFail(back->params[XFXSamplerModule::FN_MULT].getValue() > 0.5f, "the patch restores multiply");
+		fails += samplerFail(back->params[XFXSamplerModule::FN_MULT].getValue() < 0.5f, "the patch does not restore multiply");
 		fails += samplerFail(back->params[XFXSamplerModule::FN_PLAY].getValue() < 0.5f, "play stays off when a patch loads");
 		fails += samplerFail(back->params[XFXSamplerModule::FN_REC].getValue() < 0.5f, "record stays off when a patch loads");
 		delete back;
 		delete edit;
+	}
+	{
+		// Multiply and Insert must not survive a reload. Rack restores params
+		// before dataFromJson, which is also what duplicate and paste do.
+		XFXSamplerModule* src = new XFXSamplerModule;
+		src->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		src->params[XFXSamplerModule::LOOP_FEEDBACK].setValue(1.f);
+		const int n = 32;
+		for (int i = 0; i < n; i++)
+			src->store.write(0, i, 0.15f * (float)((i % 5) + 1), -0.05f);
+		src->params[XFXSamplerModule::FN_MULT].setValue(1.f);
+		src->params[XFXSamplerModule::FN_INS].setValue(1.f);
+		src->params[XFXSamplerModule::FN_REV].setValue(1.f);
+		src->store.active = 1;
+		json_t* data = src->dataToJson();
+		XFXSamplerModule* dst = new XFXSamplerModule;
+		// Rack applies the param blob, including Multiply and Insert, before dataFromJson.
+		for (int i = 0; i < XFXSamplerModule::NUM_PARAMS; i++)
+			dst->params[i].setValue(src->params[i].getValue());
+		dst->dataFromJson(data);
+		json_decref(data);
+		fails += samplerFail(dst->params[XFXSamplerModule::FN_MULT].getValue() < 0.5f && dst->params[XFXSamplerModule::FN_INS].getValue() < 0.5f, "paste turns multiply and insert off");
+		fails += samplerFail(dst->params[XFXSamplerModule::FN_REV].getValue() > 0.5f, "paste keeps reverse");
+		fails += samplerFail(dst->store.active == 1, "paste keeps the active buffer");
+		dst->params[XFXSamplerModule::FN_MULT].setValue(1.f);
+		dst->params[XFXSamplerModule::FN_INS].setValue(1.f);
+		json_t* again = src->dataToJson();
+		dst->dataFromJson(again);
+		json_decref(again);
+		dst->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+		dst->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(5.f, 0);
+		dst->params[XFXSamplerModule::LOOP_FEEDBACK].setValue(1.f);
+		for (int i = 0; i < 4; i++)
+			dst->process(pargs);
+		int loadedN = dst->store.length(0);
+		std::vector<float> holdL((size_t)loadedN), holdR((size_t)loadedN);
+		for (int i = 0; i < loadedN; i++)
+			dst->store.read(0, i, holdL[(size_t)i], holdR[(size_t)i]);
+		for (int i = 0; i < 200; i++)
+			dst->process(pargs);
+		dst->drainHistory();
+		bool same = dst->store.length(0) == loadedN && loadedN == n;
+		for (int i = 0; same && i < loadedN; i++) {
+			float dl = 0.f, dr = 0.f;
+			dst->store.read(0, i, dl, dr);
+			if (dl != holdL[(size_t)i] || dr != holdR[(size_t)i])
+				same = false;
+		}
+		fails += samplerFail(same, "reloading with multiply and insert on leaves the buffer bit-identical");
+		fails += samplerFail(dst->takeParked() == 0, "reloading with multiply and insert on pushes no history");
+		fails += samplerFail(dst->params[XFXSamplerModule::FN_MULT].getValue() < 0.5f && dst->params[XFXSamplerModule::FN_INS].getValue() < 0.5f, "reload leaves multiply and insert off");
+		dst->params[XFXSamplerModule::FN_MULT].setValue(1.f);
+		dst->params[XFXSamplerModule::FN_INS].setValue(1.f);
+		dst->onReset({});
+		fails += samplerFail(dst->params[XFXSamplerModule::FN_MULT].getValue() < 0.5f && dst->params[XFXSamplerModule::FN_INS].getValue() < 0.5f, "reset turns multiply and insert off");
+		delete dst;
+		delete src;
 	}
 	{
 		XFXSamplerModule* rt = new XFXSamplerModule;
