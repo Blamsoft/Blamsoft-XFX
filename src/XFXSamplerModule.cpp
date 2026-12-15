@@ -5551,6 +5551,80 @@ int samplerCheckAll(const char* pluginDir) {
 				std::printf("pad OFF speed %.2f bursts %d onset %d dur %d\n", shotSpeeds[si], bursts, onset, dur);
 				fails += samplerFail(bursts == 1, "padded one-shot OFF reference is a single burst");
 			}
+			// Local sinusoid fit over 10 ms windows, skipping the first and last
+			// 2 ms. A hard period join shows up here even when a long FFT does not.
+			auto fitDb = [&](const std::vector<float>& y, int onset, int dur, double hz) -> float {
+				int edge = (int)(0.002f * sr);
+				int win = (int)(0.010f * sr);
+				int step = (int)(0.005f * sr);
+				int a = onset + edge;
+				int b = onset + dur - edge;
+				if (b - a < win)
+					return 0.f;
+				double omega = 2.0 * 3.141592653589793 * hz / (double)sr;
+				float worst = -200.f;
+				for (int s = a; s + win <= b; s += step) {
+					double ss = 0, cc = 0, sc = 0, sy = 0, cy = 0, yy = 0;
+					for (int i = 0; i < win; i++) {
+						double sn = std::sin(omega * (double)i);
+						double cs = std::cos(omega * (double)i);
+						double v = (double)y[(size_t)(s + i)];
+						ss += sn * sn;
+						cc += cs * cs;
+						sc += sn * cs;
+						sy += sn * v;
+						cy += cs * v;
+						yy += v * v;
+					}
+					double det = ss * cc - sc * sc;
+					if (std::fabs(det) < 1e-18 || yy < 1e-18)
+						continue;
+					double A = (sy * cc - cy * sc) / det;
+					double B = (cy * ss - sy * sc) / det;
+					double err = yy - A * sy - B * cy;
+					if (err < 0.0)
+						err = 0.0;
+					float db = (float)(10.0 * std::log10(err / yy + 1e-30));
+					if (db > worst)
+						worst = db;
+				}
+				return worst;
+			};
+			auto harmDb = [&](const std::vector<float>& y, int onset, int dur, double hz) -> float {
+				int edge = (int)(0.002f * sr);
+				int a = onset + edge;
+				int b = onset + dur - edge;
+				const int N = 8192;
+				if (b - a < N)
+					return 0.f;
+				int start = a + (b - a - N) / 2;
+				auto goer = [&](double freq) -> double {
+					double w = 2.0 * 3.141592653589793 * freq / (double)sr;
+					double coeff = 2.0 * std::cos(w);
+					double s1 = 0, s2 = 0;
+					for (int i = 0; i < N; i++) {
+						double p = ((double)i + 0.5) / (double)N;
+						double bw = 0.35875 - 0.48829 * std::cos(2.0 * 3.141592653589793 * p) + 0.14128 * std::cos(4.0 * 3.141592653589793 * p) - 0.01168 * std::cos(6.0 * 3.141592653589793 * p);
+						double v = (double)y[(size_t)(start + i)] * bw;
+						double s0 = v + coeff * s1 - s2;
+						s2 = s1;
+						s1 = s0;
+					}
+					return s1 * s1 + s2 * s2 - coeff * s1 * s2;
+				};
+				double fund = goer(hz);
+				float worst = -200.f;
+				for (int h = 2; h < 24; h++) {
+					double f = hz * (double)h;
+					if (f >= 20000.0)
+						break;
+					double p = goer(f);
+					float db = (float)(10.0 * std::log10(p / fund + 1e-30));
+					if (db > worst)
+						worst = db;
+				}
+				return worst;
+			};
 			for (int mi = 0; mi < 2; mi++) {
 				for (int si = 0; si < 2; si++) {
 					for (int pi = 0; pi < 8; pi++) {
@@ -5569,8 +5643,10 @@ int samplerCheckAll(const char* pluginDir) {
 						toneOf(y, onset, dur, hz, spur, spurHz, spur2Hz, spur2Db);
 						float expect = 440.f * std::pow(2.f, shotSt[pi] / 12.f);
 						float cents = hz > 1.f ? (float)(1200.0 * std::log(hz / expect) / std::log(2.0)) : 999.f;
-						std::printf("pad mode %d %+.0f st speed %.2f bursts %d onset %d (%d) dur %d (%d) %.2f Hz %+.2f c spur %.1f dB at %.0f Hz\n",
-							shotModes[mi], shotSt[pi], shotSpeeds[si], bursts, onset, onset - padOn[si], dur, dur - padDur[si], hz, cents, spur, spurHz);
+						float fit = fitDb(y, onset, dur, (double)expect);
+						float harm = harmDb(y, onset, dur, (double)expect);
+						std::printf("pad mode %d %+.0f st speed %.2f bursts %d onset %d (%d) dur %d (%d) %.2f Hz %+.2f c spur %.1f dB at %.0f Hz fit %.1f dB harm %.1f dB\n",
+							shotModes[mi], shotSt[pi], shotSpeeds[si], bursts, onset, onset - padOn[si], dur, dur - padDur[si], hz, cents, spur, spurHz, fit, harm);
 						char msg[180];
 						std::snprintf(msg, sizeof msg, "padded one-shot mode %d %+.0f st speed %.2f is a single burst", shotModes[mi], shotSt[pi], shotSpeeds[si]);
 						fails += samplerFail(bursts == 1, msg);
@@ -5582,6 +5658,10 @@ int samplerCheckAll(const char* pluginDir) {
 						fails += samplerFail(std::fabs(cents) <= 5.f, msg);
 						std::snprintf(msg, sizeof msg, "padded one-shot mode %d %+.0f st speed %.2f spur under -60 dB", shotModes[mi], shotSt[pi], shotSpeeds[si]);
 						fails += samplerFail(spur <= -60.f, msg);
+						std::snprintf(msg, sizeof msg, "padded one-shot mode %d %+.0f st speed %.2f sinusoid fit under -60 dB", shotModes[mi], shotSt[pi], shotSpeeds[si]);
+						fails += samplerFail(fit <= -60.f, msg);
+						std::snprintf(msg, sizeof msg, "padded one-shot mode %d %+.0f st speed %.2f harmonic spur under -60 dB", shotModes[mi], shotSt[pi], shotSpeeds[si]);
+						fails += samplerFail(harm <= -60.f, msg);
 					}
 				}
 			}

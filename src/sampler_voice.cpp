@@ -1058,16 +1058,15 @@ static float clampEnergy(SamplerStore& store, int buffer, int origin, int length
 	return e;
 }
 
-// The integer hop keeps the steady tone on the same grid as Loop. That hop is
-// longer than the 2 ms timing window, so once the pitch read steps into the
-// silence after the tone it has to come back by single periods. A fractional
-// period lands on the same phase through the cubic reader.
-static void pullOntoSound(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, double dir, float timelineEnergy) {
-	if (!(voice.stretchPeriod >= 2.0) || timelineEnergy < 1e-8f)
+// The steady hop is an integer number of cycles, the same splice Loop uses, so
+// the samples on either side match. Stepping back by one measured period is not
+// that splice: the period is not an integer sample count, and the join clicks.
+// Before the pitch read reaches the silence after the tone, repeat that integer
+// hop instead, while both sides are still inside the tone.
+static void pullOntoSound(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, double dir, int lookahead) {
+	int hop = voice.stretchHop;
+	if (hop < 2)
 		return;
-	// The speed position has to be inside the tone. A window that only looks
-	// forward would see the tone while the read is still in the opening silence
-	// and the pull would skip the attack.
 	float at = 0.f;
 	for (int k = -4; k <= 3; k++) {
 		float l, r;
@@ -1076,20 +1075,26 @@ static void pullOntoSound(SamplerVoice& voice, SamplerStore& store, int buffer, 
 	}
 	if (at < 1e-8f)
 		return;
+	if (lookahead < 1)
+		lookahead = 1;
+	if (lookahead > 64)
+		lookahead = 64;
 	int guard = 0;
-	while (guard < 16) {
+	while (guard < 4) {
 		bool ahead = dir > 0.0 ? voice.resampleCursor > voice.analysis : voice.resampleCursor < voice.analysis;
 		if (!ahead)
 			break;
-		if (clampEnergy(store, buffer, origin, length, voice.resampleCursor, dir) >= 1e-8f)
+		float here = clampEnergy(store, buffer, origin, length, voice.resampleCursor, dir);
+		float soon = clampEnergy(store, buffer, origin, length, voice.resampleCursor + (double)lookahead * dir, dir);
+		if (here >= 1e-8f && soon >= 1e-8f)
 			break;
-		// Jump back only when that lands on the tone. Silence behind the cursor
-		// is the opening, and stepping back would move away from the attack.
-		double landed = voice.resampleCursor - voice.stretchPeriod * dir;
+		double landed = voice.resampleCursor - (double)hop * dir;
 		if (clampEnergy(store, buffer, origin, length, landed, dir) < 1e-8f)
 			break;
+		if (clampEnergy(store, buffer, origin, length, landed + (double)lookahead * dir, dir) < 1e-8f)
+			break;
 		voice.resampleCursor = landed;
-		voice.resampleEmitted -= voice.stretchPeriod;
+		voice.resampleEmitted -= (double)hop;
 		guard++;
 	}
 }
@@ -1259,7 +1264,7 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 			}
 		}
 		if (clampEnds)
-			pullOntoSound(voice, store, buffer, origin, length, dir, ahead);
+			pullOntoSound(voice, store, buffer, origin, length, dir, kMax);
 		int guardMax = 8 + (int)pitch;
 		if (guardMax > 64)
 			guardMax = 64;
@@ -1456,8 +1461,8 @@ void samplerVoiceRenderPair(SamplerVoice& a, SamplerVoice& b, SamplerStore& stor
 			}
 		}
 		if (ra.loopFade <= 1) {
-			pullOntoSound(a, store, buffer, origin, length, dir, aheadA);
-			pullOntoSound(b, store, buffer, origin, length, dir, aheadA);
+			pullOntoSound(a, store, buffer, origin, length, dir, kMax);
+			pullOntoSound(b, store, buffer, origin, length, dir, kMax);
 		}
 		int guardMax = 8 + (int)pitch;
 		if (guardMax > 64)
