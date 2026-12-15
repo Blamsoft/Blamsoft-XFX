@@ -526,6 +526,29 @@ struct XFXSamplerModule : Module {
 	int clockTimer;
 	int clockPeriod;
 	int beatCount;
+	// Tempo fit. Fit length 0 is Off, -1 is Auto, and a positive value is a
+	// beat count. Fit mode 0 is varispeed, 1 keeps pitch through STRETCH.
+	// beatLen is the recorded length of that buffer, in beats. Zero means the
+	// buffer was loaded or recorded with SYNC unpatched, so Fit length applies.
+	std::atomic<int> fitLength;
+	std::atomic<int> fitMode;
+	std::atomic<int> beatLen[2];
+	int clockAvg[4];
+	int clockAvgN;
+	int clockAvgPos;
+	double tempoSpb;
+	int tempoLive;
+	int syncBeat;
+	double syncFrac;
+	double fitMul;
+	double fitAvgSeen;
+	int fitSlewLeft;
+	int recBeatEdges;
+	int recBeatSync;
+	int recTrackBeats;
+	double fitCorrect[kSamplerVoices];
+	int fitCorrectLeft[kSamplerVoices];
+	int fitCorrectSpan[kSamplerVoices];
 	int recClosing;
 	int recLatched;
 	int sampleRateHeld;
@@ -770,6 +793,10 @@ struct XFXSamplerModule : Module {
 		cropFlash = 0;
 		cropThresholdDb = -60.f;
 		monitorMix = 0.f;
+		fitLength.store(0);
+		fitMode.store(0);
+		beatLen[0].store(0);
+		beatLen[1].store(0);
 		jsonAudio = 0;
 		loadedPath[0].clear();
 		loadedPath[1].clear();
@@ -837,6 +864,25 @@ struct XFXSamplerModule : Module {
 		clockTimer = 0;
 		clockPeriod = 0;
 		beatCount = 0;
+		for (int i = 0; i < 4; i++)
+			clockAvg[i] = 0;
+		clockAvgN = 0;
+		clockAvgPos = 0;
+		tempoSpb = 0.0;
+		tempoLive = 0;
+		syncBeat = 0;
+		syncFrac = 0.0;
+		fitMul = 1.0;
+		fitAvgSeen = -1.0;
+		fitSlewLeft = 0;
+		recBeatEdges = 0;
+		recBeatSync = 0;
+		recTrackBeats = 0;
+		for (int c = 0; c < kSamplerVoices; c++) {
+			fitCorrect[c] = 0.0;
+			fitCorrectLeft[c] = 0;
+			fitCorrectSpan[c] = 0;
+		}
 		recClosing = 0;
 		recLatched = 0;
 		sampleRateHeld = 48000;
@@ -1212,6 +1258,10 @@ struct XFXSamplerModule : Module {
 		cvAssign[2] = PLAY_LENGTH;
 		cropFlash = 0;
 		cropThresholdDb = -60.f;
+		fitLength.store(0);
+		fitMode.store(0);
+		beatLen[0].store(0);
+		beatLen[1].store(0);
 		store.clear(0);
 		store.clear(1);
 		resetTransport();
@@ -1259,12 +1309,94 @@ struct XFXSamplerModule : Module {
 			json_t* one = samplerBufferToJson(store, b, rate);
 			if (!loadedPath[b].empty())
 				json_object_set_new(one, "path", json_string(loadedPath[b].c_str()));
+			json_object_set_new(one, "beats", json_integer(beatLen[b].load()));
 			json_array_append_new(audio, one);
 		}
 		json_object_set_new(root, "audio", audio);
 		json_object_set_new(root, "active", json_integer(store.active));
 		json_object_set_new(root, "rev", json_integer(params[FN_REV].getValue() > 0.5f ? 1 : 0));
+		json_object_set_new(root, "fitLength", json_integer(fitLength.load()));
+		json_object_set_new(root, "fitMode", json_integer(fitMode.load()));
 		return root;
+	}
+
+	// Nearest of 1, 2, 4, 8, 16, 32, and 64. Distance is logarithmic, and a
+	// tie keeps the longer count.
+	int nearestFitBeats(double beats) const {
+		static const int choices[] = {1, 2, 4, 8, 16, 32, 64};
+		if (!(beats > 0.0))
+			return 1;
+		int best = 1;
+		double bestD = 1e300;
+		for (int i = 0; i < 7; i++) {
+			double d = std::fabs(std::log(beats) - std::log((double)choices[i]));
+			if (d <= bestD) {
+				bestD = d;
+				best = choices[i];
+			}
+		}
+		return best;
+	}
+
+	int resolvedBeats(int buffer, int length, double spb) const {
+		if (buffer < 0 || buffer > 1)
+			return 0;
+		int recorded = beatLen[buffer].load();
+		if (recorded > 0)
+			return recorded;
+		int choice = fitLength.load();
+		if (choice == 0)
+			return 0;
+		if (choice < 0) {
+			if (!(spb > 1.0) || length < 2)
+				return 0;
+			return nearestFitBeats((double)length / spb);
+		}
+		if (choice > 8192)
+			choice = 8192;
+		return choice;
+	}
+
+	void scaleBeats(int buffer, int oldLen, int newLen) {
+		if (buffer < 0 || buffer > 1 || oldLen <= 0 || newLen <= 0)
+			return;
+		int b = beatLen[buffer].load();
+		if (b <= 0)
+			return;
+		double scaled = (double)b * (double)newLen / (double)oldLen;
+		int n = (int)(scaled + 0.5);
+		if (n < 1)
+			n = 1;
+		if (n > 8192)
+			n = 8192;
+		beatLen[buffer].store(n);
+	}
+
+	void commitRecordedBeats(bool closedOnEdge) {
+		if (!recTrackBeats || recBuffer < 0 || recBuffer > 1)
+			return;
+		recTrackBeats = 0;
+		if (!recBeatSync || recBeatEdges <= 0) {
+			beatLen[recBuffer].store(0);
+			return;
+		}
+		int n = recBeatEdges;
+		if (!closedOnEdge && clockPeriod > 0 && clockTimer > clockPeriod / 2)
+			n++;
+		if (n < 1)
+			n = 1;
+		if (n > 8192)
+			n = 8192;
+		beatLen[recBuffer].store(n);
+	}
+
+	double clockInto(int beats) const {
+		if (beats < 1)
+			return 0.0;
+		double into = std::fmod((double)syncBeat + syncFrac, (double)beats);
+		if (into < 0.0)
+			into += (double)beats;
+		return into;
 	}
 
 	// Multiply and Insert record into the buffer. They are not playback
@@ -1414,9 +1546,26 @@ struct XFXSamplerModule : Module {
 					if (loadThread.joinable())
 						loadThread.join();
 				}
+				json_t* beats = json_object_get(one, "beats");
+				int nb = beats ? (int)json_integer_value(beats) : 0;
+				if (nb < 0)
+					nb = 0;
+				if (nb > 8192)
+					nb = 8192;
+				beatLen[b].store(nb);
 				jsonAudio |= 1 << b;
 			}
 		}
+		json_t* fitL = json_object_get(root, "fitLength");
+		if (fitL)
+			fitLength.store((int)json_integer_value(fitL));
+		else
+			fitLength.store(0);
+		json_t* fitM = json_object_get(root, "fitMode");
+		if (fitM)
+			fitMode.store(json_integer_value(fitM) ? 1 : 0);
+		else
+			fitMode.store(0);
 		disarmRecording();
 		json_t* rev = json_object_get(root, "rev");
 		if (rev)
@@ -1576,6 +1725,7 @@ struct XFXSamplerModule : Module {
 				loopClock = 0.0;
 		}
 		store.setLength(buffer, half);
+		scaleBeats(buffer, len, half);
 		if (slot >= 0)
 			historyClose(slot);
 	}
@@ -1590,6 +1740,7 @@ struct XFXSamplerModule : Module {
 		int base = store.origin[buffer];
 		armSeam(32);
 		store.setLength(buffer, insertBase + added);
+		scaleBeats(buffer, insertBase, insertBase + added);
 		store.armInsert(buffer, head, added, src, base);
 		baseLen = 0;
 	}
@@ -1799,6 +1950,8 @@ struct XFXSamplerModule : Module {
 			userLoadBits.fetch_and(~(1 << b));
 			quietInstalled[b] = quiet || !user;
 			if (user)
+				beatLen[b].store(0);
+			if (user)
 				loadHist[b] = historyOpen(b, kHistLoad, "XFX Sampler load");
 		}
 		store.serviceHandoff();
@@ -1860,14 +2013,35 @@ struct XFXSamplerModule : Module {
 		if (clockEdge) {
 			int minPeriod = (int)(0.015f * args.sampleRate);
 			int maxPeriod = (int)(2.f * args.sampleRate);
-			if (clockTimer >= minPeriod && clockTimer <= maxPeriod)
+			if (clockTimer >= minPeriod && clockTimer <= maxPeriod) {
 				clockPeriod = clockTimer;
+				// The edge sample is not counted in clockTimer, so a beat is one sample longer.
+				int spb = clockTimer + 1;
+				clockAvg[clockAvgPos] = spb;
+				clockAvgPos = (clockAvgPos + 1) & 3;
+				if (clockAvgN < 4)
+					clockAvgN++;
+				double sum = 0.0;
+				for (int i = 0; i < clockAvgN; i++)
+					sum += (double)clockAvg[i];
+				tempoSpb = sum / (double)clockAvgN;
+				tempoLive = 1;
+			}
 			clockTimer = 0;
 			beatCount++;
 			loopBeat++;
+			if (tempoLive) {
+				syncBeat++;
+				syncFrac = 0.0;
+			}
 		}
 		else {
 			clockTimer++;
+			if (tempoLive && tempoSpb > 1.0) {
+				syncFrac = (double)clockTimer / tempoSpb;
+				if (syncFrac > 0.999)
+					syncFrac = 0.999;
+			}
 		}
 		lastSync = sync;
 
@@ -1908,6 +2082,7 @@ struct XFXSamplerModule : Module {
 		bool boundary = quantize <= 0 || clockPeriod <= 0 || (clockEdge && barOk);
 		if (recButton && !recOn)
 			recArm = 1;
+		bool justLatched = false;
 		if (recArm && !recLatched && boundary) {
 			recLatched = 1;
 			recArm = 0;
@@ -1944,7 +2119,20 @@ struct XFXSamplerModule : Module {
 					loopClock = 0.0;
 				}
 			}
+			justLatched = true;
 		}
+		if (justLatched) {
+			// A cleared take learns its length from the clock. A punch into an
+			// existing loop keeps the beat count it already has.
+			bool cleared = recAway || store.length(recBuffer) < 2;
+			recTrackBeats = cleared ? 1 : 0;
+			recBeatEdges = 0;
+			recBeatSync = inputs[SYNC_INPUT].isConnected() ? 1 : 0;
+			if (recTrackBeats && recBuffer >= 0 && recBuffer <= 1)
+				beatLen[recBuffer].store(0);
+		}
+		if (recLatched && !justLatched && recTrackBeats && recBeatSync && clockEdge)
+			recBeatEdges++;
 		if (recHist >= 0 && recLatched == 0 && recClosing == 0) {
 			historyClose(recHist);
 			recHist = -1;
@@ -1957,6 +2145,7 @@ struct XFXSamplerModule : Module {
 				recArm = 0;
 				if (mode == 1)
 					punchOutLeft = 32;
+				commitRecordedBeats(false);
 			}
 		}
 		if (recClosing && boundary) {
@@ -1965,6 +2154,7 @@ struct XFXSamplerModule : Module {
 			recArm = 0;
 			if (mode == 1)
 				punchOutLeft = 32;
+			commitRecordedBeats(clockEdge != 0);
 		}
 		if (!recButton && !recClosing)
 			recArm = recLatched ? recArm : 0;
@@ -2115,6 +2305,7 @@ struct XFXSamplerModule : Module {
 			multPos = len;
 		}
 		if (multHist >= 0 && !mult) {
+			scaleBeats(store.active, baseLen, store.length(store.active));
 			historyClose(multHist);
 			multHist = -1;
 		}
@@ -2184,7 +2375,8 @@ struct XFXSamplerModule : Module {
 			divideLoop();
 
 		int play = params[FN_PLAY].getValue() > 0.5f ? 1 : 0;
-		if (play && !playOn) {
+		bool playStarted = play && !playOn;
+		if (playStarted) {
 		armSeek = 1;
 		loopClock = 0.0;
 		pongSign = 1;
@@ -2201,8 +2393,60 @@ struct XFXSamplerModule : Module {
 			playSign = -playSign;
 		if (direction == 2)
 			playSign *= pongSign;
+		// Tempo fit is the choice of patching SYNC. It follows Loop and Loop
+		// gated, including the PLAY transport. One-shot notes keep their pitch.
+		bool fitLoop = playMode == kModeLoop || playMode == kModeLoopGate;
+		int fitBeats = 0;
+		bool fitActive = false;
+		float fitTime = 1.f;
+		if (fitLoop && inputs[SYNC_INPUT].isConnected() && tempoLive && tempoSpb > 1.0 && len >= 2) {
+			fitBeats = resolvedBeats(store.active, len, tempoSpb);
+			if (fitBeats > 0) {
+				double target = (double)len / ((double)fitBeats * tempoSpb);
+				if (target < 0.25)
+					target = 0.25;
+				if (target > 8.0)
+					target = 8.0;
+				if (fitAvgSeen < 0.0) {
+					fitMul = target;
+					fitSlewLeft = 0;
+				}
+				else if (fitAvgSeen != tempoSpb) {
+					fitSlewLeft = (int)(0.02 * args.sampleRate);
+					if (fitSlewLeft < 1)
+						fitSlewLeft = 1;
+				}
+				else if (fitSlewLeft > 0) {
+					double tau = 0.02 * args.sampleRate;
+					if (tau < 1.0)
+						tau = 1.0;
+					fitMul += (target - fitMul) * (1.0 - std::exp(-1.0 / tau));
+					fitSlewLeft--;
+					if (fitSlewLeft == 0)
+						fitMul = target;
+				}
+				else {
+					fitMul = target;
+				}
+				fitAvgSeen = tempoSpb;
+				fitActive = true;
+				fitTime = (float)fitMul;
+			}
+		}
+		if (!fitActive) {
+			fitMul = 1.0;
+			fitAvgSeen = -1.0;
+			fitSlewLeft = 0;
+		}
+		if (playStarted && fitActive && fitBeats > 0) {
+			double into = clockInto(fitBeats);
+			loopClock = into / (double)fitBeats * (double)len;
+		}
 		if (playMode == kModeLoop && play && len >= 2 && !mult) {
-			loopClock += (double)playSign;
+			double clockStep = (double)playSign;
+			if (fitActive)
+				clockStep *= fitMul;
+			loopClock += clockStep;
 			if (direction == 2) {
 				if (loopClock >= (double)len || loopClock < 0.0) {
 					if (loopClock >= (double)len)
@@ -2395,6 +2639,7 @@ struct XFXSamplerModule : Module {
 				}
 				store.setOrigin(store.active, base + origin);
 				store.setLength(store.active, win);
+				scaleBeats(store.active, len, win);
 				params[PLAY_START].setValue(0.f);
 				params[PLAY_LENGTH].setValue(1.f);
 				len = win;
@@ -2455,6 +2700,7 @@ struct XFXSamplerModule : Module {
 						int base = store.origin[store.active];
 						store.setOrigin(store.active, base + start);
 						store.setLength(store.active, span);
+						scaleBeats(store.active, len, span);
 						params[PLAY_START].setValue(0.f);
 						params[PLAY_LENGTH].setValue(1.f);
 						len = span;
@@ -2686,6 +2932,55 @@ struct XFXSamplerModule : Module {
 				render.timeRate = usedSpeed;
 				render.pitchRatio = musical;
 			}
+			if (fitActive) {
+				int keepPitch = fitMode.load() == 1;
+				if (keepPitch) {
+					render.engine = 2;
+					render.timeRate = usedSpeed * fitTime;
+					render.pitchRatio = musical;
+				}
+				else if (engine == 0) {
+					render.timeRate = usedSpeed * fitTime;
+					render.pitchRatio = ratio;
+				}
+				else if (engine == 1) {
+					render.timeRate = speed * fitTime;
+					render.pitchRatio = pitched * fitTime;
+				}
+				else {
+					render.timeRate = usedSpeed * fitTime;
+					render.pitchRatio = musical * fitTime;
+				}
+				// A stable clock already lands on the downbeat. A small miss is
+				// spread across the next beat so the loop does not click.
+				bool plain = std::fabs(ratio - 1.f) < 0.001f && std::fabs(std::fabs(speed) - 1.f) < 0.02f;
+				bool whole = origin == 0 && win == len;
+				if (!armSeek && !voices[c].seek && !keepPitch && engine == 0 && plain && whole && clockEdge && fitBeats > 0 && (syncBeat % fitBeats) == 0) {
+					double err = voices[c].phase;
+					if (err > (double)win * 0.5)
+						err -= (double)win;
+					if (err < -1.0 || err > 1.0) {
+						fitCorrect[c] = err;
+						int span = (int)tempoSpb;
+						if (span < 1)
+							span = 1;
+						fitCorrectSpan[c] = span;
+						fitCorrectLeft[c] = span;
+					}
+				}
+				if (!armSeek && !voices[c].seek && !keepPitch && engine == 0 && plain && fitCorrectLeft[c] > 0 && fitCorrectSpan[c] > 0) {
+					float corr = (float)(-fitCorrect[c] / (double)fitCorrectSpan[c]);
+					float cap = 0.02f * std::fabs(render.timeRate);
+					if (cap < 1e-4f)
+						cap = 1e-4f;
+					if (corr > cap)
+						corr = cap;
+					if (corr < -cap)
+						corr = -cap;
+					render.timeRate += corr;
+					fitCorrectLeft[c]--;
+				}
+			}
 			render.interp = interp;
 			render.sampleRate = args.sampleRate;
 			render.blur = blur;
@@ -2712,8 +3007,15 @@ struct XFXSamplerModule : Module {
 					fade = win / 4;
 				render.loopFade = fade;
 			}
-			if ((voices[c].seek || armSeek) && win >= 2)
+			bool didSeek = (voices[c].seek || armSeek) && win >= 2;
+			if (didSeek)
 				samplerVoiceSeek(voices[c], win, playSign < 0, (c / 2) * 128);
+			if (didSeek && fitActive && origin == 0 && win == len && fitBeats > 0) {
+				double into = clockInto(fitBeats);
+				voices[c].phase = into / (double)fitBeats * (double)win;
+				voices[c].analysis = voices[c].phase;
+				fitCorrectLeft[c] = 0;
+			}
 			if (phasorOn && win >= 2) {
 				voices[c].phase = (double)(phasorVolt[c] / 10.f) * (double)win;
 				render.holdPhase = 1;
@@ -3911,6 +4213,34 @@ struct XFXSamplerWidget : ModuleWidget {
 			sub->addChild(createMenuItem("Direction forward", "", [=]() { m->params[XFXSamplerModule::PLAY_DIRECTION].setValue(0.f); }));
 			sub->addChild(createMenuItem("Direction reverse", "", [=]() { m->params[XFXSamplerModule::PLAY_DIRECTION].setValue(1.f); }));
 			sub->addChild(createMenuItem("Direction ping-pong", "", [=]() { m->params[XFXSamplerModule::PLAY_DIRECTION].setValue(2.f); }));
+		}));
+		auto fitLengthLabel = [=]() -> std::string {
+			int v = m->fitLength.load();
+			if (v == 0)
+				return "Off";
+			if (v < 0)
+				return "Auto";
+			return string::f("%d %s", v, v == 1 ? "beat" : "beats");
+		};
+		menu->addChild(createSubmenuItem("Fit length", fitLengthLabel(), [=](Menu* sub) {
+			auto add = [=](int id, const char* name) {
+				sub->addChild(createMenuItem(name, m->fitLength.load() == id ? "✓" : "", [=]() {
+					m->fitLength.store(id);
+				}));
+			};
+			add(0, "Off");
+			add(-1, "Auto");
+			add(1, "1 beat");
+			add(2, "2 beats");
+			add(4, "4 beats");
+			add(8, "8 beats");
+			add(16, "16 beats");
+			add(32, "32 beats");
+			add(64, "64 beats");
+		}));
+		menu->addChild(createSubmenuItem("Fit mode", m->fitMode.load() ? "Keep pitch" : "Varispeed", [=](Menu* sub) {
+			sub->addChild(createMenuItem("Varispeed", m->fitMode.load() == 0 ? "✓" : "", [=]() { m->fitMode.store(0); }));
+			sub->addChild(createMenuItem("Keep pitch", m->fitMode.load() == 1 ? "✓" : "", [=]() { m->fitMode.store(1); }));
 		}));
 		menu->addChild(createBoolPtrMenuItem("Gate stops at end", "", &m->gateStopsAtEnd));
 		menu->addChild(createSubmenuItem("Crop threshold", string::f("%d dBFS", (int)m->cropThresholdDb), [=](Menu* sub) {
@@ -8446,6 +8776,234 @@ int samplerCheckAll(const char* pluginDir) {
 			delete restored;
 			delete rec;
 		}
+	}
+	{
+		XFXSamplerModule* plain = new XFXSamplerModule;
+		plain->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		plain->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		plain->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		plain->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		const int nPlain = 4000;
+		for (int i = 0; i < nPlain; i++)
+			plain->store.write(0, i, 0.02f * (float)((i % 23) - 11), 0.01f);
+		XFXSamplerModule* armed = new XFXSamplerModule;
+		armed->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		armed->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		armed->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		armed->fitLength.store(-1);
+		armed->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		for (int i = 0; i < nPlain; i++)
+			armed->store.write(0, i, 0.02f * (float)((i % 23) - 11), 0.01f);
+		bool same = true;
+		float heard = 0.f;
+		float expect = 0.f;
+		for (int i = 0; i < 800; i++) {
+			plain->process(pargs);
+			armed->process(pargs);
+			float a = plain->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+			float b = armed->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+			if (a != b)
+				same = false;
+			if (i == 500) {
+				heard = a;
+				float sl = 0.f, sr = 0.f;
+				plain->store.read(0, 500, sl, sr);
+				expect = sl * 5.f;
+			}
+		}
+		fails += samplerFail(same, "unpatched SYNC matches playback with fit armed");
+		fails += samplerFail(std::fabs(heard - expect) < 1e-5f, "unpatched SYNC is the 1x tape read");
+		fails += samplerFail(plain->nearestFitBeats(2.0) == 2 && plain->nearestFitBeats(3.0) == 4 && plain->nearestFitBeats(2.2) == 2, "auto picks the nearest power of two");
+		plain->fitLength.store(-1);
+		fails += samplerFail(plain->resolvedBeats(0, 48000, 24000.0) == 2, "auto resolves two beats at 120 BPM");
+		fails += samplerFail(plain->resolvedBeats(0, 72000, 24000.0) == 4, "auto resolves three beats toward four");
+		plain->beatLen[0].store(8);
+		fails += samplerFail(plain->resolvedBeats(0, 48000, 24000.0) == 8, "a recorded beat count wins over auto");
+		delete armed;
+		delete plain;
+	}
+	{
+		Module::ProcessArgs args;
+		args.sampleRate = 48000.f;
+		args.sampleTime = 1.f / 48000.f;
+		const int spacing = 24000;
+		XFXSamplerModule* rec = new XFXSamplerModule;
+		rec->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		rec->params[XFXSamplerModule::LOOP_QUANTIZE].setValue(1.f);
+		rec->inputs[XFXSamplerModule::SYNC_INPUT].channels = 1;
+		rec->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+		for (int i = 0; i < spacing * 4; i++) {
+			rec->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage((i % spacing) == 0 ? 5.f : 0.f, 0);
+			rec->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(0.4f, 0);
+			rec->process(args);
+		}
+		rec->params[XFXSamplerModule::FN_REC].setValue(1.f);
+		for (int i = spacing * 4; i < spacing * 8; i++) {
+			rec->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage((i % spacing) == 0 ? 5.f : 0.f, 0);
+			rec->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(0.4f, 0);
+			if (i == spacing * 6)
+				rec->params[XFXSamplerModule::FN_REC].setValue(0.f);
+			rec->process(args);
+		}
+		int recBeats = rec->beatLen[0].load();
+		int recN = rec->store.length(0);
+		fails += samplerFail(recBeats == 2 && recN == spacing * 2, "a synced take stores two beats");
+		rec->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		rec->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		rec->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		double phase0 = -1.0;
+		for (int i = spacing * 8; i < spacing * 10; i++) {
+			rec->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage((i % spacing) == 0 ? 5.f : 0.f, 0);
+			rec->process(args);
+			if (phase0 < 0.0 && i == spacing * 8)
+				phase0 = rec->voices[0].phase;
+		}
+		double advanced = rec->voices[0].phase - phase0;
+		if (advanced < 0.0)
+			advanced += (double)recN;
+		fails += samplerFail(std::fabs(advanced - (double)recN) < 2.0, "at 120 BPM a 2-beat loop plays 1.0x");
+		delete rec;
+
+		const int fast = 20571;
+		XFXSamplerModule* fit = new XFXSamplerModule;
+		fit->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		fit->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		fit->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		fit->inputs[XFXSamplerModule::SYNC_INPUT].channels = 1;
+		for (int i = 0; i < spacing; i++)
+			fit->store.write(0, i, 0.2f, -0.1f);
+		fit->store.write(0, spacing, 0.2f, -0.1f);
+		for (int i = spacing; i < spacing * 2; i++)
+			fit->store.write(0, i, 0.2f, -0.1f);
+		fit->beatLen[0].store(2);
+		for (int i = 0; i < fast * 4; i++) {
+			fit->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage((i % fast) == 0 ? 5.f : 0.f, 0);
+			fit->process(args);
+		}
+		fit->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		double startPhase = -1.0;
+		double prevPhase = -1.0;
+		int wraps = 0;
+		const int run = fast * 64;
+		const int loopLen = spacing * 2;
+		for (int i = fast * 4; i < fast * 4 + run; i++) {
+			fit->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage((i % fast) == 0 ? 5.f : 0.f, 0);
+			fit->process(args);
+			double phase = fit->voices[0].phase;
+			if (startPhase < 0.0 && i == fast * 4)
+				startPhase = phase;
+			if (prevPhase >= 0.0 && phase < prevPhase - 1000.0)
+				wraps++;
+			prevPhase = phase;
+		}
+		double travel = (double)wraps * (double)loopLen + (fit->voices[0].phase - startPhase);
+		double errSamples = travel - 32.0 * (double)loopLen;
+		double rate = (double)loopLen / (2.0 * (double)fast);
+		double errMs = std::fabs(errSamples / rate) / 48.0;
+		std::printf("tempo fit rate %.6f vs %.6f drift %.4f ms\n", rate, 140.0 / 120.0, errMs);
+		fails += samplerFail(std::fabs(rate - 140.0 / 120.0) < 1e-3, "at 140 BPM the loop plays 140/120");
+		fails += samplerFail(errMs < 1.0, "the fitted loop stays within 1 ms over 64 beats");
+
+		fit->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+		fit->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
+		fit->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+		fit->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		fit->process(args);
+		fit->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(5.f, 0);
+		double shot0 = -1.0;
+		for (int i = 0; i < 2000; i++) {
+			fit->process(args);
+			if (shot0 < 0.0 && i == 0)
+				shot0 = fit->voices[0].phase;
+		}
+		double shot = fit->voices[0].phase - shot0;
+		if (shot < 0.0)
+			shot += (double)fit->store.length(0);
+		fails += samplerFail(std::fabs(shot - 2000.0) < 5.0, "one-shot notes stay at plain pitch");
+		delete fit;
+
+		XFXSamplerModule* tone = new XFXSamplerModule;
+		tone->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		tone->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		tone->params[XFXSamplerModule::PLAY_ENGINE].setValue(0.f);
+		tone->fitMode.store(1);
+		tone->beatLen[0].store(2);
+		tone->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		tone->inputs[XFXSamplerModule::SYNC_INPUT].channels = 1;
+		for (int i = 0; i < spacing * 2; i++) {
+			float s = 0.4f * std::sin(2.f * 3.14159265f * 220.f * (float)i / 48000.f);
+			tone->store.write(0, i, s, s);
+		}
+		for (int i = 0; i < fast * 4; i++) {
+			tone->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage((i % fast) == 0 ? 5.f : 0.f, 0);
+			tone->process(args);
+		}
+		tone->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		float prev = 0.f;
+		int crosses = 0;
+		int counted = 0;
+		for (int i = 0; i < fast * 8; i++) {
+			tone->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage(0.f, 0);
+			tone->process(args);
+			float v = tone->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+			if (i > 6000) {
+				if (prev <= 0.f && v > 0.f)
+					crosses++;
+				counted++;
+			}
+			prev = v;
+		}
+		float hz = counted > 0 ? (float)crosses * 48000.f / (float)counted : 0.f;
+		float cents = 1200.f * std::log(hz / 220.f) / std::log(2.f);
+		std::printf("keep pitch %.2f Hz (%+.2f cents)\n", hz, cents);
+		fails += samplerFail(std::fabs(cents) < 5.f, "keep pitch stays within 5 cents");
+		delete tone;
+
+		XFXSamplerModule* saved = new XFXSamplerModule;
+		for (int i = 0; i < 32; i++)
+			saved->store.write(0, i, 0.05f * (float)i, -0.02f * (float)i);
+		saved->store.write(1, 0, 0.3f, -0.3f);
+		saved->beatLen[0].store(4);
+		saved->beatLen[1].store(16);
+		saved->fitLength.store(8);
+		saved->fitMode.store(1);
+		saved->params[XFXSamplerModule::FN_REV].setValue(1.f);
+		json_t* data = saved->dataToJson();
+		XFXSamplerModule* back = new XFXSamplerModule;
+		back->fitLength.store(-1);
+		back->fitMode.store(0);
+		back->beatLen[0].store(1);
+		back->dataFromJson(data);
+		for (int i = 0; i < 4; i++)
+			back->process(args);
+		int holdN = back->store.length(0);
+		std::vector<float> holdL((size_t)holdN), holdR((size_t)holdN);
+		for (int i = 0; i < holdN; i++)
+			back->store.read(0, i, holdL[(size_t)i], holdR[(size_t)i]);
+		back->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+		back->inputs[XFXSamplerModule::SYNC_INPUT].channels = 1;
+		back->dataFromJson(data);
+		json_decref(data);
+		for (int i = 0; i < 64; i++) {
+			back->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage((i % 16) == 0 ? 5.f : 0.f, 0);
+			back->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(5.f, 0);
+			back->process(args);
+		}
+		bool audioSame = back->store.length(0) == holdN && holdN == 32;
+		for (int i = 0; audioSame && i < holdN; i++) {
+			float dl = 0.f, dr = 0.f;
+			back->store.read(0, i, dl, dr);
+			if (dl != holdL[(size_t)i] || dr != holdR[(size_t)i])
+				audioSame = false;
+		}
+		back->drainHistory();
+		fails += samplerFail(back->fitLength.load() == 8 && back->fitMode.load() == 1, "the patch restores fit length and fit mode");
+		fails += samplerFail(back->beatLen[0].load() == 4 && back->beatLen[1].load() == 16, "the patch restores both beat counts");
+		fails += samplerFail(back->params[XFXSamplerModule::FN_REV].getValue() > 0.5f, "fit restore keeps reverse");
+		fails += samplerFail(audioSame, "restoring fit state leaves the audio unchanged");
+		fails += samplerFail(back->takeParked() == 0, "restoring fit state pushes no history");
+		delete back;
+		delete saved;
 	}
 	releaseSamplerWidget(live);
 	delete preview;
