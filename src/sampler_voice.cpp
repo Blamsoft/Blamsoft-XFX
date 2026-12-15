@@ -1009,6 +1009,109 @@ static int integerCycleSkip(double period) {
 	return bestK;
 }
 
+// One-shot has no loop to borrow from. A read before the start or after the
+// end is silence; wrapping it replays the burst.
+static void readClamp(SamplerStore& store, int buffer, int origin, int length, double pos, float& l, float& r) {
+	if (length < 1 || pos < 0.0 || pos >= (double)length) {
+		l = 0.f;
+		r = 0.f;
+		return;
+	}
+	int i0 = (int)pos;
+	float frac = (float)(pos - (double)i0);
+	float l0 = 0.f, r0 = 0.f, l1 = 0.f, r1 = 0.f;
+	if (i0 >= 0 && i0 < length)
+		store.read(buffer, origin + i0, l0, r0);
+	if (i0 + 1 >= 0 && i0 + 1 < length)
+		store.read(buffer, origin + i0 + 1, l1, r1);
+	l = l0 + (l1 - l0) * frac;
+	r = r0 + (r1 - r0) * frac;
+}
+
+// A short pitched hop whose first sample is the source at frameStart.
+// The hop is short so the speed timeline and the pitch read stay within a
+// couple of milliseconds. Samples outside the window are silence.
+static void fillPitchedHop(resample_t* rs, circular_buffer_t* in, circular_buffer_t* out,
+	SamplerStore& store, int buffer, int origin, int length,
+	double frameStart, double step, int hop, float* dstL, float* dstR) {
+	rs->reset();
+	double pitch = step < 0.0 ? -step : step;
+	if (pitch < 0.001)
+		pitch = 0.001;
+	double rho = 1.0 / pitch;
+	int kMax = rho < 1.0 ? (int)ceil((double)NUMBER_OF_ZERO_CROSSINGS / rho) : NUMBER_OF_ZERO_CROSSINGS;
+	if (kMax > 4096)
+		kMax = 4096;
+	int skipOut = (int)ceil((double)kMax * rho) + 2;
+	if (skipOut < 1)
+		skipOut = 1;
+	double dir = step >= 0.0 ? 1.0 : -1.0;
+	int nIn = (int)((double)(hop + skipOut + 4) * pitch) + kMax + 8;
+	if (nIn < kMax + hop + 8)
+		nIn = kMax + hop + 8;
+	if (nIn > 8000)
+		nIn = 8000;
+	in->rewind(kMax + 8);
+	out->rewind(8);
+	double begin = frameStart - (double)kMax * dir;
+	for (int i = 0; i < nIn; i++) {
+		float l, r;
+		readClamp(store, buffer, origin, length, begin + (double)i * dir, l, r);
+		float4x32 s;
+		s[0] = l;
+		s[1] = r;
+		s[2] = 0.f;
+		s[3] = 0.f;
+		in->pushSample(s);
+	}
+	rs->ccrma(in, out, rho);
+	for (int i = 0; i < skipOut && out->offset() > 0; i++)
+		out->popSample();
+	for (int i = 0; i < hop; i++) {
+		float l = 0.f;
+		float r = 0.f;
+		if (out->offset() > 0) {
+			float4x32 s = out->popSample();
+			l = s[0];
+			r = s[1];
+		}
+		dstL[i] = l;
+		dstR[i] = r;
+	}
+}
+
+// One-shot and one-shot gated. The burst stays on the SPEED timeline: each
+// hop is taken from `analysis`, which advances by SPEED, and the resampler
+// only changes pitch inside that hop. Loop keeps the continuous reader.
+static void renderOneShotResample(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR) {
+	float pitchAbs = render.pitchRatio < 0.f ? -render.pitchRatio : render.pitchRatio;
+	float speedAbs = render.timeRate < 0.f ? -render.timeRate : render.timeRate;
+	float pitch = pitchAbs < 0.001f ? 0.001f : pitchAbs;
+	double dir = render.timeRate < 0.f ? -1.0 : 1.0;
+	const int hop = 16;
+	if (!voice.stretchHasPrev || voice.stretchAge >= hop || voice.stretchFrame != hop) {
+		double nominal = voice.analysis;
+		double step = (double)pitch * dir;
+		fillPitchedHop(render.pitchShift, render.shiftIn, render.shiftOut, store, buffer, origin, length, nominal, step, hop, voice.stretchL, voice.stretchR);
+		voice.stretchOrigin = nominal;
+		voice.stretchFrame = hop;
+		voice.stretchHop = hop;
+		voice.stretchHasPrev = 1;
+		voice.stretchAge = 0;
+		voice.analysis = nominal + (double)hop * (double)speedAbs * dir;
+	}
+	int age = voice.stretchAge;
+	if (age < 0)
+		age = 0;
+	if (age >= hop)
+		age = hop - 1;
+	voice.readPos = voice.stretchOrigin + (double)age * (double)speedAbs * dir;
+	voice.readValid = 1;
+	voice.stretchAge++;
+	outL = voice.stretchL[age] * voice.level;
+	outR = voice.stretchR[age] * voice.level;
+}
+
 // Pitch comes from a continuous CCRMA read. Duration stays with SPEED by
 // skipping or repeating a whole number of cycles of the sampled waveform.
 // That repeat is an integer sample count, so a short period is not spliced
@@ -1035,6 +1138,12 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 		voice.analysis = voice.phase;
 		voice.stretchAge = 0;
 		voice.stretchHasPrev = 0;
+		return;
+	}
+	// One-shot does not loop. A continuous pitch-rate read walks into the
+	// burst early and, once it passes the end, wraps around and plays it again.
+	if (render.loopFade <= 1) {
+		renderOneShotResample(voice, store, buffer, origin, length, render, outL, outR);
 		return;
 	}
 	// Spread the first fill so a chord does not prime every voice at once.
@@ -1204,7 +1313,8 @@ void samplerVoiceRenderPair(SamplerVoice& a, SamplerVoice& b, SamplerStore& stor
 	float sb = rb.timeRate < 0.f ? -rb.timeRate : rb.timeRate;
 	bool same = fabsf(pa - pb) < 1e-4f && fabsf(sa - sb) < 1e-4f && ((ra.timeRate < 0.f) == (rb.timeRate < 0.f));
 	bool bypass = (pa > 0.001f && fabsf(pa - sa) < 1e-3f) || (pb > 0.001f && fabsf(pb - sb) < 1e-3f);
-	if (!ra.simd4 || !same || bypass || length < 2) {
+	bool oneShot = ra.loopFade <= 1 || rb.loopFade <= 1;
+	if (!ra.simd4 || !same || bypass || oneShot || length < 2) {
 		if (a.resampleLane != 0)
 			a.stretchHasPrev = 0;
 		if (b.resampleLane != 0)

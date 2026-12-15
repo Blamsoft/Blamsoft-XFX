@@ -5212,6 +5212,115 @@ int samplerCheckAll(const char* pluginDir) {
 			nyquistCase(nyHz[i], 0.f, 10.f);
 			nyquistCase(nyHz[i], 24.f, 10.f);
 		}
+		// One-shot must not wrap. A 0.2 s silence then a 0.3 s burst is one
+		// event on the SPEED timeline, for every pitch.
+		{
+			const int sr = 48000;
+			const int silenceN = (int)(0.2f * sr);
+			const int burstN = (int)(0.3f * sr);
+			const int totalN = silenceN + burstN;
+			const int renderN = sr * 2;
+			for (int i = 0; i < totalN; i++) {
+				float s = 0.f;
+				if (i >= silenceN)
+					s = 0.5f * std::sin(2.f * 3.14159265f * 440.f * (float)(i - silenceN) / (float)sr);
+				cr->store.write(0, i, s, s);
+			}
+			cr->store.setLength(0, totalN);
+			cr->store.active = 0;
+			auto playBurst = [&](int mode, int engine, float semis, float speed, int& bursts, int& onset, int& dur) {
+				cr->resetTransport();
+				for (int c = 0; c < kSamplerVoices; c++)
+					cr->voices[c].reset();
+				cr->params[XFXSamplerModule::PLAY_MODE].setValue((float)mode);
+				cr->params[XFXSamplerModule::PLAY_ENGINE].setValue((float)engine);
+				cr->params[XFXSamplerModule::PLAY_PITCH].setValue(semis);
+				cr->params[XFXSamplerModule::PLAY_SPEED].setValue(speed);
+				cr->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+				cr->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+				cr->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+				cr->inputs[XFXSamplerModule::VOCT_INPUT].channels = 1;
+				cr->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(0.f, 0);
+				if (mode == 1) {
+					cr->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+					cr->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+				}
+				else
+					cr->inputs[XFXSamplerModule::GATE_INPUT].channels = 0;
+				cr->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+				const float thresh = 0.15f;
+				int gapLimit = (int)(0.010f * sr);
+				int inBurst = 0;
+				int gap = 0;
+				int burstCount = 0;
+				int firstOn = -1;
+				int firstEnd = -1;
+				int runOn = -1;
+				for (int i = 0; i < renderN; i++) {
+					cr->process(pargs);
+					float v = cr->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+					bool hot = std::fabs(v) > thresh;
+					if (hot) {
+						if (!inBurst) {
+							if (burstCount == 0 || gap > gapLimit) {
+								burstCount++;
+								runOn = i;
+							}
+							inBurst = 1;
+						}
+						gap = 0;
+						if (burstCount == 1)
+							firstEnd = i;
+						if (firstOn < 0)
+							firstOn = runOn;
+					}
+					else if (inBurst) {
+						gap++;
+						if (gap > gapLimit)
+							inBurst = 0;
+					}
+				}
+				bursts = burstCount;
+				onset = firstOn < 0 ? 0 : firstOn;
+				dur = (firstOn < 0 || firstEnd < firstOn) ? 0 : (firstEnd - firstOn + 1);
+			};
+			const float shotSpeeds[] = {1.f, 0.82f};
+			int offOnset[2];
+			int offDur[2];
+			for (int si = 0; si < 2; si++) {
+				int bursts = 0, onset = 0, dur = 0;
+				playBurst(0, 0, 0.f, shotSpeeds[si], bursts, onset, dur);
+				offOnset[si] = onset;
+				offDur[si] = dur;
+				std::printf("oneshot OFF speed %.2f  bursts %d onset %d dur %d\n", shotSpeeds[si], bursts, onset, dur);
+				fails += samplerFail(bursts == 1, "one-shot OFF reference is a single burst");
+			}
+			const float shotSt[] = {-24.f, -12.f, -7.f, 0.f, 5.f, 7.f, 12.f, 24.f};
+			const int shotModes[] = {0, 1};
+			for (int mi = 0; mi < 2; mi++) {
+				for (int si = 0; si < 2; si++) {
+					for (int pi = 0; pi < 8; pi++) {
+				int bursts = 0, onset = 0, dur = 0;
+				playBurst(shotModes[mi], 1, shotSt[pi], shotSpeeds[si], bursts, onset, dur);
+				int dOn = onset - offOnset[si];
+				int dDur = dur - offDur[si];
+				if (dOn < 0)
+					dOn = -dOn;
+				if (dDur < 0)
+					dDur = -dDur;
+				std::printf("oneshot mode %d %+.0f st speed %.2f  bursts %d onset %d (%d from OFF) dur %d (%d from OFF)\n",
+					shotModes[mi], shotSt[pi], shotSpeeds[si], bursts, onset, onset - offOnset[si], dur, dur - offDur[si]);
+				char msg[140];
+				std::snprintf(msg, sizeof msg, "one-shot mode %d %+.0f st speed %.2f is a single burst", shotModes[mi], shotSt[pi], shotSpeeds[si]);
+				fails += samplerFail(bursts == 1, msg);
+				std::snprintf(msg, sizeof msg, "one-shot mode %d %+.0f st speed %.2f onset stays within the resampler latency of OFF", shotModes[mi], shotSt[pi], shotSpeeds[si]);
+				fails += samplerFail(dOn <= (int)(0.002f * sr), msg);
+				std::snprintf(msg, sizeof msg, "one-shot mode %d %+.0f st speed %.2f duration matches OFF within 2 ms", shotModes[mi], shotSt[pi], shotSpeeds[si]);
+				fails += samplerFail(dDur <= (int)(0.002f * sr), msg);
+					}
+				}
+			}
+		}
 		delete cr;
 	}
 	{
