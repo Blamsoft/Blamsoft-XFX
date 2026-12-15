@@ -65,6 +65,10 @@ struct SamplerVoice {
 	int stretchPeriodHold;
 	double resampleCursor;
 	double resampleEmitted;
+	// One-shot catch-up crossfade. 0 when idle.
+	int resampleFadeLeft;
+	int resampleFadeLen;
+	double resampleFadeJump;
 	// 0 scalar resampler, 1 shared 4-lane filter. A change re-primes.
 	int resampleLane;
 	int loopSeam;
@@ -136,6 +140,9 @@ struct SamplerVoice {
 		stretchPeriodHold = 0;
 		resampleCursor = 0.0;
 		resampleEmitted = 0.0;
+		resampleFadeLeft = 0;
+		resampleFadeLen = 0;
+		resampleFadeJump = 0.0;
 		resampleLane = 0;
 		loopSeam = 0;
 		loopFadeN = 0;

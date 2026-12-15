@@ -379,6 +379,9 @@ void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse, int grainPha
 	voice.stretchWait = 0;
 	voice.stretchPeriod = 0.0;
 	voice.stretchPeriodHold = 0;
+	voice.resampleFadeLeft = 0;
+	voice.resampleFadeLen = 0;
+	voice.resampleFadeJump = 0.0;
 	voice.loopSeam = 0;
 	voice.loopFadeN = 0;
 	voice.loopLaw = 0;
@@ -1021,25 +1024,22 @@ static int integerCycleSkip(double period) {
 // A failed measurement must not wipe a hop that already matched the tone.
 // Catch-up keeps using that hop. Noise never grows one, and falls back later.
 static void adoptMeasuredPeriod(SamplerVoice& voice, double measured, int acceptHop) {
-	int hop = integerCycleSkip(measured);
-	if (acceptHop && hop >= 2) {
-		// A burst edge biases the zero crossings. Keep the hop taken from
-		// the body of the tone instead of replacing it with that.
-		if (voice.stretchHopExact && voice.stretchPeriod >= 2.0) {
-			double rel = fabs(measured - voice.stretchPeriod) / voice.stretchPeriod;
-			if (rel <= 0.02) {
-				voice.stretchPeriod = measured;
-				voice.stretchHop = hop;
-			}
-		}
-		else {
-			voice.stretchPeriod = measured;
-			voice.stretchHop = hop;
-			voice.stretchHopExact = 1;
-		}
+	// A burst edge biases the crossings. Keep the period measured in the body.
+	if (voice.stretchPeriod >= 2.0 && !acceptHop)
 		return;
+	if (voice.stretchPeriod >= 2.0 && measured >= 2.0) {
+		double rel = fabs(measured - voice.stretchPeriod) / voice.stretchPeriod;
+		if (rel > 0.02)
+			return;
 	}
+	if (!(measured >= 2.0) && voice.stretchPeriod >= 2.0)
+		return;
+	int hop = integerCycleSkip(measured);
 	voice.stretchPeriod = measured;
+	if (hop >= 2) {
+		voice.stretchHop = hop;
+		voice.stretchHopExact = 1;
+	}
 }
 
 static int catchHop(const SamplerVoice& voice) {
@@ -1089,14 +1089,15 @@ static float clampEnergy(SamplerStore& store, int buffer, int origin, int length
 	return e;
 }
 
-// The steady hop is an integer number of cycles, the same splice Loop uses, so
-// the samples on either side match. Stepping back by one measured period is not
-// that splice: the period is not an integer sample count, and the join clicks.
-// Before the pitch read reaches the silence after the tone, repeat that integer
-// hop instead, while both sides are still inside the tone.
+// Raised-cosine mix back by one measured period. An integer cycle is used when
+// one exists; otherwise the fractional period still lands on the same phase,
+// and the fade hides the leftover sample error. A hard jump of a non-period
+// (the old 512 fallback) is what made the click train.
 static void pullOntoSound(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, double dir, int lookahead) {
-	int hop = catchHop(voice);
-	if (hop < 2)
+	if (voice.resampleFadeLeft > 0)
+		return;
+	double period = voice.stretchPeriod;
+	if (!(period >= 2.0) || dir == 0.0)
 		return;
 	float at = 0.f;
 	for (int k = -4; k <= 3; k++) {
@@ -1106,34 +1107,69 @@ static void pullOntoSound(SamplerVoice& voice, SamplerStore& store, int buffer, 
 	}
 	if (at < 1e-8f)
 		return;
-	if (lookahead < 1)
-		lookahead = 1;
-	if (lookahead > 64)
-		lookahead = 64;
-	int guard = 0;
-	while (guard < 4) {
-		bool ahead = dir > 0.0 ? voice.resampleCursor > voice.analysis : voice.resampleCursor < voice.analysis;
-		if (!ahead)
-			break;
-		float here = clampEnergy(store, buffer, origin, length, voice.resampleCursor, dir);
-		float soon = clampEnergy(store, buffer, origin, length, voice.resampleCursor + (double)lookahead * dir, dir);
-		if (here >= 1e-8f && soon >= 1e-8f)
-			break;
-		double landed = voice.resampleCursor - (double)hop * dir;
-		if (clampEnergy(store, buffer, origin, length, landed, dir) < 1e-8f)
-			break;
-		if (clampEnergy(store, buffer, origin, length, landed + (double)lookahead * dir, dir) < 1e-8f)
-			break;
-		voice.resampleCursor = landed;
-		voice.resampleEmitted -= (double)hop;
-		guard++;
-	}
+	bool ahead = dir > 0.0 ? voice.resampleCursor > voice.analysis : voice.resampleCursor < voice.analysis;
+	if (!ahead)
+		return;
+	int look = lookahead;
+	if (look < 8)
+		look = 8;
+	if (look > 64)
+		look = 64;
+	int room = 0;
+	int roomMax = look + 8;
+	while (room < roomMax && clampEnergy(store, buffer, origin, length, voice.resampleCursor + (double)room * dir, dir) >= 1e-8f)
+		room++;
+	if (room > look)
+		return;
+	double jump = period;
+	if (voice.stretchHopExact && (double)voice.stretchHop >= 2.0)
+		jump = (double)voice.stretchHop;
+	double landed = voice.resampleCursor - jump * dir;
+	if (clampEnergy(store, buffer, origin, length, landed, dir) < 1e-8f)
+		return;
+	int fade = room > 0 ? room : 1;
+	if (fade > 32)
+		fade = 32;
+	if (room > 0 && fade > room)
+		fade = room;
+	if (fade < 1)
+		fade = 1;
+	voice.resampleFadeLen = fade;
+	voice.resampleFadeLeft = fade;
+	voice.resampleFadeJump = jump;
+	voice.resampleEmitted -= jump * dir;
+}
+
+// One step of the catch-up fade. Returns 1 when this push was the mix.
+static int readFading(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, double dir, float& l, float& r) {
+	if (voice.resampleFadeLeft <= 0)
+		return 0;
+	double oldPos = voice.resampleCursor;
+	double newPos = oldPos - voice.resampleFadeJump * dir;
+	float ol, orr, nl, nr;
+	readClamp(store, buffer, origin, length, oldPos, ol, orr);
+	readClamp(store, buffer, origin, length, newPos, nl, nr);
+	int denom = voice.resampleFadeLen > 1 ? voice.resampleFadeLen - 1 : 1;
+	float u = (float)(voice.resampleFadeLen - voice.resampleFadeLeft) / (float)denom;
+	if (u < 0.f)
+		u = 0.f;
+	if (u > 1.f)
+		u = 1.f;
+	float w = 0.5f - 0.5f * cosf(kPi * u);
+	l = ol * (1.f - w) + nl * w;
+	r = orr * (1.f - w) + nr * w;
+	voice.resampleCursor += dir;
+	voice.resampleFadeLeft--;
+	if (voice.resampleFadeLeft == 0)
+		voice.resampleCursor -= voice.resampleFadeJump * dir;
+	return 1;
 }
 
 // Pitch comes from a continuous CCRMA read. Duration stays with SPEED by
-// skipping or repeating a whole number of cycles of the sampled waveform.
-// That repeat is an integer sample count, so a short period is not spliced
-// a fraction of a cycle off, and the filter is not restarted on each hop.
+// repeating cycles of the source. An integer cycle count is a true sample
+// repeat. When that count does not exist, the one-shot catch-up repeats the
+// measured period through a raised-cosine fade instead of reading the
+// silence after the tone. The filter is not restarted on each hop.
 static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR) {
 	if (length < 2 || !render.pitchShift || !render.shiftIn || !render.shiftOut) {
 		renderStretch(voice, store, buffer, origin, length, render, outL, outR);
@@ -1174,6 +1210,15 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 	int forward = dir > 0.0 ? 1 : 0;
 	auto pushOne = [&]() {
 		float sl, sr;
+		if (render.loopFade <= 1 && readFading(voice, store, buffer, origin, length, dir, sl, sr)) {
+			float4x32 s;
+			s[0] = sl;
+			s[1] = sr;
+			s[2] = 0.f;
+			s[3] = 0.f;
+			render.shiftIn->pushSample(s);
+			return;
+		}
 		double pos = voice.resampleCursor;
 		double ip = floor(pos);
 		if (render.loopFade <= 1)
@@ -1225,6 +1270,7 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 		voice.stretchPeriodHold = 0;
 		voice.stretchHop = 0;
 		voice.stretchHopExact = 0;
+		voice.resampleFadeLeft = 0;
 	}
 	if (render.shiftOut->offset() == 0) {
 		int clampEnds = render.loopFade <= 1 ? 1 : 0;
@@ -1272,10 +1318,11 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 			// so it does not walk into the tone at the pitch rate. An audible
 			// source with no period still has to move at pitchRatio; pinning
 			// it here is what made one-shot Pitch do nothing on real buffers.
+			voice.resampleFadeLeft = 0;
 			voice.resampleCursor = floor(voice.analysis + 0.5);
 			voice.resampleEmitted = voice.analysis;
 		}
-		else if (cycle >= 2 && (drift >= (double)cycle || drift <= -(double)cycle)) {
+		else if (voice.resampleFadeLeft == 0 && cycle >= 2 && (drift >= (double)cycle || drift <= -(double)cycle)) {
 			double n = drift / (double)cycle;
 			n = n >= 0.0 ? floor(n) : ceil(n);
 			voice.resampleCursor -= n * (double)cycle * dir;
@@ -1424,11 +1471,17 @@ void samplerVoiceRenderPair(SamplerVoice& a, SamplerVoice& b, SamplerStore& stor
 	auto pushBoth = [&]() {
 		float al, ar, bl, br;
 		int clampEnds = ra.loopFade <= 1 ? 1 : 0;
-		readResampleAt(a, store, buffer, origin, length, a.resampleCursor, forward, clampEnds, al, ar);
-		readResampleAt(b, store, buffer, origin, length, b.resampleCursor, forward, clampEnds, bl, br);
+		int aFade = clampEnds && readFading(a, store, buffer, origin, length, dir, al, ar);
+		int bFade = clampEnds && readFading(b, store, buffer, origin, length, dir, bl, br);
+		if (!aFade)
+			readResampleAt(a, store, buffer, origin, length, a.resampleCursor, forward, clampEnds, al, ar);
+		if (!bFade)
+			readResampleAt(b, store, buffer, origin, length, b.resampleCursor, forward, clampEnds, bl, br);
 		samplerSimd4Push(ra.simd4, al, ar, bl, br, rho);
-		a.resampleCursor += dir;
-		b.resampleCursor += dir;
+		if (!aFade)
+			a.resampleCursor += dir;
+		if (!bFade)
+			b.resampleCursor += dir;
 	};
 	if (!a.stretchHasPrev || !b.stretchHasPrev) {
 		if (ra.loopFade > 1)
@@ -1470,11 +1523,14 @@ void samplerVoiceRenderPair(SamplerVoice& a, SamplerVoice& b, SamplerStore& stor
 		b.stretchHop = 0;
 		a.stretchHopExact = 0;
 		b.stretchHopExact = 0;
+		a.resampleFadeLeft = 0;
+		b.resampleFadeLeft = 0;
 	}
 	if (samplerSimd4Count(ra.simd4) == 0) {
 		refreshPeriod(a, store, buffer, origin, length, ra, forward);
 		b.stretchPeriod = a.stretchPeriod;
 		b.stretchHop = a.stretchHop;
+		b.stretchHopExact = a.stretchHopExact;
 		float aheadA = 0.f;
 		if (ra.loopFade <= 1) {
 			for (int k = 0; k < 8; k++) {
@@ -1485,14 +1541,18 @@ void samplerVoiceRenderPair(SamplerVoice& a, SamplerVoice& b, SamplerStore& stor
 		}
 		bool silentA = ra.loopFade <= 1 && aheadA < 1e-8f;
 		if (silentA) {
+			a.resampleFadeLeft = 0;
+			b.resampleFadeLeft = 0;
 			a.resampleCursor = floor(a.analysis + 0.5);
 			a.resampleEmitted = a.analysis;
 			b.resampleCursor = floor(b.analysis + 0.5);
 			b.resampleEmitted = b.analysis;
 		}
 		else {
-			foldCursor(a, dir);
-			foldCursor(b, dir);
+			if (a.resampleFadeLeft == 0)
+				foldCursor(a, dir);
+			if (b.resampleFadeLeft == 0)
+				foldCursor(b, dir);
 		}
 		if (ra.loopFade <= 1 && dir > 0.0) {
 			int hopA = catchHop(a);
