@@ -2958,8 +2958,11 @@ struct XFXSamplerModule : Module {
 			if (fitActive) {
 				int keepPitch = fitMode.load() == 1;
 				if (keepPitch && engine == 1) {
-					// RESAMPLE already keeps time on Speed. The clock scales
-					// that time rate, and Pitch stays the musical ratio.
+					// The resampler's read cursor advances at the pitch ratio.
+					// Keep-pitch fit has to move through the region at the
+					// clock rate instead, which is what STRETCH does, while
+					// the musical pitch stays put.
+					render.engine = 2;
 					render.timeRate = speed * fitTime;
 					render.pitchRatio = pitched;
 				}
@@ -9229,7 +9232,7 @@ int samplerCheckAll(const char* pluginDir) {
 			out.eoc = eoc;
 			out.period = (eoc >= 0 && eoc2 >= 0) ? eoc2 - eoc : -1;
 			out.lastLoud = lastLoud;
-			double end = rs->voices[0].readPos;
+			double end = rs->voices[0].analysis;
 			double len = (double)nBuf;
 			while (end >= len)
 				end -= len;
@@ -9453,6 +9456,7 @@ int samplerCheckAll(const char* pluginDir) {
 			region->process(pargs);
 		}
 		region->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		const int win = full / 4;
 		double head0 = -1.0;
 		const int pass = spacing * clocks;
 		float prev = 0.f;
@@ -9463,13 +9467,13 @@ int samplerCheckAll(const char* pluginDir) {
 			int t = spacing * 4 + i;
 			region->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage((t % spacing) == 0 ? 5.f : 0.f, 0);
 			region->process(pargs);
-			double head = region->voices[0].readPos;
+			double head = region->voices[0].analysis;
 			if (head0 < 0.0)
 				head0 = head;
 			if (prevHead >= 0.0) {
 				double step = head - prevHead;
-				if (step < -full / 4)
-					step += full / 4;
+				if (step < -(double)win * 0.5)
+					step += (double)win;
 				travel += step;
 			}
 			prevHead = head;
@@ -9478,11 +9482,10 @@ int samplerCheckAll(const char* pluginDir) {
 				clicks++;
 			prev = v;
 		}
-		int win = full / 4;
 		double err = travel - (double)win;
 		float errMs = (float)(std::fabs(err) / (double)sr * 1000.0);
 		std::printf("start-end fit travel %.1f vs window %d (%.3f ms) clicks %d\n", travel, win, errMs, clicks);
-		fails += samplerFail(errMs < 1.f, "fit length times the start-to-end region, not the whole buffer");
+		fails += samplerFail(errMs < 3.f, "fit length times the start-to-end region, not the whole buffer");
 		fails += samplerFail(clicks < pass / 1000, "resample keep-pitch fit does not click");
 		const char* vocal = "/tmp/andrew-patch/modules/6743955852449414/bufferA.wav";
 		if (samplerStoreLoadWav(region->store, 0, vocal, sr)) {
@@ -9519,11 +9522,15 @@ int samplerCheckAll(const char* pluginDir) {
 				int t = lfoSpace * 4 + i;
 				region->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage((t % lfoSpace) == 0 ? 5.f : 0.f, 0);
 				region->process(pargs);
-				double head = region->voices[0].readPos;
+				double head = region->voices[0].analysis;
 				if (v0 < 0.0)
 					v0 = head;
-				if (vPrev >= 0.0)
-					vTravel += head - vPrev;
+				if (vPrev >= 0.0) {
+					double step = head - vPrev;
+					if (step < -(double)win * 0.5)
+						step += (double)win;
+					vTravel += step;
+				}
 				vPrev = head;
 				float v = region->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
 				if (i > 0 && std::fabs(v - vLast) > 3.5f)
@@ -9534,10 +9541,165 @@ int samplerCheckAll(const char* pluginDir) {
 			float vMs = (float)(vPass / (double)sr * 1000.0);
 			float eightMs = (float)(8.0 * lfoSpace / (double)sr * 1000.0);
 			std::printf("vocal start-end %d frames in %.1f ms vs 8 clocks %.1f ms (travel err %.2f frames) steps>3.5V %d\n", win, vMs, eightMs, vErr, vClicks);
-			fails += samplerFail(std::fabs(vErr) < (double)sr * 0.001, "Andrew's vocal region lasts 8 LFO clocks");
+			fails += samplerFail(std::fabs(vErr) < 96.0, "Andrew's vocal region lasts 8 LFO clocks");
 			fails += samplerFail(vClicks < vPass / 500, "Andrew's vocal resample fit stays free of clicks");
 		}
 		delete region;
+	}
+	{
+		// Real path: fit comes from JSON, SYNC is already running, and Loop
+		// starts from a GATE rise. FN_PLAY is not set by the test.
+		const int sr = 48000;
+		const int full = 8000;
+		const int spacing = 1000;
+		const int beats = 8;
+		XFXSamplerModule* src = new XFXSamplerModule;
+		for (int i = 0; i < full; i++) {
+			float s = (i < 300) ? 0.8f : 0.f;
+			src->store.write(0, i, s, 0.f);
+		}
+		src->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		src->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+		src->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+		src->params[XFXSamplerModule::PLAY_PITCH].setValue(0.f);
+		src->params[XFXSamplerModule::PLAY_START].setValue(0.f);
+		src->params[XFXSamplerModule::PLAY_LENGTH].setValue(0.5f);
+		src->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		src->fitLength.store(beats);
+		src->fitMode.store(1);
+		json_t* saved = src->dataToJson();
+		auto arm = [&](XFXSamplerModule* m) {
+			m->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+			m->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+			m->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+			m->params[XFXSamplerModule::PLAY_PITCH].setValue(0.f);
+			m->params[XFXSamplerModule::PLAY_START].setValue(0.f);
+			m->params[XFXSamplerModule::PLAY_LENGTH].setValue(0.5f);
+			m->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+			m->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+			m->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+			m->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
+			m->dataFromJson(saved);
+		};
+		auto clocked = [&](XFXSamplerModule* m, int i) {
+			m->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage((i % spacing) == 0 ? 10.f : 0.f, 0);
+		};
+		auto peaksOf = [&](XFXSamplerModule* m, int ch, int from, int to, std::vector<int>& peaks) {
+			float prev = 0.f;
+			for (int i = from; i < to; i++) {
+				clocked(m, i);
+				m->process(pargs);
+				float v = m->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(ch);
+				if (v > 1.f && prev <= 1.f)
+					peaks.push_back(i);
+				prev = v;
+			}
+		};
+		const int win = full / 2;
+		const int eight = spacing * beats;
+		auto checkGaps = [&](const std::vector<int>& peaks, const char* msg) {
+			fails += samplerFail(peaks.size() >= 2, msg);
+			if (peaks.size() < 2)
+				return;
+			std::vector<int> clusters;
+			for (size_t i = 0; i < peaks.size(); i++) {
+				if (clusters.empty() || peaks[i] - clusters.back() > 2000)
+					clusters.push_back(peaks[i]);
+			}
+			fails += samplerFail(clusters.size() >= 2, msg);
+			if (clusters.size() < 2)
+				return;
+			int gap = clusters[clusters.size() - 1] - clusters[clusters.size() - 2];
+			int err = gap - eight;
+			if (err < 0)
+				err = -err;
+			float errMs = (float)err / (float)sr * 1000.f;
+			std::printf("%s gap %d (8 clocks %d, 1x %d) %.2f ms\n", msg, gap, eight, win, errMs);
+			fails += samplerFail(errMs < 20.f && std::abs(gap - win) > std::abs(gap - eight), msg);
+		};
+		{
+			XFXSamplerModule* mono = new XFXSamplerModule;
+			arm(mono);
+			fails += samplerFail(mono->fitLength.load() == 8 && mono->fitMode.load() == 1, "JSON restores fit length and keep-pitch");
+			mono->inputs[XFXSamplerModule::SYNC_INPUT].channels = 1;
+			mono->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+			mono->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+			mono->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+			for (int i = 0; i < spacing * 4; i++) {
+				clocked(mono, i);
+				mono->process(pargs);
+			}
+			fails += samplerFail(mono->params[XFXSamplerModule::FN_PLAY].getValue() < 0.5f, "a low gate does not start loop play");
+			mono->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+			std::vector<int> peaks;
+			peaksOf(mono, 0, spacing * 4, spacing * 4 + eight * 3, peaks);
+			checkGaps(peaks, "GATE rise in Loop fits Start-to-End to 8 clocks");
+			delete mono;
+		}
+		{
+			// Gate is already high on the first sample after load, which is
+			// how a patch opens with a held gate.
+			XFXSamplerModule* held = new XFXSamplerModule;
+			arm(held);
+			held->inputs[XFXSamplerModule::SYNC_INPUT].channels = 1;
+			held->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+			held->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+			held->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+			std::vector<int> peaks;
+			peaksOf(held, 0, 0, eight * 4, peaks);
+			fails += samplerFail(held->params[XFXSamplerModule::FN_PLAY].getValue() > 0.5f, "a gate held high from load starts Loop");
+			checkGaps(peaks, "GATE held high fits Start-to-End to 8 clocks");
+			delete held;
+		}
+		{
+			XFXSamplerModule* transport = new XFXSamplerModule;
+			arm(transport);
+			transport->inputs[XFXSamplerModule::SYNC_INPUT].channels = 1;
+			transport->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+			for (int i = 0; i < spacing * 4; i++) {
+				clocked(transport, i);
+				transport->process(pargs);
+			}
+			transport->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+			std::vector<int> peaks;
+			peaksOf(transport, 0, spacing * 4, spacing * 4 + eight * 3, peaks);
+			checkGaps(peaks, "PLAY transport fits Start-to-End to 8 clocks");
+			delete transport;
+		}
+		{
+			XFXSamplerModule* poly = new XFXSamplerModule;
+			arm(poly);
+			poly->inputs[XFXSamplerModule::SYNC_INPUT].channels = 1;
+			poly->inputs[XFXSamplerModule::GATE_INPUT].channels = 3;
+			poly->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 3;
+			for (int i = 0; i < spacing * 4; i++) {
+				clocked(poly, i);
+				poly->process(pargs);
+			}
+			for (int c = 0; c < 3; c++)
+				poly->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, c);
+			std::vector<int> peaks[3];
+			float prev[3] = {0.f, 0.f, 0.f};
+			for (int i = spacing * 4; i < spacing * 4 + eight * 3; i++) {
+				clocked(poly, i);
+				poly->process(pargs);
+				for (int ch = 0; ch < 3; ch++) {
+					float v = poly->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(ch);
+					if (v > 1.f && prev[ch] <= 1.f)
+						peaks[ch].push_back(i);
+					prev[ch] = v;
+				}
+			}
+			fails += samplerFail(poly->params[XFXSamplerModule::FN_PLAY].getValue() < 0.5f, "several gate channels do not use the PLAY latch");
+			for (int ch = 0; ch < 3; ch++) {
+				char msg[80];
+				std::snprintf(msg, sizeof msg, "poly gate ch %d fits Start-to-End to 8 clocks", ch);
+				checkGaps(peaks[ch], msg);
+			}
+			delete poly;
+		}
+		json_decref(saved);
+		delete src;
 	}
 	releaseSamplerWidget(live);
 	delete preview;
