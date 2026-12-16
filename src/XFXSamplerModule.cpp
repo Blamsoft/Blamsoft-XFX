@@ -1269,7 +1269,8 @@ struct XFXSamplerModule : Module {
 		for (int c = 0; c < kSamplerVoices; c++)
 			voices[c].reset();
 		for (int i = 0; i < 8; i++)
-			params[FN_REC + i].setValue(0.f);
+			setLatch(FN_REC + i, 0.f);
+		disarmRecording();
 		if (slot >= 0)
 			historyClose(slot);
 	}
@@ -1426,18 +1427,30 @@ struct XFXSamplerModule : Module {
 		beatLen[recBuffer].store(n);
 	}
 
-	// Multiply and Insert record into the buffer. They are not playback
-	// state, so a restore, reset, or paste must not leave them running.
+	// Rack restores params through ParamQuantity, which writes the engine's
+	// copy. A raw params[].setValue is what the harness sees, and the engine
+	// copy is what a running Rack keeps. Both have to be cleared or a saved
+	// Play latch comes back on.
+	void setLatch(int paramId, float value) {
+		if (APP && APP->engine && paramQuantities[paramId])
+			paramQuantities[paramId]->setImmediateValue(value);
+		else
+			params[paramId].setValue(value);
+	}
+
+	// Play, record, overdub, swap, multiply, and insert are actions. A load,
+	// reset, paste, or duplicate must not leave them running. Reverse is
+	// playback state and is restored separately.
 	void disarmRecording() {
-		params[FN_REC].setValue(0.f);
-		params[FN_PLAY].setValue(0.f);
-		params[FN_ODUB].setValue(0.f);
-		params[FN_SWAP].setValue(0.f);
-		params[FN_LOAD].setValue(0.f);
-		params[FN_CROP].setValue(0.f);
-		params[FN_UNDO].setValue(0.f);
-		params[FN_MULT].setValue(0.f);
-		params[FN_INS].setValue(0.f);
+		setLatch(FN_REC, 0.f);
+		setLatch(FN_PLAY, 0.f);
+		setLatch(FN_ODUB, 0.f);
+		setLatch(FN_SWAP, 0.f);
+		setLatch(FN_LOAD, 0.f);
+		setLatch(FN_CROP, 0.f);
+		setLatch(FN_UNDO, 0.f);
+		setLatch(FN_MULT, 0.f);
+		setLatch(FN_INS, 0.f);
 		historyAbort(recHist);
 		historyAbort(odubHist);
 		historyAbort(multHist);
@@ -1905,6 +1918,10 @@ struct XFXSamplerModule : Module {
 
 	void onAdd(const AddEvent& e) override {
 		(void)e;
+		// fromJson can run before the module is in the engine. Clear the
+		// latches again once Rack can store the value. Reverse is left as
+		// dataFromJson set it.
+		disarmRecording();
 		std::string dir = patchDir;
 		if (dir.empty()) {
 			if (!APP || !APP->engine)
@@ -2081,18 +2098,23 @@ struct XFXSamplerModule : Module {
 			playMode = 0;
 		if (playMode > 3)
 			playMode = 3;
-		// One gate cable is a level. High plays from Start. Low parks the reader,
-		// so a saved PLAY latch cannot keep moving through the region. Several
-		// gate channels each start and stop their own voice.
+		// One gate cable still toggles Loop, matching a mono patch. Several gate
+		// channels each start and stop their own voice. Loop gated, not Loop,
+		// treats the gate as a level.
 		bool multiGate = inputs[GATE_INPUT].isConnected() && inputs[GATE_INPUT].channels > 1;
+		bool becameLoop = playMode == kModeLoop && lastPlayMode != kModeLoop;
 		if (playMode == kModeLoop && inputs[GATE_INPUT].isConnected() && !multiGate) {
 			float gv = inputs[GATE_INPUT].getVoltage();
 			if (!samplerFinite(gv))
 				gv = 0.f;
-			if (gv >= 2.f)
+			// The Schmitt trigger does not fire when it first sees a gate that is
+			// already high. Entering Loop, including the first sample after load,
+			// starts playback instead of waiting for a new rising edge.
+			bool edge = playGate.process(gv, 0.1f, 2.f);
+			if (becameLoop && gv >= 2.f)
 				params[FN_PLAY].setValue(1.f);
-			else if (gv <= 0.1f)
-				params[FN_PLAY].setValue(0.f);
+			else if (edge)
+				params[FN_PLAY].setValue(params[FN_PLAY].getValue() > 0.5f ? 0.f : 1.f);
 		}
 
 		int quantize = (int)(params[LOOP_QUANTIZE].getValue() + 0.5f);
@@ -4524,10 +4546,9 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(std::fabs(mono) > 1.f, "a held gate starts loop playback within one sample");
 		held->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
 		held->process(args);
-		fails += samplerFail(held->params[XFXSamplerModule::FN_PLAY].getValue() < 0.5f, "a low gate parks loop play");
 		held->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
 		held->process(args);
-		fails += samplerFail(held->params[XFXSamplerModule::FN_PLAY].getValue() > 0.5f, "a rising gate starts loop play");
+		fails += samplerFail(held->params[XFXSamplerModule::FN_PLAY].getValue() < 0.5f, "the next rising edge still toggles loop play");
 		delete held;
 
 		XFXSamplerModule* switched = new XFXSamplerModule;
@@ -5267,13 +5288,12 @@ int samplerCheckAll(const char* pluginDir) {
 	m->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
 	for (int i = 0; i < 200; i++)
 		m->process(pargs);
-	fails += samplerFail(m->params[XFXSamplerModule::FN_PLAY].getValue() > 0.5f, "a held gate keeps play on");
+	fails += samplerFail(m->params[XFXSamplerModule::FN_PLAY].getValue() < 0.5f, "a held play gate does not toggle every sample");
 	m->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
 	m->process(pargs);
-	fails += samplerFail(m->params[XFXSamplerModule::FN_PLAY].getValue() < 0.5f, "a low gate parks play");
 	m->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
 	m->process(pargs);
-	fails += samplerFail(m->params[XFXSamplerModule::FN_PLAY].getValue() > 0.5f, "a rising gate starts play");
+	fails += samplerFail(m->params[XFXSamplerModule::FN_PLAY].getValue() > 0.5f, "a rising play gate toggles play once");
 	for (int i = 0; i < 200; i++)
 		m->process(pargs);
 	fails += samplerFail(m->params[XFXSamplerModule::FN_PLAY].getValue() > 0.5f, "play stays on while the gate is held");
@@ -6095,7 +6115,6 @@ int samplerCheckAll(const char* pluginDir) {
 				rt->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
 				rt->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
 				if (mode == 2) {
-					rt->inputs[XFXSamplerModule::GATE_INPUT].channels = 0;
 					rt->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
 					for (int i = 0; i < 500; i++)
 						rt->process(pargs);
@@ -9771,18 +9790,24 @@ int samplerCheckAll(const char* pluginDir) {
 		lateRise(1.f, "a late gate rise starts a full region at Start");
 	}
 	{
-		// The saved patch has PLAY latched and a gate that stays low for about
-		// 10 s. That latch must not keep a reader moving. The rise starts at Start.
+		// Rack restores the param blob, then dataFromJson. Play is saved on.
+		// After that load, a low gate must not move the reader, and the rise
+		// toggles Play on at Start.
 		const int full = 718373;
 		const int sr = 48000;
 		const float lenK = 0.1574476808309555f;
 		const int spacing = (int)(1.87968f * (float)sr + 0.5f);
-		const int lowFor = sr * 2;
-		XFXSamplerModule* g = new XFXSamplerModule;
+		const int lowFor = (int)(10.24f * (float)sr + 0.5f);
+		XFXSamplerModule* srcMod = new XFXSamplerModule;
 		for (int i = 0; i < full; i++) {
 			float s = (i < 300) ? 0.8f : 0.f;
-			g->store.write(0, i, s, s);
+			srcMod->store.write(0, i, s, s);
 		}
+		srcMod->fitLength.store(8);
+		srcMod->fitMode.store(1);
+		srcMod->params[XFXSamplerModule::FN_REV].setValue(1.f);
+		json_t* saved = srcMod->dataToJson();
+		XFXSamplerModule* g = new XFXSamplerModule;
 		g->params[XFXSamplerModule::LOOP_INPUT].setValue(0.8333f);
 		g->params[XFXSamplerModule::LOOP_FEEDBACK].setValue(1.f);
 		g->params[XFXSamplerModule::LOOP_FADE].setValue(0.5f);
@@ -9792,16 +9817,37 @@ int samplerCheckAll(const char* pluginDir) {
 		g->params[XFXSamplerModule::PLAY_START].setValue(0.f);
 		g->params[XFXSamplerModule::PLAY_LENGTH].setValue(lenK);
 		g->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+		g->params[XFXSamplerModule::GRAIN_SIZE].setValue(0.3639f);
+		g->params[XFXSamplerModule::GRAIN_DENSITY].setValue(0.8215f);
+		g->params[XFXSamplerModule::GRAIN_SPRAY].setValue(0.6359f);
+		g->params[XFXSamplerModule::GRAIN_SCAN].setValue(1.f);
+		g->params[XFXSamplerModule::GRAIN_SHAPE].setValue(0.3784f);
+		g->params[XFXSamplerModule::GRAIN_DETUNE].setValue(0.56f);
+		g->params[XFXSamplerModule::GRAIN_SPREAD].setValue(0.458f);
 		g->params[XFXSamplerModule::GRAIN_BLUR].setValue(0.2549f);
+		g->params[XFXSamplerModule::FN_REC].setValue(1.f);
 		g->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		g->params[XFXSamplerModule::FN_ODUB].setValue(1.f);
+		g->params[XFXSamplerModule::FN_MULT].setValue(1.f);
+		g->params[XFXSamplerModule::FN_INS].setValue(1.f);
+		g->params[XFXSamplerModule::FN_SWAP].setValue(1.f);
 		g->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
 		g->params[XFXSamplerModule::PLAY_ROOT].setValue(60.f);
 		g->params[XFXSamplerModule::SAMPLE_VEL].setValue(1.f);
 		g->cvAssign[0] = 8;
 		g->cvAssign[1] = 10;
 		g->cvAssign[2] = 11;
-		g->fitLength.store(8);
-		g->fitMode.store(1);
+		g->dataFromJson(saved);
+		g->onAdd({});
+		json_decref(saved);
+		fails += samplerFail(g->params[XFXSamplerModule::FN_PLAY].getValue() < 0.5f, "load turns Play off");
+		fails += samplerFail(g->params[XFXSamplerModule::FN_REC].getValue() < 0.5f, "load turns record off");
+		fails += samplerFail(g->params[XFXSamplerModule::FN_ODUB].getValue() < 0.5f, "load turns overdub off");
+		fails += samplerFail(g->params[XFXSamplerModule::FN_SWAP].getValue() < 0.5f, "load turns swap off");
+		fails += samplerFail(g->params[XFXSamplerModule::FN_MULT].getValue() < 0.5f, "load turns multiply off");
+		fails += samplerFail(g->params[XFXSamplerModule::FN_INS].getValue() < 0.5f, "load turns insert off");
+		fails += samplerFail(g->params[XFXSamplerModule::FN_REV].getValue() > 0.5f, "load keeps reverse");
+		g->params[XFXSamplerModule::FN_REV].setValue(0.f);
 		g->inputs[XFXSamplerModule::VOCT_INPUT].channels = 1;
 		g->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
 		g->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
@@ -9813,12 +9859,13 @@ int samplerCheckAll(const char* pluginDir) {
 			int st = i % spacing;
 			g->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage(st < spacing / 2 ? 10.f : 0.f, 0);
 			g->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(0.f, 0);
-			g->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(0.2f, 0);
-			g->inputs[XFXSamplerModule::IN_R_INPUT].setVoltage(0.2f, 0);
+			float in = 0.2f * std::sin(2.f * 3.14159265f * 220.f * (float)i / (float)sr);
+			g->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(in, 0);
+			g->inputs[XFXSamplerModule::IN_R_INPUT].setVoltage(in, 0);
 			g->process(pargs);
 		}
-		std::printf("saved PLAY with a low gate read %.1f play %.0f\n", g->voices[0].readPos, g->params[XFXSamplerModule::FN_PLAY].getValue());
-		fails += samplerFail(g->params[XFXSamplerModule::FN_PLAY].getValue() < 0.5f, "a low gate parks a latched PLAY");
+		std::printf("loaded Play with a low gate read %.1f play %.0f\n", g->voices[0].readPos, g->params[XFXSamplerModule::FN_PLAY].getValue());
+		fails += samplerFail(g->params[XFXSamplerModule::FN_PLAY].getValue() < 0.5f, "Play stays off while the gate is low");
 		fails += samplerFail(std::fabs(g->voices[0].readPos) < 2.0 && std::fabs(g->voices[0].analysis) < 2.0, "a low gate does not advance the reader");
 		g->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
 		float peak = 0.f;
@@ -9834,11 +9881,43 @@ int samplerCheckAll(const char* pluginDir) {
 			if (v > peak)
 				peak = v;
 		}
-		std::printf("latched PLAY rise read %.1f peak %.3f play %.0f\n", pos, peak, g->params[XFXSamplerModule::FN_PLAY].getValue());
-		fails += samplerFail(g->params[XFXSamplerModule::FN_PLAY].getValue() > 0.5f, "a gate rise starts a latched module");
+		std::printf("loaded Play rise read %.1f peak %.3f play %.0f\n", pos, peak, g->params[XFXSamplerModule::FN_PLAY].getValue());
+		fails += samplerFail(g->params[XFXSamplerModule::FN_PLAY].getValue() > 0.5f, "a gate rise turns Play on");
 		fails += samplerFail(pos >= 0.0 && pos < 40.0, "a gate rise after a low gate starts at Start");
 		fails += samplerFail(peak > 1.f, "a gate rise plays the start of the region");
+		g->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		g->params[XFXSamplerModule::FN_REC].setValue(1.f);
+		g->onReset({});
+		fails += samplerFail(g->params[XFXSamplerModule::FN_PLAY].getValue() < 0.5f && g->params[XFXSamplerModule::FN_REC].getValue() < 0.5f, "reset turns Play and record off");
 		delete g;
+		delete srcMod;
+		XFXSamplerModule* gated = new XFXSamplerModule;
+		for (int i = 0; i < 4000; i++)
+			gated->store.write(0, i, 0.5f, 0.5f);
+		gated->params[XFXSamplerModule::PLAY_MODE].setValue(3.f);
+		gated->params[XFXSamplerModule::PLAY_ENGINE].setValue(0.f);
+		gated->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		gated->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+		gated->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+		gated->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+		gated->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		gated->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		float high = 0.f;
+		for (int i = 0; i < 200; i++) {
+			gated->process(pargs);
+			float v = std::fabs(gated->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+			if (v > high)
+				high = v;
+		}
+		gated->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		for (int i = 0; i < 2000; i++)
+			gated->process(pargs);
+		float low = std::fabs(gated->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+		std::printf("loop gated high %.3f low %.3f play %.0f\n", high, low, gated->params[XFXSamplerModule::FN_PLAY].getValue());
+		fails += samplerFail(high > 1.f, "loop gated plays while the gate is high");
+		fails += samplerFail(low < 0.05f, "loop gated stops when the gate is low");
+		fails += samplerFail(gated->params[XFXSamplerModule::FN_PLAY].getValue() < 0.5f, "loop gated does not use the Play latch");
+		delete gated;
 	}
 	releaseSamplerWidget(live);
 	delete preview;
