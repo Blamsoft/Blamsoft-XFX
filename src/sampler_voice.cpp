@@ -1183,6 +1183,22 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 	}
 	float pitchAbs = render.pitchRatio < 0.f ? -render.pitchRatio : render.pitchRatio;
 	float speedAbs = render.timeRate < 0.f ? -render.timeRate : render.timeRate;
+	// The resampler read cursor advances at the pitch ratio. Until a real
+	// period locks there is no catch-up, so a higher Pitch or V/Oct shortens
+	// the sound like a tape while the playhead still follows Speed. STRETCH
+	// moves through the buffer at that Speed position and shifts pitch on top.
+	// The playhead stays on the Speed clock, not the grain cursor.
+	if (!(pitchAbs > 0.001f && fabsf(pitchAbs - speedAbs) < 1e-3f)) {
+		double timePos = voice.analysis;
+		renderStretch(voice, store, buffer, origin, length, render, outL, outR);
+		double dir = render.timeRate < 0.f ? -1.0 : 1.0;
+		timePos += (double)speedAbs * dir;
+		voice.analysis = timePos;
+		voice.phase = timePos;
+		voice.readPos = timePos;
+		voice.readValid = 1;
+		return;
+	}
 	if (pitchAbs > 0.001f && fabsf(pitchAbs - speedAbs) < 1e-3f) {
 		voice.phase = voice.analysis;
 		SamplerRender tape = render;
@@ -1449,7 +1465,10 @@ void samplerVoiceRenderPair(SamplerVoice& a, SamplerVoice& b, SamplerStore& stor
 	float sb = rb.timeRate < 0.f ? -rb.timeRate : rb.timeRate;
 	bool same = fabsf(pa - pb) < 1e-4f && fabsf(sa - sb) < 1e-4f && ((ra.timeRate < 0.f) == (rb.timeRate < 0.f));
 	bool bypass = (pa > 0.001f && fabsf(pa - sa) < 1e-3f) || (pb > 0.001f && fabsf(pb - sb) < 1e-3f);
-	if (!ra.simd4 || !same || bypass || length < 2) {
+	// Two voices at the same non-unity pitch still need the stretch
+	// compensation. The shared resampler would shorten both like a tape.
+	bool needsStretch = fabsf(pa - sa) >= 1e-3f || fabsf(pb - sb) >= 1e-3f;
+	if (!ra.simd4 || !same || bypass || needsStretch || length < 2) {
 		if (a.resampleLane != 0)
 			a.stretchHasPrev = 0;
 		if (b.resampleLane != 0)
