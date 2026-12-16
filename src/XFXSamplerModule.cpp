@@ -1426,15 +1426,6 @@ struct XFXSamplerModule : Module {
 		beatLen[recBuffer].store(n);
 	}
 
-	double clockInto(int beats) const {
-		if (beats < 1)
-			return 0.0;
-		double into = std::fmod((double)syncBeat + syncFrac, (double)beats);
-		if (into < 0.0)
-			into += (double)beats;
-		return into;
-	}
-
 	// Multiply and Insert record into the buffer. They are not playback
 	// state, so a restore, reset, or paste must not leave them running.
 	void disarmRecording() {
@@ -2413,9 +2404,11 @@ struct XFXSamplerModule : Module {
 		int play = params[FN_PLAY].getValue() > 0.5f ? 1 : 0;
 		bool playStarted = play && !playOn;
 		if (playStarted) {
-		armSeek = 1;
-		loopClock = 0.0;
-		pongSign = 1;
+			// A gate rise or PLAY starts at Start. The clock phase keeps
+			// counting while the voice is idle, and it is not the read position.
+			armSeek = 1;
+			loopClock = 0.0;
+			pongSign = 1;
 		}
 		playOn = play;
 
@@ -2482,10 +2475,6 @@ struct XFXSamplerModule : Module {
 		int loopSpan = len;
 		if (fitActive && win >= 2)
 			loopSpan = win;
-		if (playStarted && fitActive && fitBeats > 0) {
-			double into = clockInto(fitBeats);
-			loopClock = into / (double)fitBeats * (double)loopSpan;
-		}
 		if (playMode == kModeLoop && play && len >= 2 && !mult) {
 			double clockStep = (double)playSign;
 			if (fitActive)
@@ -9699,16 +9688,33 @@ int samplerCheckAll(const char* pluginDir) {
 		delete src;
 	}
 	{
-		// The fit phase keeps counting while Loop is idle. A gate rise after
-		// that wait starts at Start, which is where a gate held high starts.
-		const int full = 16000;
-		const int spacing = 4000;
-		const int idle = 48000 * 2;
+		// Andrew's path: Loop, a mono gate starts PLAY, Keep pitch reads
+		// through the stretch engine, and Start-to-End is only part of the
+		// buffer. SYNC is a square that has already been running. The idle
+		// length is not a whole number of region loops, so a 1x cursor or
+		// the clock phase would not land on Start.
+		const int full = 20000;
+		const int spacing = 3000;
+		const int idle = spacing * 5 + 2500;
+		auto square = [&](XFXSamplerModule* g, int i) {
+			float sync = ((i % spacing) < (spacing / 2)) ? 10.f : 0.f;
+			g->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage(sync, 0);
+		};
 		auto lateRise = [&](float lenK, const char* msg) {
+			int win = (int)(lenK * (float)full);
+			if (lenK < 0.999f)
+				win = (int)(lenK * (float)full);
+			int decoy = idle % win;
+			if (decoy < 800)
+				decoy = 800;
 			XFXSamplerModule* g = new XFXSamplerModule;
 			for (int i = 0; i < full; i++) {
-				float s = (i < 400) ? 0.8f : 0.f;
-				g->store.write(0, i, s, 0.f);
+				float s = 0.f;
+				if (i < 250)
+					s = 0.8f;
+				else if (i >= decoy && i < decoy + 250)
+					s = 0.22f;
+				g->store.write(0, i, s, s);
 			}
 			g->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
 			g->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
@@ -9722,33 +9728,47 @@ int samplerCheckAll(const char* pluginDir) {
 			g->fitMode.store(1);
 			g->inputs[XFXSamplerModule::SYNC_INPUT].channels = 1;
 			g->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+			g->inputs[XFXSamplerModule::VOCT_INPUT].channels = 1;
+			g->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(0.f, 0);
 			g->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
 			g->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+			float idlePeak = 0.f;
 			for (int i = 0; i < idle; i++) {
-				g->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage((i % spacing) == 0 ? 10.f : 0.f, 0);
+				square(g, i);
 				g->process(pargs);
+				float v = std::fabs(g->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+				if (v > idlePeak)
+					idlePeak = v;
 			}
+			fails += samplerFail(idlePeak < 0.01f, msg);
 			fails += samplerFail(std::fabs(g->voices[0].analysis) < 1.0, msg);
 			g->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
 			float peak = 0.f;
 			double pos = -1.0;
+			double analysis = -1.0;
+			double clock = -1.0;
 			for (int i = 0; i < 400; i++) {
-				int t = idle + i;
-				g->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage((t % spacing) == 0 ? 10.f : 0.f, 0);
+				square(g, idle + i);
 				g->process(pargs);
-				if (pos < 0.0)
+				if (pos < 0.0) {
 					pos = g->voices[0].readPos;
+					analysis = g->voices[0].analysis;
+					clock = g->loopClock;
+				}
 				float v = std::fabs(g->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
 				if (v > peak)
 					peak = v;
 			}
-			std::printf("%s late gate read %.1f peak %.3f\n", msg, pos, peak);
-			fails += samplerFail(pos >= 0.0 && pos < 50.0, msg);
-			fails += samplerFail(peak > 1.f, msg);
+			std::printf("%s late gate read %.1f analysis %.1f loopClock %.1f peak %.3f\n", msg, pos, analysis, clock, peak);
+			fails += samplerFail(g->params[XFXSamplerModule::FN_PLAY].getValue() > 0.5f, msg);
+			fails += samplerFail(pos >= 0.0 && pos < 40.0, msg);
+			fails += samplerFail(analysis > 20.0 && analysis < 2000.0, msg);
+			fails += samplerFail(clock >= 0.0 && clock < 5.0, msg);
+			fails += samplerFail(peak > 2.5f, msg);
 			delete g;
 		};
+		lateRise(0.25f, "a late gate rise starts a partial region at Start");
 		lateRise(1.f, "a late gate rise starts a full region at Start");
-		lateRise(0.5f, "a late gate rise starts a partial region at Start");
 	}
 	releaseSamplerWidget(live);
 	delete preview;
