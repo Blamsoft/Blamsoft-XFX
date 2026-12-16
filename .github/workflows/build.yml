@@ -89,6 +89,10 @@ jobs:
 
   harness:
     name: harness (lin-x64)
+    # Sampler pushes only package the four OS builds. Main and the Chain
+    # branches still run this check on every push. Start the workflow by
+    # hand to run it on the sampler branch.
+    if: github.event_name == 'workflow_dispatch' || github.ref != 'refs/heads/feature/xfx-sampler'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -103,6 +107,7 @@ jobs:
 
   asan:
     name: asan (lin-x64)
+    if: github.event_name == 'workflow_dispatch' || github.ref != 'refs/heads/feature/xfx-sampler'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
