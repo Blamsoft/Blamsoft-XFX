@@ -1151,47 +1151,83 @@ static void test_chorus_spread_level() {
 	}
 }
 
+struct RevWin { float hiLo; float hiHz; float hiDb; };
+
+// Energy above 10 kHz over energy below 2 kHz, plus the loudest bin above 8 kHz.
+static RevWin reverbTail(float dampKHz, int sr, int windowAt) {
+	INTERNAL_SAMPLE_RATE = sr;
+	data_t props;
+	routing_t routing;
+	props.prime();
+	props.fx_reverb_mid_time_with_mod_value = 10.4f;
+	props.fx_reverb_low_time_with_mod_value = 8.8f;
+	props.fx_reverb_damping_with_mod_value = dampKHz;
+	props.fx_reverb_crossover_with_mod_value = 700.f;
+	props.fx_reverb_delay_with_mod_value = 36.f;
+	props.fx_reverb_mod_amt_with_mod_filtered = 0.38f;
+	props.fx_reverb_mod_rate_with_mod_value = 2.54f;
+	props.fx_reverb_mix_with_mod_filtered = 1.f;
+	reverb_t rv(&props, &routing);
+	const int nfft = 8192;
+	const int N = windowAt + nfft;
+	std::vector<float> y(N);
+	for (int i = 0; i < N; i++) {
+		float s = (i == sr / 10) ? 1.f : 0.f;
+		float4x32 in = {s, s, 0.f, 0.f};
+		float v = rv.tick(1, in)[0];
+		y[i] = v;
+		if (!(v > -10.f && v < 10.f))
+			fail("reverb output was not finite");
+	}
+	double lo = 0, hi = 0;
+	float hiHz = 0.f, hiDb = -200.f;
+	for (int k = 1; k < nfft / 2; k++) {
+		double re = 0, im = 0;
+		double w = 2.0 * 3.141592653589793 * k / nfft;
+		for (int i = 0; i < nfft; i++) {
+			float x = y[windowAt + i];
+			re += x * std::cos(w * i);
+			im -= x * std::sin(w * i);
+		}
+		double p = re * re + im * im;
+		float hz = (float)k * sr / nfft;
+		if (hz < 2000.f) lo += p;
+		if (hz > 10000.f) hi += p;
+		float db = 10.f * std::log10((float)(p / nfft) + 1e-20f);
+		if (hz >= 8000.f && db > hiDb) { hiDb = db; hiHz = hz; }
+	}
+	RevWin r;
+	r.hiLo = 10.f * std::log10((float)((hi + 1e-20) / (lo + 1e-20)));
+	r.hiHz = hiHz;
+	r.hiDb = hiDb;
+	return r;
+}
+
 // Lars, Chain 2.0.5, 48 kHz, 1x. One short render for each fix.
 static void test_chain_206() {
 	INTERNAL_SAMPLE_RATE = 48000;
 	const int sr = 48000;
 
-	// Reverb: damping at the top of the knob must not leave the tank as
-	// bright above 8 kHz as it is in the lows.
+	// 10 kHz is unchanged from 2.0.5 (HF/LF at 1 s was -3.6 dB). The old
+	// 7.2 kHz cap measured -7.9 dB here. 22 kHz is held at that 15 kHz
+	// shelf: at 4 s, HF/LF is about -12.7 dB, and the open 22 kHz shelf
+	// was -8.4 dB.
 	{
-		data_t props;
-		routing_t routing;
-		props.prime();
-		props.fx_reverb_mid_time_with_mod_value = 10.4f;
-		props.fx_reverb_low_time_with_mod_value = 8.8f;
-		props.fx_reverb_damping_with_mod_value = 22.f;
-		props.fx_reverb_crossover_with_mod_value = 700.f;
-		props.fx_reverb_delay_with_mod_value = 36.f;
-		props.fx_reverb_mod_amt_with_mod_filtered = 0.38f;
-		props.fx_reverb_mod_rate_with_mod_value = 2.54f;
-		props.fx_reverb_mix_with_mod_filtered = 1.f;
-		reverb_t rv(&props, &routing);
-		double hi = 0, lo = 0;
-		float lp = 0.f, hp = 0.f;
-		float aLo = 1.f - std::exp(-2.f * 3.14159265f * 2000.f / sr);
-		float aHi = 1.f - std::exp(-2.f * 3.14159265f * 8000.f / sr);
-		const int n = (int)(0.6f * sr);
-		for (int i = 0; i < n; i++) {
-			float s = (i == sr / 20) ? 1.f : 0.f;
-			float4x32 in = {s, s, 0.f, 0.f};
-			float y = rv.tick(1, in)[0];
-			lp += aLo * (y - lp);
-			float fast = hp + aHi * (y - hp);
-			hp = fast;
-			if (i > sr / 5) {
-				lo += (double)lp * lp;
-				hi += (double)(y - fast) * (y - fast);
-			}
-		}
-		float db = 10.f * std::log10((float)((hi + 1e-20) / (lo + 1e-20)));
-		std::printf("reverb HF vs low %.1f dB\n", db);
-		if (!(db < -3.f)) fail("reverb at max damping still rings above 8 kHz");
+		RevWin d10 = reverbTail(10.f, sr, sr);
+		std::printf("reverb 10 kHz HF/LF at 1 s %.1f dB\n", d10.hiLo);
+		if (!(d10.hiLo > -4.6f && d10.hiLo < -2.6f))
+			fail("reverb 10 kHz damping no longer matches 2.0.5");
+		RevWin d22 = reverbTail(22.f, sr, 4 * sr);
+		std::printf("reverb 22 kHz HF/LF at 4 s %.1f dB loudest>8k %.0f Hz %.1f dB\n",
+			d22.hiLo, d22.hiHz, d22.hiDb);
+		if (!(d22.hiLo < -11.f))
+			fail("reverb at max damping still rings in the top octave");
 	}
+	for (int rate : {44100, 96000, 192000}) {
+		RevWin w = reverbTail(22.f, rate, rate / 5);
+		std::printf("reverb %d Hz damp 22 kHz window finite, HF/LF %.1f dB\n", rate, w.hiLo);
+	}
+	INTERNAL_SAMPLE_RATE = sr;
 
 	// Chorus: 30 ms, 11 Hz, 79% depth. The long-term mean has to sit on zero.
 	{
@@ -1234,6 +1270,7 @@ static void test_chain_206() {
 		props.fx_phaser_spread_with_mod_filtered = 1.f;
 		props.fx_phaser_spread_with_mod_value = 100.f;
 		props.fx_phaser_mix_with_mod_filtered = 1.f;
+		props.fx_phaser_mix_with_mod_value = 100.f;
 		phaser_t ph(&props, &routing);
 		double sum = 0;
 		int n = 0;
@@ -1267,6 +1304,7 @@ static void test_chain_206() {
 		props.fx_phaser_spread_with_mod_filtered = 0.f;
 		props.fx_phaser_spread_with_mod_value = 0.f;
 		props.fx_phaser_mix_with_mod_filtered = 1.f;
+		props.fx_phaser_mix_with_mod_value = 100.f;
 		phaser_t mono(&props, &routing);
 		phaser_t stereo(&props, &routing);
 		float diff = 0.f;

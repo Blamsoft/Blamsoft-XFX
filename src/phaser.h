@@ -171,9 +171,14 @@ private:
     float dcOutX[2];
     float dcOutY[2];
     float spreadGain;
-    float delayHoldL;
-    float delayHoldR;
-    bool delayHoldInit;
+    // Chorus-mode read crossfade. Scalars only: the delay lines already exist.
+    float delayFromL;
+    float delayFromR;
+    float delayToL;
+    float delayToR;
+    float delayFadeL;
+    float delayFadeR;
+    bool delayFadeInit;
     // Oversampling
     //circular_buffer_t *in_samples;
     //circular_buffer_t *up_samples;

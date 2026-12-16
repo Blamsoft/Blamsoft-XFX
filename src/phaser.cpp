@@ -20,6 +20,37 @@ phaser_lfo_t::~phaser_lfo_t() {
     delete my_rand;
 }
 
+// Chorus mode (stage 7) crossfades the delay read across a jump.
+// A 0.05 sample/sample cap at depth 0.5 moves 0.004*fs samples and
+// takes 80 ms, at 1 Hz and at 10 Hz. This edge is 3 ms at either rate.
+static void phaserDelayJump(float& from, float& to, float& fade, float target, float fadeStep) {
+    float delta = target - to;
+    if (delta > 1.f || delta < -1.f) {
+        float w = fade;
+        if (w < 0.f) w = 0.f;
+        else if (w > 1.f) w = 1.f;
+        from = from + w * (to - from);
+        to = target;
+        fade = 0.f;
+    }
+    else {
+        to = target;
+        if (fade < 1.f) {
+            fade += fadeStep;
+            if (fade > 1.f) fade = 1.f;
+        }
+        if (fade >= 1.f)
+            from = to;
+    }
+}
+
+static float phaserDelayRead(circular_buffer_mono_t* line, float from, float to, float fade) {
+    if (fade >= 1.f)
+        return line->delayed_cubic(to);
+    float ang = fade * 1.5707963f;
+    return cosf(ang) * line->delayed_cubic(from) + sinf(ang) * line->delayed_cubic(to);
+}
+
 static float phaserMidiHz(float hz) {
     if (!(hz > 1.f)) hz = 1.f;
     return 69.0f + 12.0f*log10f(hz/440.0f)/0.30102999566398119521373889472449f;
@@ -53,8 +84,10 @@ phaser_t::phaser_t(data_t const *const properties_init, routing_t *const routing
     dcFbX[0] = dcFbX[1] = dcFbY[0] = dcFbY[1] = 0.f;
     dcOutX[0] = dcOutX[1] = dcOutY[0] = dcOutY[1] = 0.f;
     spreadGain = 1.f;
-    delayHoldL = delayHoldR = 0.f;
-    delayHoldInit = false;
+    delayFromL = delayFromR = 0.f;
+    delayToL = delayToR = 0.f;
+    delayFadeL = delayFadeR = 1.f;
+    delayFadeInit = false;
     for (int i = 0; i < 6; i++) {
         apfs_l[i] = new apf_t();
         apfs_r[i] = new apf_t();
@@ -103,7 +136,10 @@ void phaser_t::reset(void) {
     dcFbX[0] = dcFbX[1] = dcFbY[0] = dcFbY[1] = 0.f;
     dcOutX[0] = dcOutX[1] = dcOutY[0] = dcOutY[1] = 0.f;
     spreadGain = 1.f;
-    delayHoldInit = false;
+    delayFromL = delayFromR = 0.f;
+    delayToL = delayToR = 0.f;
+    delayFadeL = delayFadeR = 1.f;
+    delayFadeInit = false;
     feedback_sample = zeros;
 }
 
@@ -408,10 +444,12 @@ float4x32 phaser_t::tick(int enable, float4x32 input) {
             output = output_up; //out_samples->popSample();
         }
         else {
-            // Chorus
+            // Chorus. The raw square, not the 0.99 smoother: that smoother
+            // is what keeps the allpass stages from stepping, and on this
+            // path it would already smear the edge for about 10 ms.
             TJBox_Float32 base_delay_samples = 0.008f*INTERNAL_SAMPLE_RATE;
-            TJBox_Float32 samples_mod_left = 0.5f*properties->fx_phaser_freq_with_mod_filtered*lfo_sample_left_filtered*base_delay_samples;
-            TJBox_Float32 samples_mod_right = 0.5f*properties->fx_phaser_freq_with_mod_filtered*lfo_sample_right_filtered*base_delay_samples;
+            TJBox_Float32 samples_mod_left = 0.5f*properties->fx_phaser_freq_with_mod_filtered*lfo_sample_left*base_delay_samples;
+            TJBox_Float32 samples_mod_right = 0.5f*properties->fx_phaser_freq_with_mod_filtered*lfo_sample_right*base_delay_samples;
             TJBox_Float32 delay_l = base_delay_samples + samples_mod_left;
             if (delay_l < 2.0) {
                 delay_l = 2.0;
@@ -420,27 +458,21 @@ float4x32 phaser_t::tick(int enable, float4x32 input) {
             if (delay_r < 2.0) {
                 delay_r = 2.0;
             }
-            // A square edge asks for the whole depth in one sample. The
-            // feedback comb then holds that step. Cap the read velocity the
-            // same way as the chorus, about a third of a semitone.
-            if (!delayHoldInit) {
-                delayHoldL = delay_l;
-                delayHoldR = delay_r;
-                delayHoldInit = true;
+            float fadeStep = 1.f / (0.003f * (float)INTERNAL_SAMPLE_RATE);
+            if (fadeStep > 1.f)
+                fadeStep = 1.f;
+            if (!delayFadeInit) {
+                delayFromL = delayToL = delay_l;
+                delayFromR = delayToR = delay_r;
+                delayFadeL = delayFadeR = 1.f;
+                delayFadeInit = true;
             }
             else {
-                const float maxStep = 0.05f;
-                float stepL = delay_l - delayHoldL;
-                float stepR = delay_r - delayHoldR;
-                if (stepL > maxStep) delay_l = delayHoldL + maxStep;
-                else if (stepL < -maxStep) delay_l = delayHoldL - maxStep;
-                if (stepR > maxStep) delay_r = delayHoldR + maxStep;
-                else if (stepR < -maxStep) delay_r = delayHoldR - maxStep;
-                delayHoldL = delay_l;
-                delayHoldR = delay_r;
+                phaserDelayJump(delayFromL, delayToL, delayFadeL, delay_l, fadeStep);
+                phaserDelayJump(delayFromR, delayToR, delayFadeR, delay_r, fadeStep);
             }
-            TJBox_Float32 l_delayed = delay_line_l->delayed_cubic(delay_l);
-            TJBox_Float32 r_delayed = delay_line_r->delayed_cubic(delay_r);
+            TJBox_Float32 l_delayed = phaserDelayRead(delay_line_l, delayFromL, delayToL, delayFadeL);
+            TJBox_Float32 r_delayed = phaserDelayRead(delay_line_r, delayFromR, delayToR, delayFadeR);
             l_delayed = dcBlock(l_delayed, dcFbX[0], dcFbY[0], (float)INTERNAL_SAMPLE_RATE);
             r_delayed = dcBlock(r_delayed, dcFbX[1], dcFbY[1], (float)INTERNAL_SAMPLE_RATE);
             delay_line_l->pushSample(input[0] + feedback_amount_vec[0]*l_delayed);

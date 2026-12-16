@@ -14,7 +14,7 @@ Poly cables on IN L, IN R, SIDE, and the CV inputs are summed to one channel; th
 
 ### 2.0.6
 
-Reverb damping no longer sits on Nyquist when the knob is at 22 kHz, so the tank's high modes decay instead of whistling. Chorus and the phaser's chorus mode limit how fast the delay read can move, so a fast LFO pitch-shifts the note and walks the waveform off center; the chorus read is a 6-point Lagrange interpolator. Phaser allpasses keep their state in a one-pole integrator, so a square LFO can move the cutoff without stepping the output.
+Reverb damping keeps the Zita half-time shelf. Settings up through 15 kHz match 2.0.5. Above that, on a 44.1 or 48 kHz clock, the shelf stops at 15 kHz so the top octave does not ring for the full mid decay; at 96 and 192 kHz a 22 kHz setting is left at 22 kHz. Chorus limits how fast the delay read can move, and the chorus read is a 6-point Lagrange interpolator. The phaser's chorus mode crossfades a jumped read over 3 ms instead of slewing it. Phaser allpasses keep their state in a one-pole integrator, so a square LFO can move the cutoff without stepping the output.
 
 ### 2.0.5
 
