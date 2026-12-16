@@ -3,9 +3,6 @@
 #include "simd.h"
 #include "sampler_voice.h"
 #include "sampler_wav.h"
-#include "resample.h"
-#include "circular.h"
-#include "sampler_simd4.h"
 #include <osdialog.h>
 #include <algorithm>
 #include <cmath>
@@ -403,11 +400,6 @@ struct XFXSamplerModule : Module {
 	int zoneCount;
 	SamplerZone zones[kSamplerZones];
 	SamplerVoice voices[kSamplerVoices];
-	resample_t* pitchResample[kSamplerVoices];
-	circular_buffer_t* shiftIn[kSamplerVoices];
-	circular_buffer_t* shiftOut[kSamplerVoices];
-	SamplerSimd4* simdPair[kSamplerVoices / 2];
-	double resamplePeriod;
 	SamplerStore store;
 	dsp::SchmittTrigger recGate;
 	dsp::SchmittTrigger playGate;
@@ -527,7 +519,7 @@ struct XFXSamplerModule : Module {
 	int clockPeriod;
 	int beatCount;
 	// Tempo fit. Fit length 0 is Off, -1 is Auto, and a positive value is a
-	// beat count. Fit mode 0 is varispeed, 1 keeps pitch through STRETCH.
+	// beat count. Fit mode 0 is varispeed, 1 keeps pitch through RESAMPLE.
 	// beatLen is the recorded length of that buffer, in beats. Zero means the
 	// buffer was loaded or recorded with SYNC unpatched, so Fit length applies.
 	std::atomic<int> fitLength;
@@ -704,14 +696,14 @@ struct XFXSamplerModule : Module {
 		stepped(LOOP_REC_MODE, 0.f, 2.f, 0.f, "Loop - Record Mode");
 
 		configParam(PLAY_SPEED, -2.f, 2.f, 1.f, "Play - Speed", "x");
-		paramQuantities[PLAY_SPEED]->description = "In OFF, Speed is varispeed: pitch and time change together. In RESAMPLE and STRETCH, Speed sets time only.";
+		paramQuantities[PLAY_SPEED]->description = "In OFF, Speed is varispeed: pitch and time change together. In RESAMPLE, Speed sets time only.";
 		configParam(PLAY_PITCH, -24.f, 24.f, 0.f, "Play - Pitch", " semitones");
 		paramQuantities[PLAY_PITCH]->description = "In RESAMPLE, Pitch and V/Oct change pitch only. Speed sets the timing.";
 		lin(PLAY_START, 0.f, "Play - Start", "%", 0.f, 100.f);
 		lin(PLAY_LENGTH, 1.f, "Play - Length", "%", 0.f, 100.f);
 		lin(PLAY_GLIDE, 0.f, "Play - Glide", "", 0.f, 1.f);
-		configSwitch(PLAY_ENGINE, 0.f, 3.f, 0.f, "Engine", {"OFF", "RESAMPLE", "STRETCH", "GRANULAR"});
-		paramQuantities[PLAY_ENGINE]->description = "OFF is varispeed: Speed changes pitch and time together. RESAMPLE changes pitch without changing length, and Speed alone sets the loop period, the one-shot length, the playhead, and EOC. STRETCH changes speed without changing pitch. GRANULAR plays grains.";
+		configSwitch(PLAY_ENGINE, 0.f, 2.f, 0.f, "Engine", {"OFF", "RESAMPLE", "GRANULAR"});
+		paramQuantities[PLAY_ENGINE]->description = "OFF is varispeed: Speed changes pitch and time together. RESAMPLE changes pitch without changing length, and Speed and tempo-fit set the timing. GRANULAR plays grains.";
 		stepped(PLAY_SLICES, 0.f, 63.f, 0.f, "Play - Slices");
 		stepped(PLAY_SLICE, 0.f, 63.f, 0.f, "Play - Slice");
 		stepped(PLAY_DIRECTION, 0.f, 2.f, 0.f, "Play - Direction");
@@ -807,17 +799,11 @@ struct XFXSamplerModule : Module {
 		for (int c = 0; c < kSamplerVoices; c++)
 			playheadCh[c].store(-1.f);
 		resetTransport();
-		resamplePeriod = 0.0;
 		for (int c = 0; c < kSamplerVoices; c++) {
 			voices[c].reset();
 			voices[c].rng = 0xA341316Cu ^ (uint32_t)(c * 0x9E3779B9u);
 			if (voices[c].rng == 0)
 				voices[c].rng = 1;
-			pitchResample[c] = new resample_t();
-			shiftIn[c] = new circular_buffer_t();
-			shiftOut[c] = new circular_buffer_t();
-			if ((c % 2) == 0)
-				simdPair[c / 2] = samplerSimd4Create();
 		}
 	}
 
@@ -1728,13 +1714,6 @@ struct XFXSamplerModule : Module {
 			loadThread.join();
 		if (saveThread.joinable())
 			saveThread.join();
-		for (int c = 0; c < kSamplerVoices; c++) {
-			delete pitchResample[c];
-			delete shiftIn[c];
-			delete shiftOut[c];
-			if ((c % 2) == 0)
-				samplerSimd4Destroy(simdPair[c / 2]);
-		}
 	}
 
 	void divideLoop() {
@@ -2617,8 +2596,8 @@ struct XFXSamplerModule : Module {
 		int engine = (int)(params[PLAY_ENGINE].getValue() + 0.5f);
 		if (engine < 0)
 			engine = 0;
-		if (engine > 3)
-			engine = 3;
+		if (engine > 2)
+			engine = 2;
 		if (engine != lastEngine || playMode != lastPlayMode) {
 			armSeek = 1;
 			lastEngine = engine;
@@ -2948,8 +2927,8 @@ struct XFXSamplerModule : Module {
 			SamplerRender render;
 			render.engine = engine;
 			// OFF is tape: the read rate is Speed times the musical ratio, so
-			// pitch and time move together. RESAMPLE and STRETCH keep Speed as
-			// time and the musical ratio as pitch.
+			// pitch and time move together. RESAMPLE keeps Speed as time and
+			// the musical ratio as pitch. GRANULAR uses that same split.
 			if (engine == 0) {
 				render.timeRate = usedSpeed;
 				render.pitchRatio = ratio;
@@ -2964,27 +2943,20 @@ struct XFXSamplerModule : Module {
 			}
 			if (fitActive) {
 				int keepPitch = fitMode.load() == 1;
-				if (keepPitch && engine == 1) {
-					// The resampler's read cursor advances at the pitch ratio.
-					// Keep-pitch fit has to move through the region at the
-					// clock rate instead, which is what STRETCH does, while
-					// the musical pitch stays put.
-					render.engine = 2;
+				if (engine == 1) {
+					// Fit changes timing only. Pitch stays the knob and V/Oct.
 					render.timeRate = speed * fitTime;
 					render.pitchRatio = pitched;
 				}
 				else if (keepPitch) {
-					render.engine = 2;
+					// OFF and GRANULAR keep-pitch use the RESAMPLE reader.
+					render.engine = 1;
 					render.timeRate = usedSpeed * fitTime;
 					render.pitchRatio = musical;
 				}
 				else if (engine == 0) {
 					render.timeRate = usedSpeed * fitTime;
 					render.pitchRatio = ratio;
-				}
-				else if (engine == 1) {
-					render.timeRate = speed * fitTime;
-					render.pitchRatio = pitched * fitTime;
 				}
 				else {
 					render.timeRate = usedSpeed * fitTime;
@@ -3033,11 +3005,6 @@ struct XFXSamplerModule : Module {
 			render.grainSpread = params[GRAIN_SPREAD].getValue();
 			render.holdPhase = 0;
 			render.loopFade = 0;
-			render.pitchShift = pitchResample[c];
-			render.shiftIn = shiftIn[c];
-			render.shiftOut = shiftOut[c];
-			render.periodCache = &resamplePeriod;
-			render.simd4 = simdPair[c / 2];
 			if ((playMode == kModeLoop || playMode == kModeLoopGate) && win > 16) {
 				int fade = (int)(0.008f * args.sampleRate + 0.5f);
 				if (fade < 8)
@@ -3071,14 +3038,10 @@ struct XFXSamplerModule : Module {
 			jobRender[c] = render;
 		}
 		for (int c = 0; c + 1 < voiceLimit; c += 2) {
-			if (jobRun[c] && jobRun[c + 1] && jobRender[c].engine == 1 && jobRender[c + 1].engine == 1)
-				samplerVoiceRenderPair(voices[c], voices[c + 1], store, store.active, origin, win, jobRender[c], jobRender[c + 1], jobL[c], jobR[c], jobL[c + 1], jobR[c + 1]);
-			else {
-				if (jobRun[c])
-					samplerVoiceRender(voices[c], store, store.active, origin, win, jobRender[c], jobL[c], jobR[c]);
-				if (jobRun[c + 1])
-					samplerVoiceRender(voices[c + 1], store, store.active, origin, win, jobRender[c + 1], jobL[c + 1], jobR[c + 1]);
-			}
+			if (jobRun[c])
+				samplerVoiceRender(voices[c], store, store.active, origin, win, jobRender[c], jobL[c], jobR[c]);
+			if (jobRun[c + 1])
+				samplerVoiceRender(voices[c + 1], store, store.active, origin, win, jobRender[c + 1], jobL[c + 1], jobR[c + 1]);
 		}
 		if (voiceLimit % 2 == 1 && jobRun[voiceLimit - 1]) {
 			int c = voiceLimit - 1;
@@ -3573,15 +3536,14 @@ struct XFXSamplerSwitch : SvgSwitch {
 	}
 };
 
-// Horizontal 4-position rocker for ENGINE. Click or drag picks a segment.
-// The right-click menu is the param quantity's OFF / RESAMPLE / STRETCH / GRANULAR list.
+// Horizontal 3-position rocker for ENGINE. Click or drag picks a segment.
+// The right-click menu is the param quantity's OFF / RESAMPLE / GRANULAR list.
 struct XFXSamplerEngineSwitch : SvgSwitch {
 	float localX = 0.f;
 	XFXSamplerEngineSwitch() {
 		addFrame(loadResSvg("res/XFXSamplerEngine0.svg"));
 		addFrame(loadResSvg("res/XFXSamplerEngine1.svg"));
 		addFrame(loadResSvg("res/XFXSamplerEngine2.svg"));
-		addFrame(loadResSvg("res/XFXSamplerEngine3.svg"));
 		shadow->box.size = Vec();
 	}
 	void setFromX(float x) {
@@ -3589,11 +3551,11 @@ struct XFXSamplerEngineSwitch : SvgSwitch {
 		if (!q)
 			return;
 		float w = box.size.x > 1.f ? box.size.x : 1.f;
-		float n = (x / w) * 4.f;
+		float n = (x / w) * 3.f;
 		if (n < 0.f)
 			n = 0.f;
-		if (n > 3.999f)
-			n = 3.999f;
+		if (n > 2.999f)
+			n = 2.999f;
 		q->setValue(std::floor(n));
 	}
 	void onButton(const event::Button& e) override {
@@ -3944,9 +3906,9 @@ struct WaveDisplay : Widget {
 			int engine = (int)(module->params[XFXSamplerModule::PLAY_ENGINE].getValue() + 0.5f);
 			if (engine < 0)
 				engine = 0;
-			if (engine > 3)
-				engine = 3;
-			static const char* kEngineLcd[] = {"OFF", "RESAMPLE", "STRETCH", "GRANULAR"};
+			if (engine > 2)
+				engine = 2;
+			static const char* kEngineLcd[] = {"OFF", "RESAMPLE", "GRANULAR"};
 			int root = (int)(module->params[XFXSamplerModule::PLAY_ROOT].getValue() + 0.5f);
 			char rootText[32];
 			std::snprintf(rootText, sizeof(rootText), "%s  ROOT %s", module->store.active ? "B" : "A", samplerNoteName(root));
@@ -5397,10 +5359,10 @@ int samplerCheckAll(const char* pluginDir) {
 		auto* engineQ = fresh->paramQuantities[XFXSamplerModule::PLAY_ENGINE];
 		auto* engineSwitch = dynamic_cast<SwitchQuantity*>(engineQ);
 		fails += samplerFail(engineQ && engineQ->name == "Engine", "engine name");
-		fails += samplerFail(engineSwitch && engineSwitch->labels.size() == 4, "engine has four labels");
-		fails += samplerFail(engineSwitch && engineSwitch->labels[0] == "OFF" && engineSwitch->labels[1] == "RESAMPLE" && engineSwitch->labels[2] == "STRETCH" && engineSwitch->labels[3] == "GRANULAR", "engine labels are OFF, RESAMPLE, STRETCH, and GRANULAR");
-		fails += samplerFail(engineQ && engineQ->description.find("OFF is varispeed") != std::string::npos && engineQ->description.find("RESAMPLE changes pitch") != std::string::npos, "engine description explains the four settings");
-		fails += samplerFail(fresh->paramQuantities[XFXSamplerModule::PLAY_SPEED]->description.find("varispeed") != std::string::npos && fresh->paramQuantities[XFXSamplerModule::PLAY_SPEED]->description.find("time only") != std::string::npos, "speed tooltip says varispeed in OFF and time only in RESAMPLE and STRETCH");
+		fails += samplerFail(engineSwitch && engineSwitch->labels.size() == 3, "engine has three labels");
+		fails += samplerFail(engineSwitch && engineSwitch->labels[0] == "OFF" && engineSwitch->labels[1] == "RESAMPLE" && engineSwitch->labels[2] == "GRANULAR", "engine labels are OFF, RESAMPLE, and GRANULAR");
+		fails += samplerFail(engineQ && engineQ->description.find("OFF is varispeed") != std::string::npos && engineQ->description.find("RESAMPLE changes pitch") != std::string::npos, "engine description explains the three settings");
+		fails += samplerFail(fresh->paramQuantities[XFXSamplerModule::PLAY_SPEED]->description.find("varispeed") != std::string::npos && fresh->paramQuantities[XFXSamplerModule::PLAY_SPEED]->description.find("time only") != std::string::npos, "speed tooltip says varispeed in OFF and time only in RESAMPLE");
 		char speedText[16];
 		samplerSpeedText(fresh->effectiveSpeed(), speedText, (int)sizeof speedText);
 		fails += samplerFail(std::string(speedText) == "1.00x", "speed 1.00x shows 1.00x");
