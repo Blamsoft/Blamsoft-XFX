@@ -250,6 +250,26 @@ class mydsp {
 		float 	fSlow8 = faustpower<2>(fSlow5);
 		float 	fSlow9 = (1.0f - fSlow8);
 		float 	dampHz = xfxCutoffHz(float(fslider3), (float)(iConst0 > 0 ? iConst0 : 48000));
+		// Half-time shelf: the one-pole's gain at dampHz equals the per-trip
+		// mid-band gain, so T60 there is half the mid time. cos(2π damp/fs)
+		// is not the failure. At 22 kHz on a 48 kHz clock it is -0.966, the
+		// pole is about 0.03, and float32 matches the chi = 1 - cos form in
+		// zita-rev1. The audible problem is the half-time landing in the top
+		// octave, so modes around 8 kHz keep the full mid decay. 0.45*fs
+		// does not move 22 kHz (the cutoff guard is already 0.46*fs). 0.15*fs
+		// does, and it also rewrites 10 kHz: HF/LF at 1 s is -3.6 dB there
+		// and -7.9 dB on the 7.2 kHz shelf. 15 kHz is the top setting that
+		// still matches 2.0.5, so the shelf stops there. From 96 kHz up, a
+		// quarter of the sample rate is already above 15 kHz, and a 22 kHz
+		// setting stays a 22 kHz shelf.
+		{
+			float fsDamp = (float)(iConst0 > 0 ? iConst0 : 48000);
+			float dampTop = 0.25f * fsDamp;
+			if (dampTop < 15000.f)
+				dampTop = 15000.f;
+			if (dampHz > dampTop)
+				dampHz = dampTop;
+		}
 		float 	fSlow10 = cosf((fConst4 * dampHz));
 		float 	fSlow11 = (1.0f - (fSlow10 * fSlow8));
 		float 	fSlow12 = (fSlow11 / fSlow9);

@@ -4,74 +4,55 @@
 
 class apf_t {
 private:
-    TJBox_Float32 a0, a1, a2;
-    TJBox_Float32 b1, b2;
-    TJBox_Float32 y1, y2;
-    TJBox_Float32 x1, x2;
+    // Integrator state of a TPT one-pole. The cutoff lives in g, not in the
+    // state, so a square LFO can move g without multiplying the old output
+    // by a new coefficient.
+    TJBox_Float32 s;
+    TJBox_Float32 g;
     TJBox_Float32 fc_prev;
     TJBox_Float32 midi_num_prev;
+    void setCutoff(int fs, TJBox_Float32 fc) {
+        if (fs < 1) fs = 48000;
+        fc = xfxCutoffHz(fc, (float)fs);
+        g = tan_lookup(PI * fc / (float)fs);
+    }
+    inline TJBox_Float32 tickG(TJBox_Float32 x) {
+        // One-pole lowpass, then allpass = 2*lp - x. At rest, s == x and the
+        // output stays x when g changes.
+        TJBox_Float32 G = g / (1.f + g);
+        TJBox_Float32 v = (x - s) * G;
+        TJBox_Float32 lp = v + s;
+        s = lp + v;
+        return lp + lp - x;
+    }
 public:
     apf_t() {
-        x1 = x2 = 0.0;
-        y1 = y2 = 0.0;
-        a0 = a1 = a2 = 0.0;
-        b1 = b2 = 0.0;
+        s = 0.f;
+        g = 0.f;
         midi_num_prev = -1.0;
         fc_prev = -1.0;
     }
     void reset(void) {
-        x1 = x2 = 0.0;
-        y1 = y2 = 0.0;
-        a0 = a1 = a2 = 0.0;
-        b1 = b2 = 0.0;
+        s = 0.f;
+        g = 0.f;
         midi_num_prev = -1.0;
         fc_prev = -1.0;
     }
     inline TJBox_Float32 tick(int fs, TJBox_Float32 fc, TJBox_Float32 x0) {
         if (fc != fc_prev) {
-            TJBox_Float32 requested = fc;
-            if (fs < 1) fs = 48000;
-            fc = xfxCutoffHz(fc, (float)fs);
-            TJBox_Float32 t = tan_lookup(PI*fc/(float)fs);
-            TJBox_Float32 alpha = (t - 1.f)/(t + 1.f);
-            a0 = alpha;
-            a1 = 1.0f;
-            a2 = 0.0;
-            b1 = alpha;
-            b2 = 0.0;
-            fc_prev = requested;
+            setCutoff(fs, fc);
+            fc_prev = fc;
         }
-        // Pirkle Effects page 157
-        //TJBox_Float32 y0 = a0*x0 + a1*x1 + a2*x2 - b1*y1 - b2*y2;
-        TJBox_Float32 y0 = a0*x0 + a1*x1 - b1*y1;
-        //y2 = y1;
-        y1 = y0;
-        //x2 = x1;
-        x1 = x0;
-        return y0;
+        return tickG(x0);
     }
     inline TJBox_Float32 tick_midi(int fs, TJBox_Float32 midi_num, TJBox_Float32 x0) {
         if (midi_num != midi_num_prev) {
             if (fs < 1) fs = 48000;
             TJBox_Float32 fc = 440*fastpow2((midi_num-69.0f)/12.0f);
-            fc = xfxCutoffHz(fc, (float)fs);
-            TJBox_Float32 t = tan_lookup(PI*fc/(float)fs);
-            TJBox_Float32 alpha = (t - 1.f)/(t + 1.f);
-            a0 = alpha;
-            a1 = 1.0f;
-            a2 = 0.0;
-            b1 = alpha;
-            b2 = 0.0;
+            setCutoff(fs, fc);
             midi_num_prev = midi_num;
         }
-        // Pirkle Effects page 157
-        //TJBox_Float32 y0 = a0*x0 + a1*x1 + a2*x2 - b1*y1 - b2*y2;
-        TJBox_Float32 y0 = a0*x0 + a1*x1 - b1*y1;
-        y2 = y1;
-        y1 = y0;
-        x2 = x1;
-        x1 = x0;
-        return y0;
+        return tickG(x0);
     }
 };
 
@@ -190,6 +171,14 @@ private:
     float dcOutX[2];
     float dcOutY[2];
     float spreadGain;
+    // Chorus-mode read crossfade. Scalars only: the delay lines already exist.
+    float delayFromL;
+    float delayFromR;
+    float delayToL;
+    float delayToR;
+    float delayFadeL;
+    float delayFadeR;
+    bool delayFadeInit;
     // Oversampling
     //circular_buffer_t *in_samples;
     //circular_buffer_t *up_samples;

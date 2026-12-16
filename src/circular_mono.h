@@ -100,20 +100,35 @@ inline TJBox_Float32 circular_buffer_mono_t::delayed(TJBox_Float32 d) {
 	return (1-frac)*readSample(-i0) + frac*readSample(-i1);
 }
 
-// 4-point 3rd-order Hermite. Chorus only; delay and phaser stay on delayed().
+// 6-point Lagrange. A 4-point Hermite leaves a fractional-delay error that
+// flips with the direction of the read, which shows up as channel offset
+// and as inharmonic images when the delay sweeps a long way. Delay and the
+// phaser's ordinary reads stay on delayed().
 inline TJBox_Float32 circular_buffer_mono_t::delayed_cubic(TJBox_Float32 d) {
-	if (d < 1.f)
-		d = 1.f;
+	if (d < 2.f)
+		d = 2.f;
 	d++;
 	int i0 = (int)d;
-	TJBox_Float32 f = d - i0;
-	TJBox_Float32 xm1 = readSample(-(i0 - 1));
-	TJBox_Float32 x0 = readSample(-i0);
-	TJBox_Float32 x1 = readSample(-(i0 + 1));
-	TJBox_Float32 x2 = readSample(-(i0 + 2));
-	TJBox_Float32 c1 = 0.5f * (x1 - xm1);
-	TJBox_Float32 c2 = xm1 - 2.5f * x0 + 2.f * x1 - 0.5f * x2;
-	TJBox_Float32 c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
-	return ((c3 * f + c2) * f + c1) * f + x0;
+	TJBox_Float32 t = d - i0;
+	TJBox_Float32 ys[6];
+	ys[0] = readSample(-(i0 - 2));
+	ys[1] = readSample(-(i0 - 1));
+	ys[2] = readSample(-i0);
+	ys[3] = readSample(-(i0 + 1));
+	ys[4] = readSample(-(i0 + 2));
+	ys[5] = readSample(-(i0 + 3));
+	// Positions -2..3, t = 0 sits on ys[2].
+	const float xs[6] = {-2.f, -1.f, 0.f, 1.f, 2.f, 3.f};
+	TJBox_Float32 y = 0.f;
+	for (int i = 0; i < 6; i++) {
+		float L = 1.f;
+		for (int j = 0; j < 6; j++) {
+			if (i == j)
+				continue;
+			L *= (t - xs[j]) / (xs[i] - xs[j]);
+		}
+		y += L * ys[i];
+	}
+	return y;
 }
 

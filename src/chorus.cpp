@@ -154,15 +154,18 @@ float4x32 chorus_t::tick(int enable, float4x32 samples) {
 			if (delay_r < 0.0) {
 				delay_r = 0.0;
 			}
-			// A normal chorus moves the read by a small fraction of a sample.
-			// Extreme depth and rate are limited so the linear read does not alias.
+			// Depth is a fraction of the delay time, so 30 ms at 11 Hz asks the
+			// read to move by half a sample per sample. That pitch-shifts by
+			// several semitones, and the opposite shifts on L and R hold the
+			// waveform off center. 0.12 samples/sample is about two semitones.
+			// The full depth still arrives when the rate is slow enough.
 			if (!delayHoldInit) {
 				delayHoldL = delay_l;
 				delayHoldR = delay_r;
 				delayHoldInit = true;
 			}
 			else {
-				const float maxStep = 0.35f;
+				const float maxStep = 0.12f;
 				float stepL = delay_l - delayHoldL;
 				float stepR = delay_r - delayHoldR;
 				if (stepL > maxStep) delay_l = delayHoldL + maxStep;
