@@ -2829,7 +2829,14 @@ struct XFXSamplerModule : Module {
 				}
 				if (rising && win >= 2) {
 					if (voices[c].envStage != 0) {
-						voices[c].tailLeft = 32;
+						// A restart while this voice is still sounding has to
+						// ramp. 32 samples is a jump, and it gets shorter as
+						// the sample rate rises.
+						int fade = declickN;
+						if (fade < 2)
+							fade = 2;
+						voices[c].tailN = fade;
+						voices[c].tailLeft = fade;
 						voices[c].tailL = voices[c].lastL;
 						voices[c].tailR = voices[c].lastR;
 					}
@@ -3014,8 +3021,20 @@ struct XFXSamplerModule : Module {
 				render.loopFade = fade;
 			}
 			bool didSeek = (voices[c].seek || armSeek) && win >= 2;
-			if (didSeek)
+			if (didSeek) {
+				// A gate edge already stored the tail. Any other restart of a
+				// voice that is still sounding, such as a new window, ramps too.
+				if (voices[c].envStage != 0 && voices[c].tailLeft <= 0) {
+					int fade = declickN;
+					if (fade < 2)
+						fade = 2;
+					voices[c].tailN = fade;
+					voices[c].tailLeft = fade;
+					voices[c].tailL = voices[c].lastL;
+					voices[c].tailR = voices[c].lastR;
+				}
 				samplerVoiceSeek(voices[c], win, playSign < 0, (c / 2) * 128);
+			}
 			// The clock phase keeps counting while the voice is idle. A gate
 			// rise or PLAY starts at Start. The fit rate, not that phase,
 			// is what makes the region last N clocks.
@@ -3148,9 +3167,16 @@ struct XFXSamplerModule : Module {
 				sampleL *= voices[c].env;
 				sampleR *= voices[c].env;
 				if (voices[c].tailLeft > 0) {
-					float t = (float)voices[c].tailLeft / 32.f;
-					sampleL = sampleL * (1.f - t) + voices[c].tailL * t;
-					sampleR = sampleR * (1.f - t) + voices[c].tailR * t;
+					int n = voices[c].tailN > 1 ? voices[c].tailN : 1;
+					float u = 1.f - (float)voices[c].tailLeft / (float)n;
+					if (u < 0.f)
+						u = 0.f;
+					if (u > 1.f)
+						u = 1.f;
+					// Smoothstep, so the ramp leaves and arrives flat.
+					float w = u * u * (3.f - 2.f * u);
+					sampleL = voices[c].tailL * (1.f - w) + sampleL * w;
+					sampleR = voices[c].tailR * (1.f - w) + sampleR * w;
 					voices[c].tailLeft--;
 				}
 			}

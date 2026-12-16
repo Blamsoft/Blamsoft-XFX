@@ -90,6 +90,8 @@ struct SamplerVoice {
 	float lastR;
 	double played;
 	int endTrig;
+	// Length of the restart crossfade, in samples. tailLeft counts down from it.
+	int tailN;
 	int ratioNote;
 	float ratioPitch;
 	int ratioRoot;
@@ -134,6 +136,7 @@ struct SamplerVoice {
 		lastR = 0.f;
 		played = 0.0;
 		endTrig = 0;
+		tailN = 0;
 		ratioNote = -999;
 		ratioPitch = 0.f;
 		ratioRoot = -999;
