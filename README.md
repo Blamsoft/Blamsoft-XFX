@@ -1,6 +1,6 @@
 # Blamsoft XFX: XFX Chain
 
-Blamsoft XFX is Blamsoft's free, open-source plugin that will hold future free modules. XFX Chain 2.0.5 is a 21 HP tabbed multi-effect for VCV Rack 2. Seven effects — compressor, EQ, chorus, phaser, distortion, delay, and reverb — share one panel. The tab row shows one effect's knobs at a time. The CHAIN display bypasses an effect on click and reorders the chain on drag. The ENABLE switch bypasses the whole chain. Sidechain, clock sync, and three assignable CV inputs stay on the panel.
+Blamsoft XFX is Blamsoft's free, open-source plugin that will hold future free modules. XFX Chain 2.0.6 is a 21 HP tabbed multi-effect for VCV Rack 2. Seven effects — compressor, EQ, chorus, phaser, distortion, delay, and reverb — share one panel. The tab row shows one effect's knobs at a time. The CHAIN display bypasses an effect on click and reorders the chain on drag. The ENABLE switch bypasses the whole chain. Sidechain, clock sync, and three assignable CV inputs stay on the panel.
 
 Product page: https://blamsoft.com/vcv-rack/xfx-chain/
 
@@ -11,6 +11,10 @@ The effect code is Blamsoft's own, brought over from Expanse (compressor, EQ, ph
 Poly cables on IN L, IN R, SIDE, and the CV inputs are summed to one channel; the module is not polyphonic.
 
 ## Changelog
+
+### 2.0.6
+
+Reverb damping no longer sits on Nyquist when the knob is at 22 kHz, so the tank's high modes decay instead of whistling. Chorus and the phaser's chorus mode limit how fast the delay read can move, so a fast LFO pitch-shifts the note and walks the waveform off center; the chorus read is a 6-point Lagrange interpolator. Phaser allpasses keep their state in a one-pole integrator, so a square LFO can move the cutoff without stepping the output.
 
 ### 2.0.5
 

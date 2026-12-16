@@ -53,6 +53,8 @@ phaser_t::phaser_t(data_t const *const properties_init, routing_t *const routing
     dcFbX[0] = dcFbX[1] = dcFbY[0] = dcFbY[1] = 0.f;
     dcOutX[0] = dcOutX[1] = dcOutY[0] = dcOutY[1] = 0.f;
     spreadGain = 1.f;
+    delayHoldL = delayHoldR = 0.f;
+    delayHoldInit = false;
     for (int i = 0; i < 6; i++) {
         apfs_l[i] = new apf_t();
         apfs_r[i] = new apf_t();
@@ -101,6 +103,7 @@ void phaser_t::reset(void) {
     dcFbX[0] = dcFbX[1] = dcFbY[0] = dcFbY[1] = 0.f;
     dcOutX[0] = dcOutX[1] = dcOutY[0] = dcOutY[1] = 0.f;
     spreadGain = 1.f;
+    delayHoldInit = false;
     feedback_sample = zeros;
 }
 
@@ -410,15 +413,34 @@ float4x32 phaser_t::tick(int enable, float4x32 input) {
             TJBox_Float32 samples_mod_left = 0.5f*properties->fx_phaser_freq_with_mod_filtered*lfo_sample_left_filtered*base_delay_samples;
             TJBox_Float32 samples_mod_right = 0.5f*properties->fx_phaser_freq_with_mod_filtered*lfo_sample_right_filtered*base_delay_samples;
             TJBox_Float32 delay_l = base_delay_samples + samples_mod_left;
-            if (delay_l < 0.0) {
-                delay_l = 0.0;
+            if (delay_l < 2.0) {
+                delay_l = 2.0;
             }
             TJBox_Float32 delay_r = base_delay_samples + samples_mod_right;
-            if (delay_r < 0.0) {
-                delay_r = 0.0;
+            if (delay_r < 2.0) {
+                delay_r = 2.0;
             }
-            TJBox_Float32 l_delayed = delay_line_l->delayed(delay_l);
-            TJBox_Float32 r_delayed = delay_line_r->delayed(delay_r);
+            // A square edge asks for the whole depth in one sample. The
+            // feedback comb then holds that step. Cap the read velocity the
+            // same way as the chorus, about a third of a semitone.
+            if (!delayHoldInit) {
+                delayHoldL = delay_l;
+                delayHoldR = delay_r;
+                delayHoldInit = true;
+            }
+            else {
+                const float maxStep = 0.05f;
+                float stepL = delay_l - delayHoldL;
+                float stepR = delay_r - delayHoldR;
+                if (stepL > maxStep) delay_l = delayHoldL + maxStep;
+                else if (stepL < -maxStep) delay_l = delayHoldL - maxStep;
+                if (stepR > maxStep) delay_r = delayHoldR + maxStep;
+                else if (stepR < -maxStep) delay_r = delayHoldR - maxStep;
+                delayHoldL = delay_l;
+                delayHoldR = delay_r;
+            }
+            TJBox_Float32 l_delayed = delay_line_l->delayed_cubic(delay_l);
+            TJBox_Float32 r_delayed = delay_line_r->delayed_cubic(delay_r);
             l_delayed = dcBlock(l_delayed, dcFbX[0], dcFbY[0], (float)INTERNAL_SAMPLE_RATE);
             r_delayed = dcBlock(r_delayed, dcFbX[1], dcFbY[1], (float)INTERNAL_SAMPLE_RATE);
             delay_line_l->pushSample(input[0] + feedback_amount_vec[0]*l_delayed);

@@ -20,6 +20,10 @@
 #include "vcf.h"
 #undef fabs
 #include "sin.h"
+#include "reverb.h"
+#undef min
+#undef max
+#include "phaser.h"
 #include <limits>
 
 static int g_fails = 0;
@@ -1147,6 +1151,141 @@ static void test_chorus_spread_level() {
 	}
 }
 
+// Lars, Chain 2.0.5, 48 kHz, 1x. One short render for each fix.
+static void test_chain_206() {
+	INTERNAL_SAMPLE_RATE = 48000;
+	const int sr = 48000;
+
+	// Reverb: damping at the top of the knob must not leave the tank as
+	// bright above 8 kHz as it is in the lows.
+	{
+		data_t props;
+		routing_t routing;
+		props.prime();
+		props.fx_reverb_mid_time_with_mod_value = 10.4f;
+		props.fx_reverb_low_time_with_mod_value = 8.8f;
+		props.fx_reverb_damping_with_mod_value = 22.f;
+		props.fx_reverb_crossover_with_mod_value = 700.f;
+		props.fx_reverb_delay_with_mod_value = 36.f;
+		props.fx_reverb_mod_amt_with_mod_filtered = 0.38f;
+		props.fx_reverb_mod_rate_with_mod_value = 2.54f;
+		props.fx_reverb_mix_with_mod_filtered = 1.f;
+		reverb_t rv(&props, &routing);
+		double hi = 0, lo = 0;
+		float lp = 0.f, hp = 0.f;
+		float aLo = 1.f - std::exp(-2.f * 3.14159265f * 2000.f / sr);
+		float aHi = 1.f - std::exp(-2.f * 3.14159265f * 8000.f / sr);
+		const int n = (int)(0.6f * sr);
+		for (int i = 0; i < n; i++) {
+			float s = (i == sr / 20) ? 1.f : 0.f;
+			float4x32 in = {s, s, 0.f, 0.f};
+			float y = rv.tick(1, in)[0];
+			lp += aLo * (y - lp);
+			float fast = hp + aHi * (y - hp);
+			hp = fast;
+			if (i > sr / 5) {
+				lo += (double)lp * lp;
+				hi += (double)(y - fast) * (y - fast);
+			}
+		}
+		float db = 10.f * std::log10((float)((hi + 1e-20) / (lo + 1e-20)));
+		std::printf("reverb HF vs low %.1f dB\n", db);
+		if (!(db < -3.f)) fail("reverb at max damping still rings above 8 kHz");
+	}
+
+	// Chorus: 30 ms, 11 Hz, 79% depth. The long-term mean has to sit on zero.
+	{
+		data_t props;
+		props.prime();
+		props.fx_chorus_mix_filtered = 1.f;
+		props.fx_chorus_spread_filtered = 1.f;
+		props.fx_chorus_depth_filtered = 0.79f;
+		props.fx_chorus_delay_value = 30.f;
+		props.fx_chorus_feedback_value = 0.f;
+		props.fx_chorus_rate_value = 10.99f;
+		props.fx_chorus_rate_filtered_prev = props.fx_chorus_rate_filtered;
+		chorus_t ch(&props);
+		double sumL = 0, sumR = 0;
+		int n = 0;
+		for (int i = 0; i < sr * 2; i++) {
+			float s = std::sin(2.f * 3.14159265f * 59.6f * i / sr);
+			float4x32 in = {s, s, 0.f, 0.f};
+			float4x32 o = ch.tick(1, in);
+			if (i > sr) { sumL += o[0]; sumR += o[1]; n++; }
+		}
+		std::printf("chorus offset L %.5f R %.5f\n", sumL / n, sumR / n);
+		if (std::fabs(sumL / n) > 0.008f || std::fabs(sumR / n) > 0.008f)
+			fail("chorus delay sweep offsets the waveform");
+	}
+
+	// Phaser chorus mode (7 stages), square LFO, high feedback.
+	{
+		data_t props;
+		routing_t routing;
+		props.prime();
+		props.fx_phaser_num_stages = 7;
+		props.fx_phaser_num_stages_value = 7;
+		props.fx_phaser_shape = FX_PHASER_SHAPE_SQUARE;
+		props.fx_phaser_offset = FX_PHASER_OFFSET_90_DEGREES;
+		props.fx_phaser_free = 1;
+		props.fx_phaser_rate_hz = 10.f;
+		props.fx_phaser_freq_with_mod_filtered = 0.5f;
+		props.fx_phaser_feedback_with_mod_value = 77.8f;
+		props.fx_phaser_spread_with_mod_filtered = 1.f;
+		props.fx_phaser_spread_with_mod_value = 100.f;
+		props.fx_phaser_mix_with_mod_filtered = 1.f;
+		phaser_t ph(&props, &routing);
+		double sum = 0;
+		int n = 0;
+		float peak = 0.f;
+		for (int i = 0; i < sr; i++) {
+			float s = std::sin(2.f * 3.14159265f * 130.8f * i / sr);
+			float4x32 in = {s, s, 0.f, 0.f};
+			float4x32 o = ph.tick(1, in);
+			peak = std::max(peak, std::fabs(o[0]));
+			if (i > sr / 2) { sum += o[0]; n++; }
+		}
+		std::printf("phaser chorus-mode mean %.5f peak %.2f\n", sum / n, peak);
+		if (std::fabs(sum / n) > 0.01f) fail("phaser chorus mode offsets the waveform");
+		if (peak > 4.f) fail("phaser chorus mode ran away");
+	}
+
+	// Spread 0%: mono (L copied to R, as the module does) matches a stereo
+	// pair carrying that same signal, and the two outputs stay together.
+	{
+		data_t props;
+		routing_t routing;
+		props.prime();
+		props.fx_phaser_num_stages = 6;
+		props.fx_phaser_num_stages_value = 6;
+		props.fx_phaser_shape = FX_PHASER_SHAPE_SQUARE;
+		props.fx_phaser_offset = FX_PHASER_OFFSET_90_DEGREES;
+		props.fx_phaser_free = 1;
+		props.fx_phaser_rate_hz = 4.f;
+		props.fx_phaser_freq_with_mod_filtered = 0.5f;
+		props.fx_phaser_feedback_with_mod_value = 40.f;
+		props.fx_phaser_spread_with_mod_filtered = 0.f;
+		props.fx_phaser_spread_with_mod_value = 0.f;
+		props.fx_phaser_mix_with_mod_filtered = 1.f;
+		phaser_t mono(&props, &routing);
+		phaser_t stereo(&props, &routing);
+		float diff = 0.f;
+		float lr = 0.f;
+		for (int i = 0; i < sr / 4; i++) {
+			float s = 0.4f * std::sin(2.f * 3.14159265f * 220.f * i / sr);
+			float4x32 in = {s, s, 0.f, 0.f};
+			float4x32 a = mono.tick(1, in);
+			float4x32 b = stereo.tick(1, in);
+			diff = std::max(diff, std::fabs(a[0] - b[0]));
+			diff = std::max(diff, std::fabs(a[1] - b[1]));
+			lr = std::max(lr, std::fabs(a[0] - a[1]));
+		}
+		std::printf("phaser spread 0 mono-vs-stereo %.6f L-R %.6f\n", diff, lr);
+		if (diff > 1e-5f) fail("phaser mono and identical stereo diverged");
+		if (lr > 1e-4f) fail("phaser spread 0 did not keep L and R together");
+	}
+}
+
 static void test_chorus_cubic() {
 	INTERNAL_SAMPLE_RATE = 48000;
 	const int sr = 48000;
@@ -1285,6 +1424,7 @@ int main() {
 	test_spread_dc();
 	test_chorus_spread_level();
 	test_chorus_cubic();
+	test_chain_206();
 	test_delay_ceiling();
 	test_chorus_feedback_ceiling();
 	// The module's own accumulator is checked with the self-tests.

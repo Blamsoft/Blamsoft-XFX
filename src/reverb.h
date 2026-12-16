@@ -250,6 +250,14 @@ class mydsp {
 		float 	fSlow8 = faustpower<2>(fSlow5);
 		float 	fSlow9 = (1.0f - fSlow8);
 		float 	dampHz = xfxCutoffHz(float(fslider3), (float)(iConst0 > 0 ? iConst0 : 48000));
+		// The knob tops out at 22 kHz. On a 48 kHz clock that shelf sits on
+		// Nyquist, so the tank's high modes decay at the full mid time and
+		// whistle. Keep the shelf under a fifth of the sample rate.
+		{
+			float dampCap = 0.15f * (float)(iConst0 > 0 ? iConst0 : 48000);
+			if (dampHz > dampCap)
+				dampHz = dampCap;
+		}
 		float 	fSlow10 = cosf((fConst4 * dampHz));
 		float 	fSlow11 = (1.0f - (fSlow10 * fSlow8));
 		float 	fSlow12 = (fSlow11 / fSlow9);
