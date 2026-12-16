@@ -373,7 +373,9 @@ void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse, int grainPha
 	voice.stretchHasPrev = 0;
 	voice.stretchDry = 1;
 	voice.stretchFrame = 1024;
-	voice.stretchHop = 512;
+	// 0 until a real period is measured. A preset 512 is not a cycle, and a
+	// loop that jumps by it cracks and shifts the pitch.
+	voice.stretchHop = 0;
 	voice.stretchHopExact = 0;
 	voice.stretchPhase = grainPhase < 0 ? 0 : grainPhase;
 	voice.stretchWait = 0;
@@ -1185,7 +1187,9 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 		voice.phase = voice.analysis;
 		SamplerRender tape = render;
 		float dir = render.timeRate < 0.f ? -1.f : 1.f;
-		tape.timeRate = dir * pitchAbs;
+		// The rates already agree, so the tape clock is SPEED. Using the
+		// pitch ratio here would let a tiny pitch change move the playhead.
+		tape.timeRate = dir * speedAbs;
 		tape.pitchRatio = 1.f;
 		tape.engine = 0;
 		renderTape(voice, store, buffer, origin, length, tape, outL, outR);
@@ -1195,14 +1199,20 @@ static void renderResample(SamplerVoice& voice, SamplerStore& store, int buffer,
 		return;
 	}
 	// Spread the first fill so a chord does not prime every voice at once.
+	double dir = render.timeRate < 0.f ? -1.0 : 1.0;
 	if (!voice.stretchHasPrev && voice.stretchWait < voice.stretchPhase) {
+		// The wait only spreads the resampler prime across a chord.
+		// The Speed clock still moves, or a pitched voice would start late.
 		voice.stretchWait++;
+		voice.analysis += speedAbs * dir;
+		voice.phase = voice.analysis;
+		voice.readPos = voice.analysis;
+		voice.readValid = 1;
 		outL = 0.f;
 		outR = 0.f;
 		return;
 	}
 	float pitch = pitchAbs < 0.001f ? 0.001f : pitchAbs;
-	double dir = render.timeRate < 0.f ? -1.0 : 1.0;
 	double rho = 1.0 / (double)pitch;
 	int kMax = rho < 1.0 ? (int)ceil((double)NUMBER_OF_ZERO_CROSSINGS / rho) : NUMBER_OF_ZERO_CROSSINGS;
 	if (kMax > 4096)
@@ -1465,6 +1475,14 @@ void samplerVoiceRenderPair(SamplerVoice& a, SamplerVoice& b, SamplerStore& stor
 	int forward = dir > 0.0 ? 1 : 0;
 	if (!a.stretchHasPrev && a.stretchWait < a.stretchPhase) {
 		a.stretchWait++;
+		a.analysis += (double)sa * dir;
+		b.analysis += (double)sb * dir;
+		a.phase = a.analysis;
+		b.phase = b.analysis;
+		a.readPos = a.analysis;
+		b.readPos = b.analysis;
+		a.readValid = 1;
+		b.readValid = 1;
 		aL = aR = bL = bR = 0.f;
 		return;
 	}

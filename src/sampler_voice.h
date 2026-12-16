@@ -132,7 +132,7 @@ struct SamplerVoice {
 		stretchHasPrev = 0;
 		stretchDry = 1;
 		stretchFrame = 1024;
-		stretchHop = 512;
+		stretchHop = 0;
 		stretchHopExact = 0;
 		stretchPhase = 0;
 		stretchWait = 0;

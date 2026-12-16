@@ -706,11 +706,12 @@ struct XFXSamplerModule : Module {
 		configParam(PLAY_SPEED, -2.f, 2.f, 1.f, "Play - Speed", "x");
 		paramQuantities[PLAY_SPEED]->description = "In OFF, Speed is varispeed: pitch and time change together. In RESAMPLE and STRETCH, Speed sets time only.";
 		configParam(PLAY_PITCH, -24.f, 24.f, 0.f, "Play - Pitch", " semitones");
+		paramQuantities[PLAY_PITCH]->description = "In RESAMPLE, Pitch and V/Oct change pitch only. Speed sets the timing.";
 		lin(PLAY_START, 0.f, "Play - Start", "%", 0.f, 100.f);
 		lin(PLAY_LENGTH, 1.f, "Play - Length", "%", 0.f, 100.f);
 		lin(PLAY_GLIDE, 0.f, "Play - Glide", "", 0.f, 1.f);
 		configSwitch(PLAY_ENGINE, 0.f, 3.f, 0.f, "Engine", {"OFF", "RESAMPLE", "STRETCH", "GRANULAR"});
-		paramQuantities[PLAY_ENGINE]->description = "OFF is varispeed: Speed changes pitch and time together. RESAMPLE changes pitch without changing length, and Speed sets time only. STRETCH changes speed without changing pitch. GRANULAR plays grains.";
+		paramQuantities[PLAY_ENGINE]->description = "OFF is varispeed: Speed changes pitch and time together. RESAMPLE changes pitch without changing length, and Speed alone sets the loop period, the one-shot length, the playhead, and EOC. STRETCH changes speed without changing pitch. GRANULAR plays grains.";
 		stepped(PLAY_SLICES, 0.f, 63.f, 0.f, "Play - Slices");
 		stepped(PLAY_SLICE, 0.f, 63.f, 0.f, "Play - Slice");
 		stepped(PLAY_DIRECTION, 0.f, 2.f, 0.f, "Play - Direction");
@@ -1341,9 +1342,8 @@ struct XFXSamplerModule : Module {
 	int resolvedBeats(int buffer, int length, double spb) const {
 		if (buffer < 0 || buffer > 1)
 			return 0;
-		int recorded = beatLen[buffer].load();
-		if (recorded > 0)
-			return recorded;
+		// Fit length is the beat count of the start-to-end region. A beat
+		// count stored on the take does not replace it.
 		int choice = fitLength.load();
 		if (choice == 0)
 			return 0;
@@ -1355,6 +1355,42 @@ struct XFXSamplerModule : Module {
 		if (choice > 8192)
 			choice = 8192;
 		return choice;
+	}
+
+	void playbackWindow(int len, int& origin, int& win) {
+		float startKnob = params[PLAY_START].getValue() + cvOffset(PLAY_START, 1.f);
+		float lenKnob = params[PLAY_LENGTH].getValue() + cvOffset(PLAY_LENGTH, 1.f);
+		if (startKnob < 0.f)
+			startKnob = 0.f;
+		if (startKnob > 1.f)
+			startKnob = 1.f;
+		if (lenKnob < 0.f)
+			lenKnob = 0.f;
+		if (lenKnob > 1.f)
+			lenKnob = 1.f;
+		origin = (int)(startKnob * (float)len);
+		win = len - origin;
+		if (lenKnob < 0.999f)
+			win = (int)(lenKnob * (float)(len - origin));
+		if (win < 2) {
+			origin = 0;
+			win = len;
+		}
+		int sliceCount = (int)(params[PLAY_SLICES].getValue() + 0.5f);
+		if (sliceCount < 1)
+			sliceCount = 1;
+		if (sliceCount > 1 && win >= sliceCount) {
+			int sliceIndex = (int)(params[PLAY_SLICE].getValue() + 0.5f);
+			if (sliceIndex < 0)
+				sliceIndex = 0;
+			if (sliceIndex >= sliceCount)
+				sliceIndex = sliceCount - 1;
+			int sliceLen = win / sliceCount;
+			if (sliceLen < 2)
+				sliceLen = 2;
+			origin += sliceIndex * sliceLen;
+			win = sliceLen;
+		}
 	}
 
 	void scaleBeats(int buffer, int oldLen, int newLen) {
@@ -2384,6 +2420,10 @@ struct XFXSamplerModule : Module {
 		playOn = play;
 
 		len = store.length(store.active);
+		int origin = 0;
+		int win = len;
+		if (len >= 2)
+			playbackWindow(len, origin, win);
 		bool wrapped = false;
 		int direction = (int)(params[PLAY_DIRECTION].getValue() + 0.5f);
 		int playSign = 1;
@@ -2399,12 +2439,13 @@ struct XFXSamplerModule : Module {
 		int fitBeats = 0;
 		bool fitActive = false;
 		float fitTime = 1.f;
-		if (fitLoop && inputs[SYNC_INPUT].isConnected() && tempoLive && tempoSpb > 1.0 && len >= 2) {
-			fitBeats = resolvedBeats(store.active, len, tempoSpb);
+		if (fitLoop && inputs[SYNC_INPUT].isConnected() && tempoLive && tempoSpb > 1.0 && win >= 2) {
+			fitBeats = resolvedBeats(store.active, win, tempoSpb);
 			if (fitBeats > 0) {
-				double target = (double)len / ((double)fitBeats * tempoSpb);
-				if (target < 0.25)
-					target = 0.25;
+				// The start-to-end region, not the whole buffer, lasts fitBeats clocks.
+				double target = (double)win / ((double)fitBeats * tempoSpb);
+				if (target < 1.0 / 64.0)
+					target = 1.0 / 64.0;
 				if (target > 8.0)
 					target = 8.0;
 				if (fitAvgSeen < 0.0) {
@@ -2438,9 +2479,12 @@ struct XFXSamplerModule : Module {
 			fitAvgSeen = -1.0;
 			fitSlewLeft = 0;
 		}
+		int loopSpan = len;
+		if (fitActive && win >= 2)
+			loopSpan = win;
 		if (playStarted && fitActive && fitBeats > 0) {
 			double into = clockInto(fitBeats);
-			loopClock = into / (double)fitBeats * (double)len;
+			loopClock = into / (double)fitBeats * (double)loopSpan;
 		}
 		if (playMode == kModeLoop && play && len >= 2 && !mult) {
 			double clockStep = (double)playSign;
@@ -2448,27 +2492,27 @@ struct XFXSamplerModule : Module {
 				clockStep *= fitMul;
 			loopClock += clockStep;
 			if (direction == 2) {
-				if (loopClock >= (double)len || loopClock < 0.0) {
-					if (loopClock >= (double)len)
-						loopClock = 2.0 * (double)len - loopClock;
+				if (loopClock >= (double)loopSpan || loopClock < 0.0) {
+					if (loopClock >= (double)loopSpan)
+						loopClock = 2.0 * (double)loopSpan - loopClock;
 					else
 						loopClock = -loopClock;
 					if (loopClock < 0.0)
 						loopClock = 0.0;
-					if (loopClock >= (double)len)
-						loopClock = (double)len - 1.0;
+					if (loopClock >= (double)loopSpan)
+						loopClock = (double)loopSpan - 1.0;
 					pongSign = -pongSign;
 					playSign = -playSign;
 					wrapped = true;
 				}
 			}
 			else {
-				if (loopClock >= (double)len) {
-					loopClock -= (double)len;
+				if (loopClock >= (double)loopSpan) {
+					loopClock -= (double)loopSpan;
 					wrapped = true;
 				}
 				if (loopClock < 0.0) {
-					loopClock += (double)len;
+					loopClock += (double)loopSpan;
 					wrapped = true;
 				}
 			}
@@ -2553,29 +2597,6 @@ struct XFXSamplerModule : Module {
 			lenKnob = 0.f;
 		if (lenKnob > 1.f)
 			lenKnob = 1.f;
-		int origin = (int)(startKnob * (float)len);
-		int win = len - origin;
-		if (lenKnob < 0.999f)
-			win = (int)(lenKnob * (float)(len - origin));
-		if (win < 2) {
-			origin = 0;
-			win = len;
-		}
-		int sliceCount = (int)(params[PLAY_SLICES].getValue() + 0.5f);
-		if (sliceCount < 1)
-			sliceCount = 1;
-		if (sliceCount > 1 && win >= sliceCount) {
-			int sliceIndex = (int)(params[PLAY_SLICE].getValue() + 0.5f);
-			if (sliceIndex < 0)
-				sliceIndex = 0;
-			if (sliceIndex >= sliceCount)
-				sliceIndex = sliceCount - 1;
-			int sliceLen = win / sliceCount;
-			if (sliceLen < 2)
-				sliceLen = 2;
-			origin += sliceIndex * sliceLen;
-			win = sliceLen;
-		}
 		if (lastWinOrigin != origin || lastWinLen != win) {
 			if (play && !wantRec && lastWinLen >= 2)
 				armSeam(32);
@@ -2766,6 +2787,7 @@ struct XFXSamplerModule : Module {
 		bool jobGate[kSamplerVoices];
 		float jobRate[kSamplerVoices];
 		float jobSpeed[kSamplerVoices];
+		float jobTime[kSamplerVoices];
 		SamplerRender jobRender[kSamplerVoices];
 		float jobL[kSamplerVoices];
 		float jobR[kSamplerVoices];
@@ -2776,6 +2798,7 @@ struct XFXSamplerModule : Module {
 			jobGate[c] = false;
 			jobRate[c] = 1.f;
 			jobSpeed[c] = 1.f;
+			jobTime[c] = 1.f;
 			jobL[c] = 0.f;
 			jobR[c] = 0.f;
 		}
@@ -2934,7 +2957,13 @@ struct XFXSamplerModule : Module {
 			}
 			if (fitActive) {
 				int keepPitch = fitMode.load() == 1;
-				if (keepPitch) {
+				if (keepPitch && engine == 1) {
+					// RESAMPLE already keeps time on Speed. The clock scales
+					// that time rate, and Pitch stays the musical ratio.
+					render.timeRate = speed * fitTime;
+					render.pitchRatio = pitched;
+				}
+				else if (keepPitch) {
 					render.engine = 2;
 					render.timeRate = usedSpeed * fitTime;
 					render.pitchRatio = musical;
@@ -3031,6 +3060,7 @@ struct XFXSamplerModule : Module {
 			jobGate[c] = gate;
 			jobRate[c] = usedRate;
 			jobSpeed[c] = usedSpeed;
+			jobTime[c] = std::fabs(render.timeRate);
 			jobRender[c] = render;
 		}
 		for (int c = 0; c + 1 < voiceLimit; c += 2) {
@@ -3096,7 +3126,9 @@ struct XFXSamplerModule : Module {
 				seamPhase[c] += (double)speed;
 			}
 			if (playMode != kModeLoop && voices[c].envStage != 0 && win >= 2) {
-				float step = engine == 0 ? std::fabs(usedRate) : (engine == 1 ? std::fabs(speed) : std::fabs(usedSpeed));
+				// RESAMPLE's end point is the time rate the reader just used.
+				// That is Speed, or Speed times the clock fit, and never Pitch.
+				float step = engine == 0 ? std::fabs(usedRate) : (engine == 1 ? jobTime[c] : std::fabs(usedSpeed));
 				if (step < 1e-4f)
 					step = 1e-4f;
 				voices[c].played += (double)step;
@@ -8817,8 +8849,11 @@ int samplerCheckAll(const char* pluginDir) {
 		plain->fitLength.store(-1);
 		fails += samplerFail(plain->resolvedBeats(0, 48000, 24000.0) == 2, "auto resolves two beats at 120 BPM");
 		fails += samplerFail(plain->resolvedBeats(0, 72000, 24000.0) == 4, "auto resolves three beats toward four");
+		plain->fitLength.store(4);
 		plain->beatLen[0].store(8);
-		fails += samplerFail(plain->resolvedBeats(0, 48000, 24000.0) == 8, "a recorded beat count wins over auto");
+		fails += samplerFail(plain->resolvedBeats(0, 48000, 24000.0) == 4, "fit length sets the beats of the start-to-end region");
+		plain->fitLength.store(0);
+		fails += samplerFail(plain->resolvedBeats(0, 48000, 24000.0) == 0, "fit length off ignores a stored beat count");
 		delete armed;
 		delete plain;
 	}
@@ -8875,6 +8910,7 @@ int samplerCheckAll(const char* pluginDir) {
 		fit->store.write(0, spacing, 0.2f, -0.1f);
 		for (int i = spacing; i < spacing * 2; i++)
 			fit->store.write(0, i, 0.2f, -0.1f);
+		fit->fitLength.store(2);
 		fit->beatLen[0].store(2);
 		for (int i = 0; i < fast * 4; i++) {
 			fit->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage((i % fast) == 0 ? 5.f : 0.f, 0);
@@ -8927,6 +8963,7 @@ int samplerCheckAll(const char* pluginDir) {
 		tone->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
 		tone->params[XFXSamplerModule::PLAY_ENGINE].setValue(0.f);
 		tone->fitMode.store(1);
+		tone->fitLength.store(2);
 		tone->beatLen[0].store(2);
 		tone->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
 		tone->inputs[XFXSamplerModule::SYNC_INPUT].channels = 1;
@@ -9004,6 +9041,503 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(back->takeParked() == 0, "restoring fit state pushes no history");
 		delete back;
 		delete saved;
+	}
+	{
+		// RESAMPLE: Pitch, V/Oct, and glide change pitch only. Speed and the
+		// clock own the timing.
+		const int sr = 48000;
+		const int nBuf = sr;
+		const int twoS = sr * 2;
+		const float semisList[] = {-24.f, -12.f, -7.f, -1.f, 0.f, 1.f, 7.f, 12.f, 24.f};
+		XFXSamplerModule* rs = new XFXSamplerModule;
+		for (int i = 0; i < nBuf; i++) {
+			float s = 0.45f * std::sin(2.f * 3.14159265f * 440.f * (float)i / (float)sr);
+			rs->store.write(0, i, s, s);
+		}
+		struct Hit {
+			int eoc;
+			int period;
+			int lastLoud;
+			double head;
+			float cents;
+		};
+		auto centsNear = [&](const float* y, int n, float expectHz) -> float {
+			if (!(expectHz > 1.f) || n < 64)
+				return 999.f;
+			double energy = 0.0;
+			for (int i = 0; i < n; i++)
+				energy += (double)y[i] * (double)y[i];
+			if (energy < (double)n * 1e-4)
+				return 999.f;
+			auto powerAt = [&](double hz) {
+				double w = 2.0 * 3.141592653589793 * hz / (double)sr;
+				double coeff = 2.0 * std::cos(w);
+				double s1 = 0.0;
+				double s2 = 0.0;
+				for (int i = 0; i < n; i++) {
+					double win = 0.5 - 0.5 * std::cos(2.0 * 3.141592653589793 * ((double)i + 0.5) / (double)n);
+					double s0 = (double)y[i] * win + coeff * s1 - s2;
+					s2 = s1;
+					s1 = s0;
+				}
+				return s1 * s1 + s2 * s2 - coeff * s1 * s2;
+			};
+			int bestC = 0;
+			double best = -1.0;
+			for (int c = -40; c <= 40; c += 2) {
+				double hz = (double)expectHz * std::pow(2.0, (double)c / 1200.0);
+				double power = powerAt(hz);
+				if (power > best) {
+					best = power;
+					bestC = c;
+				}
+			}
+			double pL = powerAt((double)expectHz * std::pow(2.0, (double)(bestC - 1) / 1200.0));
+			double pC = powerAt((double)expectHz * std::pow(2.0, (double)bestC / 1200.0));
+			double pR = powerAt((double)expectHz * std::pow(2.0, (double)(bestC + 1) / 1200.0));
+			double denom = pL - 2.0 * pC + pR;
+			double delta = 0.0;
+			if (std::fabs(denom) > 1e-18)
+				delta = 0.5 * (pL - pR) / denom;
+			if (delta > 1.0)
+				delta = 1.0;
+			if (delta < -1.0)
+				delta = -1.0;
+			return (float)(bestC + delta);
+		};
+		auto wrapDelta = [&](double a, double b) {
+			double d = a - b;
+			double len = (double)nBuf;
+			while (d > len * 0.5)
+				d -= len;
+			while (d < -len * 0.5)
+				d += len;
+			return d;
+		};
+		auto runCase = [&](int mode, float semis, int source, float glide, int fitMode, bool clock, int switchAt, Hit& out) {
+			rs->resetTransport();
+			for (int c = 0; c < kSamplerVoices; c++)
+				rs->voices[c].reset();
+			rs->params[XFXSamplerModule::PLAY_MODE].setValue((float)mode);
+			rs->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+			rs->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+			rs->params[XFXSamplerModule::PLAY_PITCH].setValue(0.f);
+			rs->params[XFXSamplerModule::PLAY_ROOT].setValue(60.f);
+			rs->params[XFXSamplerModule::PLAY_GLIDE].setValue(glide);
+			rs->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+			rs->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+			rs->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+			rs->params[XFXSamplerModule::PLAY_START].setValue(0.f);
+			rs->params[XFXSamplerModule::PLAY_LENGTH].setValue(1.f);
+			rs->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
+			rs->fitMode.store(fitMode < 0 ? 0 : fitMode);
+			rs->fitLength.store(clock ? 2 : 0);
+			rs->beatLen[0].store(clock ? 2 : 0);
+			rs->cvAssign[0] = XFXSamplerModule::PLAY_SPEED;
+			rs->params[XFXSamplerModule::CV_ATTEN1].setValue(0.f);
+			rs->inputs[XFXSamplerModule::VOCT_INPUT].channels = 0;
+			rs->inputs[XFXSamplerModule::GATE_INPUT].channels = 0;
+			rs->inputs[XFXSamplerModule::CV1_INPUT].channels = 0;
+			rs->inputs[XFXSamplerModule::SYNC_INPUT].channels = clock ? 1 : 0;
+			auto applyPitch = [&]() {
+				rs->params[XFXSamplerModule::PLAY_PITCH].setValue(0.f);
+				rs->inputs[XFXSamplerModule::VOCT_INPUT].channels = 0;
+				rs->inputs[XFXSamplerModule::CV1_INPUT].channels = 0;
+				if (source == 0)
+					rs->params[XFXSamplerModule::PLAY_PITCH].setValue(semis);
+				else if (source == 1) {
+					rs->inputs[XFXSamplerModule::VOCT_INPUT].channels = 1;
+					rs->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(semis / 12.f, 0);
+				}
+				else if (source == 2) {
+					float knob = semis >= 0.f ? -12.f : 12.f;
+					if (semis == 0.f)
+						knob = 12.f;
+					float rest = semis - knob;
+					rs->params[XFXSamplerModule::PLAY_PITCH].setValue(knob);
+					rs->inputs[XFXSamplerModule::VOCT_INPUT].channels = 1;
+					rs->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(rest / 12.f, 0);
+				}
+				else {
+					rs->cvAssign[0] = XFXSamplerModule::PLAY_PITCH;
+					rs->params[XFXSamplerModule::CV_ATTEN1].setValue(1.f);
+					rs->inputs[XFXSamplerModule::CV1_INPUT].channels = 1;
+					rs->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(semis / 4.8f, 0);
+				}
+			};
+			if (switchAt < 0)
+				applyPitch();
+			if (mode == 1 || mode == 3) {
+				rs->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+				rs->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+			}
+			const int spacing = 20571;
+			int pre = 0;
+			if (clock) {
+				pre = spacing * 4;
+				for (int i = 0; i < pre; i++) {
+					rs->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage((i % spacing) == 0 ? 5.f : 0.f, 0);
+					rs->process(pargs);
+				}
+			}
+			if (mode == 0 || mode == 2)
+				rs->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+			if (mode == 1 || mode == 3)
+				rs->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+			int total = clock ? spacing * 64 : twoS;
+			int eoc = -1;
+			int eoc2 = -1;
+			bool trigWas = false;
+			int lastLoud = -1;
+			double prev = -1.0;
+			float tone[4096];
+			int toneN = 0;
+			int win0 = clock ? spacing * 8 : sr / 2;
+			int win1 = win0 + 8192;
+			if (win1 > total) {
+				win0 = total / 5;
+				win1 = win0 + 8192;
+			}
+			for (int i = 0; i < total; i++) {
+				if (i == switchAt)
+					applyPitch();
+				if (clock)
+					rs->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage(((pre + i) % spacing) == 0 ? 5.f : 0.f, 0);
+				rs->process(pargs);
+				float trig = rs->outputs[XFXSamplerModule::TRIG_OUTPUT].getVoltage(0);
+				bool high = trig > 5.f;
+				if (high && !trigWas) {
+					if (eoc < 0)
+						eoc = i;
+					else if (eoc2 < 0)
+						eoc2 = i;
+				}
+				trigWas = high;
+				float v = rs->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+				if (std::fabs(v) > 0.02f)
+					lastLoud = i;
+				double pos = rs->voices[0].readPos;
+				double len = (double)nBuf;
+				while (pos >= len)
+					pos -= len;
+				while (pos < 0.0)
+					pos += len;
+				prev = pos;
+				if (i >= win0 && i < win1 && toneN < 4096)
+					tone[toneN++] = v;
+			}
+			out.eoc = eoc;
+			out.period = (eoc >= 0 && eoc2 >= 0) ? eoc2 - eoc : -1;
+			out.lastLoud = lastLoud;
+			double end = rs->voices[0].readPos;
+			double len = (double)nBuf;
+			while (end >= len)
+				end -= len;
+			while (end < 0.0)
+				end += len;
+			out.head = end;
+			float tempo = 1.f;
+			if (clock && fitMode == 0)
+				tempo = (float)nBuf / (2.f * (float)spacing);
+			float expect = 440.f * std::pow(2.f, semis / 12.f) * tempo;
+			out.cents = centsNear(tone, toneN, expect);
+			(void)prev;
+		};
+		const char* modeName[] = {"one-shot", "one-shot gated", "loop", "loop gated"};
+		const char* sourceName[] = {"knob", "V/Oct", "knob+V/Oct", "CV"};
+		float worstMs = 0.f;
+		float worstCents = 0.f;
+		for (int mode = 0; mode < 4; mode++) {
+			for (int source = 0; source < 4; source++) {
+				if (source == 3 && mode != 2)
+					continue;
+				Hit ref;
+				runCase(mode, 0.f, source, 0.f, -1, false, -1, ref);
+				for (int pi = 0; pi < 9; pi++) {
+					if (semisList[pi] == 0.f && source != 2)
+						continue;
+					Hit hit;
+					runCase(mode, semisList[pi], source, 0.f, -1, false, -1, hit);
+					float rate = 1.f;
+					double headErr = wrapDelta(hit.head, ref.head);
+					float headMs = (float)(std::fabs(headErr) / (double)rate / (double)sr * 1000.0);
+					int eocErr = (hit.eoc < 0 || ref.eoc < 0) ? 100000 : hit.eoc - ref.eoc;
+					if (eocErr < 0)
+						eocErr = -eocErr;
+					int perErr = 0;
+					if (mode >= 2) {
+						perErr = (hit.period < 0 || ref.period < 0) ? 100000 : hit.period - ref.period;
+						if (perErr < 0)
+							perErr = -perErr;
+					}
+					int loudErr = (hit.lastLoud < 0 || ref.lastLoud < 0) ? 100000 : hit.lastLoud - ref.lastLoud;
+					if (loudErr < 0)
+						loudErr = -loudErr;
+					float eocMs = (float)eocErr / (float)sr * 1000.f;
+					float perMs = (float)perErr / (float)sr * 1000.f;
+					float loudMs = (float)loudErr / (float)sr * 1000.f;
+					if (headMs > worstMs)
+						worstMs = headMs;
+					if (eocMs > worstMs)
+						worstMs = eocMs;
+					if (perMs > worstMs)
+						worstMs = perMs;
+					if (std::fabs(hit.cents) > worstCents)
+						worstCents = std::fabs(hit.cents);
+					char msg[180];
+					std::snprintf(msg, sizeof msg, "RESAMPLE %s %s %+.0f st timing within 1 ms", modeName[mode], sourceName[source], semisList[pi]);
+					fails += samplerFail(eocMs < 1.f && perMs < 1.f && headMs < 1.f && (mode >= 2 || loudMs < 1.f), msg);
+					std::snprintf(msg, sizeof msg, "RESAMPLE %s %s %+.0f st pitch within 5 cents", modeName[mode], sourceName[source], semisList[pi]);
+					fails += samplerFail(std::fabs(hit.cents) < 5.f, msg);
+				}
+			}
+		}
+		{
+			Hit stay, moved;
+			runCase(2, 0.f, 0, 0.05f, -1, false, -1, stay);
+			runCase(2, 12.f, 0, 0.05f, -1, false, 128, moved);
+			double headErr = wrapDelta(moved.head, stay.head);
+			float headMs = (float)(std::fabs(headErr) / (double)sr * 1000.0);
+			int perErr = moved.period - stay.period;
+			if (perErr < 0)
+				perErr = -perErr;
+			float perMs = (float)perErr / (float)sr * 1000.f;
+			if (headMs > worstMs)
+				worstMs = headMs;
+			if (std::fabs(moved.cents) > worstCents)
+				worstCents = std::fabs(moved.cents);
+			fails += samplerFail(headMs < 1.f && perMs < 1.f, "RESAMPLE glide keeps the loop period");
+			fails += samplerFail(std::fabs(moved.cents) < 5.f, "RESAMPLE glide arrives on the pitched note");
+		}
+		{
+			auto polyHead = [&](bool pitched, double* heads, float* cents) {
+				rs->resetTransport();
+				for (int c = 0; c < kSamplerVoices; c++)
+					rs->voices[c].reset();
+				rs->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+				rs->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+				rs->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+				rs->params[XFXSamplerModule::PLAY_PITCH].setValue(0.f);
+				rs->params[XFXSamplerModule::PLAY_ROOT].setValue(60.f);
+				rs->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+				rs->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+				rs->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+				rs->inputs[XFXSamplerModule::VOCT_INPUT].channels = 4;
+				rs->inputs[XFXSamplerModule::GATE_INPUT].channels = 4;
+				const float semiCh[] = {-12.f, 0.f, 7.f, 12.f};
+				for (int c = 0; c < 4; c++) {
+					rs->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, c);
+					rs->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(pitched ? semiCh[c] / 12.f : 0.f, c);
+				}
+				rs->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 4;
+				float snap[3][4][2048];
+				const int starts[3] = {sr / 2, sr, sr + sr / 2};
+				for (int i = 0; i < twoS; i++) {
+					rs->process(pargs);
+					for (int k = 0; k < 3; k++) {
+						if (i >= starts[k] && i < starts[k] + 2048) {
+							int at = i - starts[k];
+							for (int c = 0; c < 4; c++)
+								snap[k][c][at] = rs->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(c);
+						}
+					}
+				}
+				for (int c = 0; c < 4; c++) {
+					double pos = rs->voices[c].readPos;
+					double len = (double)nBuf;
+					while (pos >= len)
+						pos -= len;
+					while (pos < 0.0)
+						pos += len;
+					heads[c] = pos;
+					float expect = 440.f * std::pow(2.f, (pitched ? semiCh[c] : 0.f) / 12.f);
+					float sum = 0.f;
+					for (int k = 0; k < 3; k++)
+						sum += centsNear(snap[k][c], 2048, expect);
+					cents[c] = sum / 3.f;
+				}
+			};
+			double a[4], b[4];
+			float ca[4], cb[4];
+			polyHead(false, a, ca);
+			polyHead(true, b, cb);
+			bool heads = true;
+			bool tones = true;
+			for (int c = 0; c < 4; c++) {
+				float ms = (float)(std::fabs(wrapDelta(b[c], a[c])) / (double)sr * 1000.0);
+				if (ms > worstMs)
+					worstMs = ms;
+				if (ms >= 1.f)
+					heads = false;
+				if (std::fabs(cb[c]) > worstCents)
+					worstCents = std::fabs(cb[c]);
+				if (std::fabs(cb[c]) >= 5.f)
+					tones = false;
+			}
+			std::printf("RESAMPLE poly cents %+.2f %+.2f %+.2f %+.2f heads ms", cb[0], cb[1], cb[2], cb[3]);
+			for (int c = 0; c < 4; c++)
+				std::printf(" %.3f", (float)(std::fabs(wrapDelta(b[c], a[c])) / (double)sr * 1000.0));
+			std::printf("\n");
+			fails += samplerFail(heads, "RESAMPLE poly voices keep one playhead across V/Oct");
+			fails += samplerFail(tones, "RESAMPLE poly voices each sit within 5 cents");
+		}
+		{
+			const int spacing = 20571;
+			float rate = (float)nBuf / (2.f * (float)spacing);
+			for (int fit = 0; fit < 2; fit++) {
+				for (int mode = 2; mode <= 3; mode++) {
+					Hit ref;
+					runCase(mode, 0.f, 0, 0.f, fit, true, -1, ref);
+					for (int pi = 0; pi < 9; pi++) {
+						if (semisList[pi] == 0.f)
+							continue;
+						if (mode == 3 && pi != 0 && pi != 8)
+							continue;
+						Hit hit;
+						runCase(mode, semisList[pi], 0, 0.f, fit, true, -1, hit);
+						double headErr = wrapDelta(hit.head, ref.head);
+						float headMs = (float)(std::fabs(headErr) / (double)rate / (double)sr * 1000.0);
+						int perErr = (hit.period < 0 || ref.period < 0) ? 100000 : hit.period - ref.period;
+						if (perErr < 0)
+							perErr = -perErr;
+						float perMs = (float)perErr / (float)sr * 1000.f;
+						if (headMs > worstMs)
+							worstMs = headMs;
+						if (perMs > worstMs)
+							worstMs = perMs;
+						if (std::fabs(hit.cents) > worstCents)
+							worstCents = std::fabs(hit.cents);
+						char msg[180];
+						std::snprintf(msg, sizeof msg, "RESAMPLE tempo-fit %s %s %+.0f st stays on the clock", fit ? "keep pitch" : "varispeed", modeName[mode], semisList[pi]);
+						fails += samplerFail(headMs < 1.f && perMs < 1.f, msg);
+						std::snprintf(msg, sizeof msg, "RESAMPLE tempo-fit %s %s %+.0f st pitch within 5 cents", fit ? "keep pitch" : "varispeed", modeName[mode], semisList[pi]);
+						fails += samplerFail(std::fabs(hit.cents) < 5.f, msg);
+					}
+				}
+			}
+		}
+		std::printf("RESAMPLE pitch timing worst %.3f ms, worst pitch %.2f cents\n", worstMs, worstCents);
+		delete rs;
+	}
+	{
+		// Start-to-end, not the whole buffer, lasts the fit. A non-periodic
+		// loop must not click when the read is held to that clock.
+		const int sr = 48000;
+		const int full = sr;
+		const int clocks = 8;
+		const int spacing = 6000;
+		XFXSamplerModule* region = new XFXSamplerModule;
+		for (int i = 0; i < full; i++) {
+			float t = (float)i / (float)sr;
+			float s = 0.22f * std::sin(2.f * 3.14159265f * 180.f * t);
+			s += 0.16f * std::sin(2.f * 3.14159265f * 307.f * t);
+			s += 0.1f * std::sin(2.f * 3.14159265f * 511.f * t);
+			region->store.write(0, i, s, s);
+		}
+		region->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		region->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+		region->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+		region->params[XFXSamplerModule::PLAY_PITCH].setValue(0.f);
+		region->params[XFXSamplerModule::PLAY_START].setValue(0.f);
+		region->params[XFXSamplerModule::PLAY_LENGTH].setValue(0.25f);
+		region->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		region->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+		region->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+		region->fitLength.store(clocks);
+		region->fitMode.store(1);
+		region->beatLen[0].store(2);
+		region->inputs[XFXSamplerModule::SYNC_INPUT].channels = 1;
+		region->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		for (int i = 0; i < spacing * 4; i++) {
+			region->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage((i % spacing) == 0 ? 5.f : 0.f, 0);
+			region->process(pargs);
+		}
+		region->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		double head0 = -1.0;
+		const int pass = spacing * clocks;
+		float prev = 0.f;
+		int clicks = 0;
+		double travel = 0.0;
+		double prevHead = -1.0;
+		for (int i = 0; i < pass; i++) {
+			int t = spacing * 4 + i;
+			region->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage((t % spacing) == 0 ? 5.f : 0.f, 0);
+			region->process(pargs);
+			double head = region->voices[0].readPos;
+			if (head0 < 0.0)
+				head0 = head;
+			if (prevHead >= 0.0) {
+				double step = head - prevHead;
+				if (step < -full / 4)
+					step += full / 4;
+				travel += step;
+			}
+			prevHead = head;
+			float v = region->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+			if (i > 0 && std::fabs(v - prev) > 0.2f)
+				clicks++;
+			prev = v;
+		}
+		int win = full / 4;
+		double err = travel - (double)win;
+		float errMs = (float)(std::fabs(err) / (double)sr * 1000.0);
+		std::printf("start-end fit travel %.1f vs window %d (%.3f ms) clicks %d\n", travel, win, errMs, clicks);
+		fails += samplerFail(errMs < 1.f, "fit length times the start-to-end region, not the whole buffer");
+		fails += samplerFail(clicks < pass / 1000, "resample keep-pitch fit does not click");
+		const char* vocal = "/tmp/andrew-patch/modules/6743955852449414/bufferA.wav";
+		if (samplerStoreLoadWav(region->store, 0, vocal, sr)) {
+			const float lfoHz = std::pow(2.f, -0.9114832878112793f);
+			int lfoSpace = (int)(sr / lfoHz + 0.5f);
+			region->resetTransport();
+			for (int c = 0; c < kSamplerVoices; c++)
+				region->voices[c].reset();
+			region->params[XFXSamplerModule::PLAY_LENGTH].setValue(0.1574476808309555f);
+			region->params[XFXSamplerModule::PLAY_START].setValue(0.f);
+			region->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+			region->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+			region->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
+			region->fitLength.store(8);
+			region->fitMode.store(1);
+			region->beatLen[0].store(0);
+			region->inputs[XFXSamplerModule::SYNC_INPUT].channels = 1;
+			int frames = region->store.length(0);
+			int origin = 0;
+			int win = 0;
+			region->playbackWindow(frames, origin, win);
+			for (int i = 0; i < lfoSpace * 4; i++) {
+				region->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage((i % lfoSpace) == 0 ? 5.f : 0.f, 0);
+				region->process(pargs);
+			}
+			region->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+			double v0 = -1.0;
+			double vPrev = -1.0;
+			double vTravel = 0.0;
+			float vLast = 0.f;
+			int vClicks = 0;
+			int vPass = lfoSpace * 8;
+			for (int i = 0; i < vPass; i++) {
+				int t = lfoSpace * 4 + i;
+				region->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage((t % lfoSpace) == 0 ? 5.f : 0.f, 0);
+				region->process(pargs);
+				double head = region->voices[0].readPos;
+				if (v0 < 0.0)
+					v0 = head;
+				if (vPrev >= 0.0)
+					vTravel += head - vPrev;
+				vPrev = head;
+				float v = region->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+				if (i > 0 && std::fabs(v - vLast) > 3.5f)
+					vClicks++;
+				vLast = v;
+			}
+			double vErr = vTravel - (double)win;
+			float vMs = (float)(vPass / (double)sr * 1000.0);
+			float eightMs = (float)(8.0 * lfoSpace / (double)sr * 1000.0);
+			std::printf("vocal start-end %d frames in %.1f ms vs 8 clocks %.1f ms (travel err %.2f frames) steps>3.5V %d\n", win, vMs, eightMs, vErr, vClicks);
+			fails += samplerFail(std::fabs(vErr) < (double)sr * 0.001, "Andrew's vocal region lasts 8 LFO clocks");
+			fails += samplerFail(vClicks < vPass / 500, "Andrew's vocal resample fit stays free of clicks");
+		}
+		delete region;
 	}
 	releaseSamplerWidget(live);
 	delete preview;
