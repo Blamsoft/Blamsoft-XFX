@@ -61,13 +61,13 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Blamsoft-XFX-${{ env.VER }}-alpha24-mac-arm64
+          name: Blamsoft-XFX-${{ env.VER }}-alpha25-mac-arm64
           path: ${{ runner.temp }}/pkgs/*-mac-arm64.vcvplugin
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Blamsoft-XFX-${{ env.VER }}-alpha24-mac-x64
+          name: Blamsoft-XFX-${{ env.VER }}-alpha25-mac-x64
           path: ${{ runner.temp }}/pkgs/*-mac-x64.vcvplugin
           if-no-files-found: error
 
@@ -127,7 +127,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Blamsoft-XFX-${{ env.VER }}-alpha24-${{ matrix.arch }}
+          name: Blamsoft-XFX-${{ env.VER }}-alpha25-${{ matrix.arch }}
           path: dist/*.vcvplugin
           if-no-files-found: error
 
