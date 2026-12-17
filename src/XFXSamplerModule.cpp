@@ -286,6 +286,8 @@ struct SamplerEditAction : history::ModuleAction {
 	int cropStart;
 	int cropKeep;
 	int cropFade;
+	float playStart;
+	float playLength;
 	SamplerPcm beforePcm;
 	SamplerPcm afterPcm;
 	SamplerPcm cropHead;
@@ -294,7 +296,7 @@ struct SamplerEditAction : history::ModuleAction {
 	XFXSamplerModule* owner;
 	size_t charged;
 	SamplerEditAction()
-		: kind(0), restorable(1), buffer(0), activeBefore(0), activeAfter(0), oldLen(0), newLen(0), rangeLo(-1), rangeHi(-1), cleared(0), cropStart(0), cropKeep(0), cropFade(0), owner(NULL), charged(0) {}
+		: kind(0), restorable(1), buffer(0), activeBefore(0), activeAfter(0), oldLen(0), newLen(0), rangeLo(-1), rangeHi(-1), cleared(0), cropStart(0), cropKeep(0), cropFade(0), playStart(0.f), playLength(1.f), owner(NULL), charged(0) {}
 	~SamplerEditAction() override;
 	int pcmBytes() const {
 		return beforePcm.bytes() + afterPcm.bytes() + cropHead.bytes() + cropTail.bytes();
@@ -414,6 +416,7 @@ struct XFXSamplerModule : Module {
 	int loopBeat;
 	int interp;
 	int pongSign;
+	int transportSign;
 	int punchIn;
 	int punchOutLeft;
 	int seamLeft;
@@ -466,7 +469,10 @@ struct XFXSamplerModule : Module {
 	int swapTotal;
 	int swapBuffer;
 	int swapLen;
+	int swapEngine;
 	double swapPhase[kSamplerVoices];
+	float swapHoldL[kSamplerVoices];
+	float swapHoldR[kSamplerVoices];
 	double loopClock;
 	int baseLen;
 	int multPos;
@@ -491,6 +497,8 @@ struct XFXSamplerModule : Module {
 		int cropStart;
 		int cropKeep;
 		int cropFade;
+		float playStart;
+		float playLength;
 		SamplerTable before[2];
 		SamplerTable after[2];
 		int originBefore[2];
@@ -498,7 +506,7 @@ struct XFXSamplerModule : Module {
 		SamplerInsert mapBefore[2];
 		SamplerInsert mapAfter[2];
 		char label[64];
-		HistSlot() : state(0), kind(0), buffer(0), touch(0), activeBefore(0), activeAfter(0), oldFrames(0), newFrames(0), cleared(0), rangeLo(-1), rangeHi(-1), cropStart(0), cropKeep(0), cropFade(0) {
+		HistSlot() : state(0), kind(0), buffer(0), touch(0), activeBefore(0), activeAfter(0), oldFrames(0), newFrames(0), cleared(0), rangeLo(-1), rangeHi(-1), cropStart(0), cropKeep(0), cropFade(0), playStart(0.f), playLength(1.f) {
 			label[0] = 0;
 		}
 	};
@@ -747,13 +755,16 @@ struct XFXSamplerModule : Module {
 		configSwitch(FN_REC, 0.f, 1.f, 0.f, "Record", {"Off", "On"});
 		configSwitch(FN_PLAY, 0.f, 1.f, 0.f, "Play", {"Off", "On"});
 		configSwitch(FN_ODUB, 0.f, 1.f, 0.f, "Overdub", {"Off", "On"});
+		paramQuantities[FN_ODUB]->description = "Mixes the input onto the loop you are hearing. Feedback is how much of the existing loop is kept. 100 percent stacks. 0 percent replaces. Record while a loop is playing captures a new take on the other slot instead.";
 		configSwitch(FN_MULT, 0.f, 1.f, 0.f, "Multiply", {"Off", "On"});
+		paramQuantities[FN_MULT]->description = "While this is on, each pass appends another copy of the loop mixed with the input. Press Multiply loop in the Playback menu again to stop. The audio already added stays.";
 		configSwitch(FN_INS, 0.f, 1.f, 0.f, "Insert", {"Off", "On"});
 		configSwitch(FN_REV, 0.f, 1.f, 0.f, "Reverse", {"Off", "On"});
 		// Kept so later param ids do not move. The cell and the behavior are gone.
 		configButton(FN_UNDO, "Undo");
 		paramQuantities[FN_UNDO]->description = "Removed. Buffer edits are in Rack's Edit menu.";
 		configButton(FN_SWAP, "Swap");
+		paramQuantities[FN_SWAP]->description = "Arms a switch to the other slot at the next loop wrap. The A and B tabs do the same. Playback continues until then, and the cell stays lit while the switch is waiting.";
 		configButton(FN_LOAD, "Load");
 		configButton(FN_CROP, "Crop");
 		configSwitch(MONITOR_PARAM, 0.f, 1.f, 0.f, "Listen", {"Off", "On"});
@@ -821,6 +832,7 @@ struct XFXSamplerModule : Module {
 		odubLive = 0;
 		loopBeat = 0;
 		pongSign = 1;
+		transportSign = 1;
 		punchIn = 0;
 		punchOutLeft = 0;
 		seamLeft = 0;
@@ -841,6 +853,7 @@ struct XFXSamplerModule : Module {
 		swapTotal = 0;
 		swapBuffer = 0;
 		swapLen = 0;
+		swapEngine = 0;
 		loopClock = 0.0;
 		baseLen = 0;
 		multPos = 0;
@@ -1141,6 +1154,8 @@ struct XFXSamplerModule : Module {
 			action->cropStart = s.cropStart;
 			action->cropKeep = s.cropKeep;
 			action->cropFade = s.cropFade;
+			action->playStart = s.playStart;
+			action->playLength = s.playLength;
 			bool keep = true;
 			if (s.kind == kHistClear) {
 				samplerEncodeSpan(store, s.before[0], s.originBefore[0], s.mapBefore[0], 0, s.oldFrames, action->beforePcm);
@@ -1351,7 +1366,9 @@ struct XFXSamplerModule : Module {
 		return choice;
 	}
 
-	void playbackWindow(int len, int& origin, int& win) {
+	// Knob plus CV, clamped. End is start plus length as a fraction of what
+	// remains, the same fraction the yellow markers draw.
+	void regionNorms(float& start, float& end) {
 		float startKnob = params[PLAY_START].getValue() + cvOffset(PLAY_START, 1.f);
 		float lenKnob = params[PLAY_LENGTH].getValue() + cvOffset(PLAY_LENGTH, 1.f);
 		if (startKnob < 0.f)
@@ -1362,10 +1379,29 @@ struct XFXSamplerModule : Module {
 			lenKnob = 0.f;
 		if (lenKnob > 1.f)
 			lenKnob = 1.f;
-		origin = (int)(startKnob * (float)len);
-		win = len - origin;
-		if (lenKnob < 0.999f)
-			win = (int)(lenKnob * (float)(len - origin));
+		start = startKnob;
+		end = startKnob + lenKnob * (1.f - startKnob);
+		if (end < start)
+			end = start;
+		if (end > 1.f)
+			end = 1.f;
+	}
+
+	void playbackWindow(int len, int& origin, int& win) {
+		float startKnob = 0.f;
+		float endKnob = 1.f;
+		regionNorms(startKnob, endKnob);
+		origin = (int)std::floor((double)startKnob * (double)len + 0.5);
+		int endFrame = (int)std::floor((double)endKnob * (double)len + 0.5);
+		if (origin < 0)
+			origin = 0;
+		if (origin > len)
+			origin = len;
+		if (endFrame < origin)
+			endFrame = origin;
+		if (endFrame > len)
+			endFrame = len;
+		win = endFrame - origin;
 		if (win < 2) {
 			origin = 0;
 			win = len;
@@ -1674,8 +1710,13 @@ struct XFXSamplerModule : Module {
 		int slot = historyOpen(-2, kHistSwap, "XFX Sampler swap");
 		swapBuffer = store.active;
 		swapLen = store.length(swapBuffer);
-		for (int c = 0; c < kSamplerVoices; c++)
-			swapPhase[c] = voices[c].phase;
+		for (int c = 0; c < kSamplerVoices; c++) {
+			// Tape's phase is already the next read. Other engines' phase is the
+			// time clock, not the sample that was sounding, so hold that sample.
+			swapPhase[c] = (swapEngine == 0) ? voices[c].phase : (voices[c].readValid ? voices[c].readPos : voices[c].phase);
+			swapHoldL[c] = voices[c].lastL;
+			swapHoldR[c] = voices[c].lastR;
+		}
 		store.active = target;
 		if (fadeFrames < 1)
 			fadeFrames = 1;
@@ -2316,7 +2357,21 @@ struct XFXSamplerModule : Module {
 		if (feedback > 1.f)
 			feedback = 1.f;
 		if (odubLive && !wantRec && len >= 2) {
+			int o = 0;
+			int w = len;
+			playbackWindow(len, o, w);
 			int at = (int)loopClock;
+			// Write on the sample that is sounding, not a separate clock that
+			// walks the whole buffer from the start.
+			if (voices[0].readValid && w >= 2) {
+				double pos = voices[0].readPos;
+				double span = (double)w;
+				while (pos >= span)
+					pos -= span;
+				while (pos < 0.0)
+					pos += span;
+				at = o + (int)pos;
+			}
 			if (at < 0)
 				at = 0;
 			if (at >= len)
@@ -2428,6 +2483,9 @@ struct XFXSamplerModule : Module {
 			playbackWindow(len, origin, win);
 		bool wrapped = false;
 		int direction = (int)(params[PLAY_DIRECTION].getValue() + 0.5f);
+		// Leaving ping-pong forgets the reverse leg. The next ping-pong starts forward.
+		if (direction != 2)
+			pongSign = 1;
 		int playSign = 1;
 		if (params[FN_REV].getValue() > 0.5f)
 			playSign = -playSign;
@@ -2515,6 +2573,18 @@ struct XFXSamplerModule : Module {
 				}
 			}
 		}
+		if (playSign != transportSign) {
+			// A grain or stretch frame built on the old leg would keep playing that way.
+			transportSign = playSign;
+			for (int c = 0; c < kSamplerVoices; c++) {
+				voices[c].stretchHasPrev = 0;
+				voices[c].stretchAge = 0;
+				voices[c].alignOn = 0;
+				voices[c].alignReady = 0;
+				for (int g = 0; g < kSamplerGrains; g++)
+					voices[c].grainAge[g] = voices[c].grainLen[g];
+			}
+		}
 		if (wrapped)
 			trigLeft = (int)(0.005f * args.sampleRate);
 		if (trigLeft < 0)
@@ -2538,6 +2608,7 @@ struct XFXSamplerModule : Module {
 					int quick = (int)(0.015f * args.sampleRate);
 					if (quick < 1)
 						quick = 1;
+					swapEngine = (int)(params[PLAY_ENGINE].getValue() + 0.5f);
 					beginSwapTo(want, quick);
 					len = store.length(store.active);
 				}
@@ -2549,6 +2620,7 @@ struct XFXSamplerModule : Module {
 		swapOn = swapButton ? 1 : 0;
 		bool didSwap = false;
 		if (swapArmed && (wrapped || !play || len < 2)) {
+			swapEngine = (int)(params[PLAY_ENGINE].getValue() + 0.5f);
 			beginSwap(fadeFrames);
 			swapArmed = 0;
 			didSwap = true;
@@ -2618,7 +2690,12 @@ struct XFXSamplerModule : Module {
 		unsigned genNow = store.gen[store.active].load();
 		if (genNow != heardGen) {
 			heardGen = genNow;
-			armSeek = 1;
+			// Overdub, multiply, and punch-in write the buffer they are playing.
+			// That bumps the edit counter. It is not a new take, so the playhead
+			// stays where it is. A load or a clear still restarts.
+			bool selfEdit = odubLive || multOn || (wantRec && !recAway);
+			if (!selfEdit)
+				armSeek = 1;
 		}
 		float blur = params[GRAIN_BLUR].getValue() + cvOffset(GRAIN_BLUR, 1.f);
 		if (blur < 0.f)
@@ -2659,6 +2736,10 @@ struct XFXSamplerModule : Module {
 				store.setOrigin(store.active, base + origin);
 				store.setLength(store.active, win);
 				scaleBeats(store.active, len, win);
+				if (slot >= 0) {
+					hist[slot].playStart = params[PLAY_START].getValue();
+					hist[slot].playLength = params[PLAY_LENGTH].getValue();
+				}
 				params[PLAY_START].setValue(0.f);
 				params[PLAY_LENGTH].setValue(1.f);
 				len = win;
@@ -2720,6 +2801,10 @@ struct XFXSamplerModule : Module {
 						store.setOrigin(store.active, base + start);
 						store.setLength(store.active, span);
 						scaleBeats(store.active, len, span);
+						if (slot >= 0) {
+							hist[slot].playStart = params[PLAY_START].getValue();
+							hist[slot].playLength = params[PLAY_LENGTH].getValue();
+						}
 						params[PLAY_START].setValue(0.f);
 						params[PLAY_LENGTH].setValue(1.f);
 						len = span;
@@ -3087,14 +3172,6 @@ struct XFXSamplerModule : Module {
 			float usedSpeed = jobSpeed[c];
 			bool gate = jobGate[c];
 			if (swapLeft > 0 && swapLen >= 2) {
-				double pos = swapPhase[c];
-				double slen = (double)swapLen;
-				while (pos >= slen)
-					pos -= slen;
-				while (pos < 0.0)
-					pos += slen;
-				float ol, orr;
-				store.read(swapBuffer, (int)pos, ol, orr);
 				float t = swapTotal > 0 ? (float)swapLeft / (float)swapTotal : 0.f;
 				if (t < 0.f)
 					t = 0.f;
@@ -3102,9 +3179,36 @@ struct XFXSamplerModule : Module {
 					t = 1.f;
 				float fadeOut = std::sqrt(t);
 				float fadeIn = std::sqrt(1.f - t);
-				sampleL = ol * voices[c].level * fadeOut + sampleL * fadeIn;
-				sampleR = orr * voices[c].level * fadeOut + sampleR * fadeIn;
-				swapPhase[c] += (double)speed;
+				float ol, orr;
+				if (swapEngine == 0) {
+					double pos = swapPhase[c];
+					double slen = (double)swapLen;
+					while (pos >= slen)
+						pos -= slen;
+					while (pos < 0.0)
+						pos += slen;
+					int i0 = (int)pos;
+					float frac = (float)(pos - (double)i0);
+					if (i0 < 0)
+						i0 = 0;
+					if (i0 >= swapLen)
+						i0 = swapLen - 1;
+					int i1 = i0 + 1;
+					if (i1 >= swapLen)
+						i1 = 0;
+					float l0, r0, l1, r1;
+					store.read(swapBuffer, i0, l0, r0);
+					store.read(swapBuffer, i1, l1, r1);
+					ol = (l0 + (l1 - l0) * frac) * voices[c].level;
+					orr = (r0 + (r1 - r0) * frac) * voices[c].level;
+					swapPhase[c] += (double)speed;
+				}
+				else {
+					ol = swapHoldL[c];
+					orr = swapHoldR[c];
+				}
+				sampleL = ol * fadeOut + sampleL * fadeIn;
+				sampleR = orr * fadeOut + sampleR * fadeIn;
 			}
 			// The seam blends the raw loop point back in. Tape is reading that
 			// point; a pitched or stretched voice is not, and the blend clicks.
@@ -3408,6 +3512,8 @@ void SamplerEditAction::applyTo(XFXSamplerModule* module, bool oldState) {
 			right[(size_t)(keep - 1 - i)] *= g;
 		}
 		module->queueQuietSamples(b, left, right);
+		module->setLatch(XFXSamplerModule::PLAY_START, 0.f);
+		module->setLatch(XFXSamplerModule::PLAY_LENGTH, 1.f);
 		return;
 		}
 		std::vector<float> curL, curR, headL, headR, tailL, tailR;
@@ -3441,6 +3547,8 @@ void SamplerEditAction::applyTo(XFXSamplerModule* module, bool oldState) {
 			}
 		}
 		module->queueQuietSamples(b, left, right);
+		module->setLatch(XFXSamplerModule::PLAY_START, playStart);
+		module->setLatch(XFXSamplerModule::PLAY_LENGTH, playLength);
 		return;
 	}
 	if (kind == kHistInsert) {
@@ -3899,18 +4007,11 @@ struct WaveDisplay : Widget {
 		nvgStrokeWidth(args.vg, 1.2f);
 		nvgStroke(args.vg);
 		if (module && frames > 1) {
-			float start = module->params[XFXSamplerModule::PLAY_START].getValue();
-			float length = module->params[XFXSamplerModule::PLAY_LENGTH].getValue();
-			if (start < 0.f)
-				start = 0.f;
-			if (length < 0.f)
-				length = 0.f;
-			if (start > 1.f)
-				start = 1.f;
-			if (length > 1.f)
-				length = 1.f;
+			float start = 0.f;
+			float end = 1.f;
+			module->regionNorms(start, end);
 			float x0 = left + (right - left) * start;
-			float x1 = left + (right - left) * (start + length * (1.f - start));
+			float x1 = left + (right - left) * end;
 			nvgStrokeColor(args.vg, nvgRGB(0xff, 0xce, 0x3a));
 			nvgBeginPath(args.vg);
 			nvgMoveTo(args.vg, x0, 8.f);
@@ -4682,6 +4783,33 @@ int samplerCheckAll(const char* pluginDir) {
 	loop->store.read(0, 3, stored, storedR);
 	fails += samplerFail(std::fabs(stored) < 1e-3f, "overdub with zero feedback replaces the loop");
 	loop->params[XFXSamplerModule::FN_ODUB].setValue(0.f);
+	loop->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
+	loop->process(pargs);
+	loop->params[XFXSamplerModule::FN_REC].setValue(1.f);
+	for (int i = 0; i < 32; i++) {
+		loop->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(2.5f, 0);
+		loop->process(pargs);
+	}
+	loop->params[XFXSamplerModule::FN_REC].setValue(0.f);
+	loop->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+	loop->params[XFXSamplerModule::FN_ODUB].setValue(1.f);
+	loop->params[XFXSamplerModule::LOOP_FEEDBACK].setValue(1.f);
+	loop->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(2.5f, 0);
+	for (int i = 0; i < 32; i++)
+		loop->process(pargs);
+	float mixMax = 0.f;
+	int mixN = loop->store.length(0);
+	int mixed = 0;
+	for (int i = 0; i < mixN; i++) {
+		float sl = 0.f, sr = 0.f;
+		loop->store.read(0, i, sl, sr);
+		if (sl > mixMax)
+			mixMax = sl;
+		if (sl > 0.7f)
+			mixed++;
+	}
+	fails += samplerFail(mixMax > 0.7f && mixMax < 2.f && mixed > mixN / 2, "overdub with full feedback keeps the old loop and adds the input");
+	loop->params[XFXSamplerModule::FN_ODUB].setValue(0.f);
 	loop->process(pargs);
 	loop->drainHistory();
 	SamplerEditAction* odubHist = 0;
@@ -4689,8 +4817,10 @@ int samplerCheckAll(const char* pluginDir) {
 		SamplerEditAction* parked = loop->takeParked();
 		if (!parked)
 			break;
-		if (parked->name == "XFX Sampler overdub")
+		if (parked->name == "XFX Sampler overdub") {
+			delete odubHist;
 			odubHist = parked;
+		}
 		else
 			delete parked;
 	}
@@ -5136,6 +5266,22 @@ int samplerCheckAll(const char* pluginDir) {
 		bool rose = seq[4] > seq[1];
 		bool fell = seq[20] < seq[16];
 		fails += samplerFail(rose && fell, "ping-pong rises and then bounces back");
+		// Switch to forward while the reverse leg is running.
+		dir->pongSign = -1;
+		dir->transportSign = -1;
+		dir->params[XFXSamplerModule::PLAY_DIRECTION].setValue(0.f);
+		dir->params[XFXSamplerModule::FN_REV].setValue(0.f);
+		float step = -1e9f;
+		bool rising = true;
+		for (int i = 0; i < 4; i++) {
+			dir->process(pargs);
+			float v = dir->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+			if (i > 0 && !(v > step + 0.05f))
+				rising = false;
+			step = v;
+		}
+		fails += samplerFail(dir->pongSign == 1, "leaving ping-pong clears the reverse leg");
+		fails += samplerFail(rising, "forward after ping-pong plays forward with REV off");
 		delete dir;
 	}
 
@@ -5783,6 +5929,50 @@ int samplerCheckAll(const char* pluginDir) {
 		}
 		fails += samplerFail(crop->store.length(0) == before, "undo restores the uncropped buffer");
 		delete crop;
+
+		XFXSamplerModule* regionCrop = new XFXSamplerModule;
+		for (int i = 0; i < 1000; i++)
+			regionCrop->store.write(0, i, 0.1f, 0.f);
+		regionCrop->params[XFXSamplerModule::PLAY_START].setValue(0.2f);
+		regionCrop->params[XFXSamplerModule::PLAY_LENGTH].setValue(0.5f);
+		regionCrop->requestCrop = 1;
+		regionCrop->process(pargs);
+		fails += samplerFail(std::fabs(regionCrop->params[XFXSamplerModule::PLAY_START].getValue()) < 1e-4f && std::fabs(regionCrop->params[XFXSamplerModule::PLAY_LENGTH].getValue() - 1.f) < 1e-4f, "crop resets start and length");
+		regionCrop->drainHistory();
+		SamplerEditAction* regionAct = regionCrop->takeParked();
+		fails += samplerFail(regionAct && regionAct->name == "XFX Sampler crop", "region crop pushes history");
+		if (regionAct) {
+			regionAct->applyTo(regionCrop, true);
+			regionCrop->process(pargs);
+			delete regionAct;
+		}
+		fails += samplerFail(std::fabs(regionCrop->params[XFXSamplerModule::PLAY_START].getValue() - 0.2f) < 1e-4f && std::fabs(regionCrop->params[XFXSamplerModule::PLAY_LENGTH].getValue() - 0.5f) < 1e-4f, "undo of crop restores start and length");
+		delete regionCrop;
+
+		XFXSamplerModule* mark = new XFXSamplerModule;
+		mark->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		mark->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		mark->params[XFXSamplerModule::PLAY_START].setValue(0.2f);
+		mark->params[XFXSamplerModule::PLAY_LENGTH].setValue(0.5f);
+		mark->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		for (int i = 0; i < 1000; i++)
+			mark->store.write(0, i, 0.f, 0.f);
+		mark->store.write(0, 199, 1.f, 0.f);
+		mark->store.write(0, 200, 0.4f, 0.f);
+		mark->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		bool heardBefore = false;
+		bool heardStart = false;
+		for (int i = 0; i < 800; i++) {
+			mark->process(pargs);
+			float v = mark->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+			if (v > 3.f)
+				heardBefore = true;
+			if (v > 1.2f && v < 3.f)
+				heardStart = true;
+		}
+		fails += samplerFail(!heardBefore, "playback does not include audio before the start marker");
+		fails += samplerFail(heardStart, "playback includes the sample at the start marker");
+		delete mark;
 	}
 	{
 		// Delete and Rack's undo of that delete rebuild the module from its JSON.

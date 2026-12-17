@@ -331,7 +331,8 @@ static void readLoop(SamplerVoice& voice, SamplerStore& store, int buffer, int o
 			float t = (float)((i + 1.0) / (double)n);
 			float tl, tr, pl, pr;
 			readWrapped(store, buffer, origin, length, local, interp, tl, tr);
-			readAbs(store, buffer, (double)(origin - n) + i, pl, pr);
+			// The start of this region, not the audio before the start marker.
+			readWrapped(store, buffer, origin, length, i, interp, pl, pr);
 			mixLaw(tl, pl, t, voice.loopLaw, l);
 			mixLaw(tr, pr, t, voice.loopLaw, r);
 			return;
@@ -340,7 +341,8 @@ static void readLoop(SamplerVoice& voice, SamplerStore& store, int buffer, int o
 			float t = (float)((local + 1.0) / (double)n);
 			float hl, hr, pl, pr;
 			readWrapped(store, buffer, origin, length, local, interp, hl, hr);
-			readAbs(store, buffer, (double)(origin + length) + local, pl, pr);
+			// The end of this region, not the audio after the end marker.
+			readWrapped(store, buffer, origin, length, len - (double)n + local, interp, pl, pr);
 			mixLaw(pl, hl, t, voice.loopLaw, l);
 			mixLaw(pr, hr, t, voice.loopLaw, r);
 			return;
