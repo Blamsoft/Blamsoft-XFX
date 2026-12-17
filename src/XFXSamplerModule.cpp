@@ -1918,12 +1918,94 @@ struct XFXSamplerModule : Module {
 			return;
 		int head = insertAt;
 		int added = insertAdded;
-		int src = store.origin[buffer] + insertBase;
+		int oldLen = insertBase;
+		int newLen = oldLen + added;
+		int oldOrigin = 0;
+		int oldWin = oldLen;
+		playbackWindow(oldLen, oldOrigin, oldWin);
+		int newOrigin = 0;
+		int newWin = newLen;
+		playbackWindow(newLen, newOrigin, newWin);
+		// The capture grew the store past the loop the voice is still reading.
+		// Once those frames are spliced in, a position at or past the join
+		// moves forward by the inserted length so the voice stays on the
+		// sample it was sounding.
+		auto shiftPos = [&](double pos) {
+			double span = (double)oldWin;
+			if (span < 1.0)
+				span = 1.0;
+			while (pos >= span)
+				pos -= span;
+			while (pos < 0.0)
+				pos += span;
+			double bufPos = (double)oldOrigin + pos;
+			if (bufPos >= (double)head)
+				bufPos += (double)added;
+			double rel = bufPos - (double)newOrigin;
+			double nspan = (double)newWin;
+			if (nspan < 1.0)
+				return rel;
+			while (rel >= nspan)
+				rel -= nspan;
+			while (rel < 0.0)
+				rel += nspan;
+			return rel;
+		};
+		for (int c = 0; c < kSamplerVoices; c++) {
+			voices[c].phase = shiftPos(voices[c].phase);
+			voices[c].analysis = shiftPos(voices[c].analysis);
+			voices[c].stretchOrigin = shiftPos(voices[c].stretchOrigin);
+			voices[c].stretchPrevOrigin = shiftPos(voices[c].stretchPrevOrigin);
+			voices[c].readPos = shiftPos(voices[c].readPos);
+			voices[c].grainScanPos = shiftPos(voices[c].grainScanPos);
+			for (int g = 0; g < kSamplerGrains; g++)
+				voices[c].grainPos[g] = shiftPos(voices[c].grainPos[g]);
+		}
+		if (loopClock >= (double)head)
+			loopClock += (double)added;
+		while (loopClock >= (double)newLen)
+			loopClock -= (double)newLen;
+		while (loopClock < 0.0)
+			loopClock += (double)newLen;
+		int src = store.origin[buffer] + oldLen;
 		int base = store.origin[buffer];
-		armSeam(32);
-		store.setLength(buffer, insertBase + added);
-		scaleBeats(buffer, insertBase, insertBase + added);
+		// setLength bumps the generation. This is the same take, not a restart.
+		bufferEdit = 1;
+		store.setLength(buffer, newLen);
+		scaleBeats(buffer, oldLen, newLen);
 		store.armInsert(buffer, head, added, src, base);
+		int fade = 0;
+		if (added >= 8) {
+			float rate = sampleRateHeld > 0 ? (float)sampleRateHeld : 48000.f;
+			fade = (int)(0.004f * rate + 0.5f);
+			if (fade < 8)
+				fade = 8;
+			if (fade > added / 4)
+				fade = added / 4;
+		}
+		if (fade >= 1) {
+			std::vector<float> insL((size_t)added);
+			std::vector<float> insR((size_t)added);
+			for (int i = 0; i < added; i++)
+				store.read(buffer, head + i, insL[(size_t)i], insR[(size_t)i]);
+			auto blend = [&](int logical, float nearL, float nearR, float farL, float farR, float towardFar) {
+				float wFar = std::sqrt(towardFar);
+				float wNear = std::sqrt(1.f - towardFar);
+				float norm = wNear + wFar;
+				store.write(buffer, logical, (nearL * wNear + farL * wFar) / norm, (nearR * wNear + farR * wFar) / norm);
+			};
+			int before = head > 0 ? head - 1 : newLen - 1;
+			int after = head + added < newLen ? head + added : 0;
+			float beforeL = 0.f, beforeR = 0.f, afterL = 0.f, afterR = 0.f;
+			store.read(buffer, before, beforeL, beforeR);
+			store.read(buffer, after, afterL, afterR);
+			for (int i = 0; i < fade; i++) {
+				float u = (float)i / (float)fade;
+				blend(head + i, beforeL, beforeR, insL[(size_t)i], insR[(size_t)i], u);
+				int j = added - 1 - i;
+				blend(head + j, afterL, afterR, insL[(size_t)j], insR[(size_t)j], u);
+			}
+		}
 		baseLen = 0;
 	}
 
@@ -2544,11 +2626,26 @@ struct XFXSamplerModule : Module {
 			if (insHist >= 0)
 				historyAbort(insHist);
 			insHist = historyOpen(store.active, kHistInsert, "XFX Sampler insert");
-			insertAt = (int)loopClock;
-			if (insertAt < 0)
-				insertAt = 0;
-			if (insertAt > len)
-				insertAt = len;
+			int o = 0;
+			int w = len;
+			playbackWindow(len, o, w);
+			int at = (int)loopClock;
+			// Splice where the loop is sounding. loopClock walks the whole
+			// buffer and does not follow RESAMPLE, GRANULAR, or a Start offset.
+			if (voices[0].readValid && w >= 2) {
+				double pos = voices[0].readPos;
+				double span = (double)w;
+				while (pos >= span)
+					pos -= span;
+				while (pos < 0.0)
+					pos += span;
+				at = o + (int)pos;
+			}
+			if (at < 0)
+				at = 0;
+			if (at > len)
+				at = len;
+			insertAt = at;
 			insertBase = len;
 			insertAdded = 0;
 		}
@@ -2610,6 +2707,11 @@ struct XFXSamplerModule : Module {
 		playOn = play;
 
 		len = store.length(store.active);
+		// Samples captured for the splice sit past the old end until Insert
+		// turns off. Leave them out of the loop so it does not play the
+		// half-written tail.
+		if (ins && insertBase >= 2 && len > insertBase)
+			len = insertBase;
 		int origin = 0;
 		int win = len;
 		if (len >= 2)
@@ -2826,7 +2928,7 @@ struct XFXSamplerModule : Module {
 			// Overdub, multiply, and punch-in write the buffer they are playing.
 			// That bumps the edit counter. It is not a new take, so the playhead
 			// stays where it is. A load or a clear still restarts.
-			bool selfEdit = odubLive || multOn || (wantRec && !recAway) || bufferEdit;
+			bool selfEdit = odubLive || multOn || (wantRec && !recAway) || bufferEdit || ins;
 			if (!selfEdit)
 				armSeek = 1;
 		}
@@ -10549,6 +10651,101 @@ int samplerCheckAll(const char* pluginDir) {
 			delete divAct;
 		}
 		delete rep;
+	}
+	{
+		auto runInsert = [&](int engine, int stereo, int sync) {
+			const int n = 400;
+			auto make = [&]() {
+				XFXSamplerModule* m = new XFXSamplerModule;
+				m->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+				m->params[XFXSamplerModule::PLAY_ENGINE].setValue((float)engine);
+				m->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+				m->params[XFXSamplerModule::PLAY_PITCH].setValue(engine == 1 ? 12.f : 0.f);
+				m->params[XFXSamplerModule::PLAY_START].setValue(0.f);
+				m->params[XFXSamplerModule::PLAY_LENGTH].setValue(1.f);
+				m->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+				m->params[XFXSamplerModule::GRAIN_SPRAY].setValue(0.f);
+				m->params[XFXSamplerModule::GRAIN_DETUNE].setValue(0.f);
+				m->params[XFXSamplerModule::GRAIN_SPREAD].setValue(0.f);
+				m->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+				m->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+				for (int i = 0; i < n; i++) {
+					float l = 0.2f * std::sin(2.f * 3.14159265f * (float)i / 40.f);
+					float r = stereo ? -0.5f * l : l;
+					m->store.write(0, i, l, r);
+				}
+				m->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+				m->inputs[XFXSamplerModule::IN_R_INPUT].channels = stereo ? 1 : 0;
+				m->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+				m->outputs[XFXSamplerModule::OUT_R_OUTPUT].channels = 1;
+				if (sync) {
+					m->inputs[XFXSamplerModule::SYNC_INPUT].channels = 1;
+					m->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage(0.f, 0);
+					m->tempoLive = 1;
+					m->tempoSpb = 200.0;
+					m->fitLength.store(4);
+				}
+				m->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+				return m;
+			};
+			XFXSamplerModule* ref = make();
+			XFXSamplerModule* ins = make();
+			const char* eng = engine == 0 ? "OFF" : (engine == 1 ? "RESAMPLE" : "GRANULAR");
+			char msg[160];
+			for (int i = 0; i < 20; i++) {
+				ref->process(pargs);
+				ins->process(pargs);
+			}
+			float maxAbs = 0.f;
+			float maxDiff = 0.f;
+			for (int i = 0; i < 60; i++) {
+				ins->params[XFXSamplerModule::FN_INS].setValue(1.f);
+				ins->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(4.f, 0);
+				if (stereo)
+					ins->inputs[XFXSamplerModule::IN_R_INPUT].setVoltage(-3.f, 0);
+				ref->process(pargs);
+				ins->process(pargs);
+				float a = ins->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+				float b = ref->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+				float ar = ins->outputs[XFXSamplerModule::OUT_R_OUTPUT].getVoltage(0);
+				float br = ref->outputs[XFXSamplerModule::OUT_R_OUTPUT].getVoltage(0);
+				maxAbs = std::max(maxAbs, std::max(std::fabs(a), std::fabs(ar)));
+				maxDiff = std::max(maxDiff, std::max(std::fabs(a - b), std::fabs(ar - br)));
+			}
+			std::snprintf(msg, sizeof msg, "insert %s %s %s stays with the loop", eng, stereo ? "stereo" : "mono", sync ? "sync" : "free");
+			fails += samplerFail(maxDiff < 0.35f, msg);
+			ins->params[XFXSamplerModule::FN_INS].setValue(0.f);
+			ref->process(pargs);
+			ins->process(pargs);
+			for (int i = 0; i < 40; i++) {
+				ref->process(pargs);
+				ins->process(pargs);
+				float a = ins->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+				float ar = ins->outputs[XFXSamplerModule::OUT_R_OUTPUT].getVoltage(0);
+				maxAbs = std::max(maxAbs, std::max(std::fabs(a), std::fabs(ar)));
+			}
+			std::snprintf(msg, sizeof msg, "insert %s %s %s does not spike", eng, stereo ? "stereo" : "mono", sync ? "sync" : "free");
+			fails += samplerFail(maxAbs < 4.f, msg);
+			int at = ins->insertAt;
+			int added = 60;
+			float midL = 0.f, midR = 0.f;
+			int mid = at + added / 2;
+			if (mid >= 0 && mid < ins->store.length(0))
+				ins->store.read(0, mid, midL, midR);
+			std::snprintf(msg, sizeof msg, "insert %s %s %s stores the new audio", eng, stereo ? "stereo" : "mono", sync ? "sync" : "free");
+			float expectR = stereo ? -0.6f : 0.8f;
+			fails += samplerFail(ins->store.length(0) == n + added && std::fabs(midL - 0.8f) < 0.08f && std::fabs(midR - expectR) < 0.08f, msg);
+			if (sync)
+				fails += samplerFail(ins->fitMul > 0.2 && ins->fitMul < 0.8, "insert sync test is actually tempo-fit");
+			delete ref;
+			delete ins;
+		};
+		for (int engine = 0; engine < 3; engine++) {
+			for (int stereo = 0; stereo < 2; stereo++) {
+				for (int sync = 0; sync < 2; sync++)
+					runInsert(engine, stereo, sync);
+			}
+		}
 	}
 	releaseSamplerWidget(live);
 	delete preview;
