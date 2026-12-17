@@ -7,7 +7,7 @@
 #include <mutex>
 #include <new>
 
-static void destroyTake(SamplerTake* take);
+static void destroyTake(SamplerStore* store, SamplerTake* take);
 static void retireTake(SamplerStore* store, SamplerTake* take);
 static void releaseTable(SamplerStore* store, SamplerTable& table);
 
@@ -110,7 +110,22 @@ SamplerPage* SamplerStore::createPage() {
 	page->right = right;
 	page->refs.store(0);
 	zeroPage(page);
+	std::lock_guard<std::mutex> lock(pageMu);
+	createdPages.push_back(page);
 	return page;
+}
+
+void SamplerStore::forgetPage(SamplerPage* page) {
+	if (!page)
+		return;
+	std::lock_guard<std::mutex> lock(pageMu);
+	for (size_t i = 0; i < createdPages.size(); i++) {
+		if (createdPages[i] != page)
+			continue;
+		createdPages[i] = createdPages.back();
+		createdPages.pop_back();
+		return;
+	}
 }
 
 SamplerStore::SamplerStore()
@@ -191,25 +206,23 @@ SamplerStore::~SamplerStore() {
 		discardHead.store(head + 1);
 		retireTake(this, take);
 	}
-	destroyTake(loadSlot[0].exchange(0));
-	destroyTake(loadSlot[1].exchange(0));
-	destroyTake(flattenInbox.exchange(0));
-	int n = poolFill.load();
-	for (int i = 0; i < n; i++) {
-		if (!pool[i])
-			continue;
-		delete[] pool[i]->left;
-		delete[] pool[i]->right;
-		delete pool[i];
-		pool[i] = 0;
+	destroyTake(this, loadSlot[0].exchange(0));
+	destroyTake(this, loadSlot[1].exchange(0));
+	destroyTake(this, flattenInbox.exchange(0));
+	// Pool and extraOwned pages were registered in createPage. Free that
+	// list once. Takes destroyed above have already removed their pages.
+	std::vector<SamplerPage*> leftover;
+	{
+		std::lock_guard<std::mutex> lock(pageMu);
+		leftover.swap(createdPages);
 	}
-	for (size_t i = 0; i < extraOwned.size(); i++) {
-		if (!extraOwned[i])
+	for (size_t i = 0; i < leftover.size(); i++) {
+		SamplerPage* page = leftover[i];
+		if (!page)
 			continue;
-		delete[] extraOwned[i]->left;
-		delete[] extraOwned[i]->right;
-		delete extraOwned[i];
-		extraOwned[i] = 0;
+		delete[] page->left;
+		delete[] page->right;
+		delete page;
 	}
 	delete[] envPeak[0];
 	delete[] envPeak[1];
@@ -254,7 +267,7 @@ void SamplerStore::workerMain() {
 				SamplerTake* expected = 0;
 				if (!flattenInbox.compare_exchange_strong(expected, take)) {
 					flattenRequest.store(flattenBuffer);
-					destroyTake(take);
+					destroyTake(this, take);
 				}
 			}
 		}
@@ -631,15 +644,18 @@ void SamplerStore::readHeld(const SamplerTable& table, int origin, const Sampler
 	readPhysical(table, physical, l, r);
 }
 
-static void destroyTake(SamplerTake* take) {
+static void destroyTake(SamplerStore* store, SamplerTake* take) {
 	if (!take)
 		return;
 	for (int i = 0; i < take->ownedCount; i++) {
-		if (!take->owned[i])
+		SamplerPage* page = take->owned[i];
+		if (!page)
 			continue;
-		delete[] take->owned[i]->left;
-		delete[] take->owned[i]->right;
-		delete take->owned[i];
+		if (store)
+			store->forgetPage(page);
+		delete[] page->left;
+		delete[] page->right;
+		delete page;
 	}
 	delete take;
 }
@@ -658,7 +674,7 @@ static void retireTake(SamplerStore* store, SamplerTake* take) {
 		return;
 	if (take->keep)
 		adoptTakePages(store, take);
-	destroyTake(take);
+	destroyTake(store, take);
 }
 
 void SamplerStore::installTake(SamplerTake* take) {
@@ -777,7 +793,7 @@ SamplerTake* SamplerStore::buildFlatten(int buffer) {
 		if (!take->table.pages[pageIndex]) {
 			SamplerPage* page = createPage();
 			if (!page) {
-				destroyTake(take);
+				destroyTake(this, take);
 				setStatus("NO MEMORY");
 				return 0;
 			}
@@ -790,12 +806,12 @@ SamplerTake* SamplerStore::buildFlatten(int buffer) {
 		take->table.pages[pageIndex]->right[offset] = r;
 	}
 	if (!insertMap[buffer].on) {
-		destroyTake(take);
+		destroyTake(this, take);
 		return 0;
 	}
 	if (gen[buffer].load() != seen) {
 		flattenRequest.store(buffer);
-		destroyTake(take);
+		destroyTake(this, take);
 		return 0;
 	}
 	return take;

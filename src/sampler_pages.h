@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <mutex>
 #include <stdint.h>
 #include <thread>
 #include <vector>
@@ -106,6 +107,12 @@ struct SamplerStore {
 	std::atomic<SamplerSnapshot*> saveInbox;
 	std::atomic<SamplerSnapshot*> saveRelease;
 	std::vector<SamplerPage*> extraOwned;
+	// Every page createPage returns. Destroying a take removes its pages.
+	// The destructor frees whatever is still here, including pages write()
+	// made after the spare pool was empty. Those used to sit only in the
+	// table and then the garbage queue, which the destructor never walked.
+	std::mutex pageMu;
+	std::vector<SamplerPage*> createdPages;
 	float* envPeak[2];
 	int envBlocksN[2];
 	int envSeq[2];
@@ -150,6 +157,7 @@ struct SamplerStore {
 	void endAudio();
 	SamplerPage* popSpare();
 	void pushGarbage(SamplerPage* page);
+	void forgetPage(SamplerPage* page);
 
 private:
 	void workerMain();

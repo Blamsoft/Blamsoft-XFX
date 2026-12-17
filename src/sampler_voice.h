@@ -19,6 +19,8 @@ static const int kStretchHop = 1024;
 // profiled pitch range; a wider window falls back to the scalar search.
 static const int kAlignScratch = 16384;
 static const int kAlignHop = kStretchFrame / 2;
+// Stride-1 searches (radius <= 512) store one correlation per offset.
+static const int kAlignCorrN = 512 * 2 + 1;
 static const int kTargetRedo = 64;
 static const int kTargetDivide = 65;
 static const int kTargetPhasor = 66;
@@ -128,6 +130,12 @@ struct SamplerVoice {
 	int alignWin0;
 	int alignWinN;
 	int alignLinear;
+	// Row search: one hop row of every offset per sample, so independent
+	// voices do not each walk the hop inside one block.
+	int alignRows;
+	int alignK;
+	double alignCorr[kAlignCorrN];
+	double alignEner[kAlignCorrN];
 	int alignBase[kAlignHop];
 	float alignW0[kAlignHop];
 	float alignW1[kAlignHop];
@@ -205,6 +213,8 @@ struct SamplerVoice {
 		alignWin0 = 0;
 		alignWinN = 0;
 		alignLinear = 1;
+		alignRows = 0;
+		alignK = 0;
 		if (rng == 0)
 			rng = 1;
 		for (int i = 0; i < kStretchFrame; i++) {
@@ -231,6 +241,38 @@ struct SamplerVoice {
 	}
 };
 
+// One memo per Sampler module. Voices of that module share a search.
+// Rack can run modules on different engine threads, so this is not global.
+struct SamplerAlignMemo {
+	int valid;
+	double nominal;
+	double step;
+	double bestD;
+	int hop;
+	int radius;
+	int interp;
+	int buffer;
+	int origin;
+	int length;
+	unsigned gen;
+	float tgtL[kAlignHop];
+	float tgtR[kAlignHop];
+	int specOn;
+	double specTarget;
+	double specStep;
+	int specHop;
+	int specRadius;
+	int specInterp;
+	int specBuffer;
+	int specOrigin;
+	int specLength;
+	unsigned specGen;
+	SamplerAlignMemo()
+		: valid(0), nominal(0.0), step(0.0), bestD(0.0), hop(0), radius(0), interp(0),
+		buffer(0), origin(0), length(0), gen(0), specOn(0), specTarget(0.0), specStep(0.0),
+		specHop(0), specRadius(0), specInterp(0), specBuffer(0), specOrigin(0), specLength(0), specGen(0) {}
+};
+
 struct SamplerRender {
 	int engine;
 	float timeRate;
@@ -248,10 +290,12 @@ struct SamplerRender {
 	int interp;
 	int loopFade;
 	float sampleRate;
+	// Null when the caller has a single voice. The module sets this to its memo.
+	SamplerAlignMemo* alignMemo;
 	SamplerRender()
 		: engine(0), timeRate(1.f), pitchRatio(1.f), blur(0.f), grainSize(0.f), grainDensity(0.f),
 		grainPosition(0.f), grainSpray(0.f), grainScan(1.f), grainShape(0.f), grainDetune(0.f),
-		grainSpread(0.f), holdPhase(0), interp(0), loopFade(0), sampleRate(48000.f) {}
+		grainSpread(0.f), holdPhase(0), interp(0), loopFade(0), sampleRate(48000.f), alignMemo(0) {}
 };
 
 // XFX Wave uses the pitch-input channel count, and 1 when that input is empty.

@@ -400,6 +400,7 @@ struct XFXSamplerModule : Module {
 	int zoneCount;
 	SamplerZone zones[kSamplerZones];
 	SamplerVoice voices[kSamplerVoices];
+	SamplerAlignMemo alignMemo;
 	SamplerStore store;
 	dsp::SchmittTrigger recGate;
 	dsp::SchmittTrigger playGate;
@@ -2943,6 +2944,7 @@ struct XFXSamplerModule : Module {
 			float musical = glidePitch[c];
 			float pitched = musical < 0.001f ? 0.001f : musical;
 			SamplerRender render;
+			render.alignMemo = &alignMemo;
 			render.engine = engine;
 			// OFF is tape: the read rate is Speed times the musical ratio, so
 			// pitch and time move together. RESAMPLE keeps Speed as time and
@@ -3575,6 +3577,9 @@ struct XFXSamplerSwitch : SvgSwitch {
 
 // Horizontal 3-position rocker for ENGINE. Click or drag picks a segment.
 // The right-click menu is the param quantity's OFF / RESAMPLE / GRANULAR list.
+// The art is 31.09 wide. The actuator stops are the same length as before, packed
+// with the vertical switches' end inset (1.24) and inter-position gap (0.58).
+// Hit splits are the centers of those gaps, so each stop owns the track around it.
 struct XFXSamplerEngineSwitch : SvgSwitch {
 	float localX = 0.f;
 	XFXSamplerEngineSwitch() {
@@ -3588,12 +3593,13 @@ struct XFXSamplerEngineSwitch : SvgSwitch {
 		if (!q)
 			return;
 		float w = box.size.x > 1.f ? box.size.x : 1.f;
-		float n = (x / w) * 3.f;
-		if (n < 0.f)
-			n = 0.f;
-		if (n > 2.999f)
-			n = 2.999f;
-		q->setValue(std::floor(n));
+		float u = x / w;
+		float n = 0.f;
+		if (u >= 20.41f / 31.09f)
+			n = 2.f;
+		else if (u >= 10.68f / 31.09f)
+			n = 1.f;
+		q->setValue(n);
 	}
 	void onButton(const event::Button& e) override {
 		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS) {
