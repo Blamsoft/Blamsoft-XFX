@@ -481,6 +481,10 @@ struct XFXSamplerModule : Module {
 	int insertAdded;
 	int trigLeft;
 	int requestDivide;
+	int requestMultiply;
+	// Instant divide or multiply rewrites this buffer itself. The generation
+	// bump must not restart the playhead; the loop clock stays where it was.
+	int bufferEdit;
 	int requestCrop;
 	struct HistSlot {
 		std::atomic<int> state;
@@ -539,6 +543,9 @@ struct XFXSamplerModule : Module {
 	int clockAvgPos;
 	double tempoSpb;
 	int tempoLive;
+	// Set when a saved clock period is restored. The first edge after load is
+	// only a phase reset; the interval since process() started is not a beat.
+	int syncPrime;
 	int syncBeat;
 	double syncFrac;
 	double fitMul;
@@ -703,9 +710,10 @@ struct XFXSamplerModule : Module {
 		((SamplerQuantity*)paramQuantities[LOOP_FADE])->kind = SamplerQuantity::POW50;
 		lin(LOOP_THRESHOLD, 0.5f, "Loop - Threshold", " dBFS", -60.f, 60.f);
 		lin(LOOP_MIX, 0.5f, "Loop - Mix", "%", 0.f, 100.f);
-		stepped(LOOP_QUANTIZE, 0.f, 2.f, 0.f, "Loop - Quantize");
-		stepped(LOOP_BARS, 0.f, 8.f, 0.f, "Loop - Bars");
-		stepped(LOOP_REC_MODE, 0.f, 2.f, 0.f, "Loop - Record Mode");
+		configSwitch(LOOP_QUANTIZE, 0.f, 2.f, 0.f, "Loop - Quantize", {"Off", "Beat", "Bar"});
+		configSwitch(LOOP_BARS, 0.f, 8.f, 0.f, "Loop - Bars", {"Off (1 bar)", "1 bar", "2 bars", "3 bars", "4 bars", "5 bars", "6 bars", "7 bars", "8 bars"});
+		paramQuantities[LOOP_BARS]->description = "How many bars a quantized recording waits. 0 waits one bar, the same as 1.";
+		configSwitch(LOOP_REC_MODE, 0.f, 2.f, 0.f, "Loop - Record Mode", {"New take", "Punch-in", "Dynamic"});
 
 		configParam(PLAY_SPEED, -2.f, 2.f, 1.f, "Play - Speed", "x");
 		paramQuantities[PLAY_SPEED]->description = "In OFF, Speed is varispeed: pitch and time change together. In RESAMPLE, Speed sets time only.";
@@ -756,8 +764,8 @@ struct XFXSamplerModule : Module {
 		configSwitch(FN_PLAY, 0.f, 1.f, 0.f, "Play", {"Off", "On"});
 		configSwitch(FN_ODUB, 0.f, 1.f, 0.f, "Overdub", {"Off", "On"});
 		paramQuantities[FN_ODUB]->description = "Mixes the input onto the loop you are hearing. Feedback is how much of the existing loop is kept. 100 percent stacks. 0 percent replaces. Record while a loop is playing captures a new take on the other slot instead.";
-		configSwitch(FN_MULT, 0.f, 1.f, 0.f, "Multiply", {"Off", "On"});
-		paramQuantities[FN_MULT]->description = "While this is on, each pass appends another copy of the loop mixed with the input. Press Multiply loop in the Playback menu again to stop. The audio already added stays.";
+		configSwitch(FN_MULT, 0.f, 1.f, 0.f, "Append", {"Off", "On"});
+		paramQuantities[FN_MULT]->description = "While this is on, each pass appends another copy of the loop mixed with the input. Turn Append off to stop. The audio already added stays. Multiply in the Playback menu repeats the buffer in place.";
 		configSwitch(FN_INS, 0.f, 1.f, 0.f, "Insert", {"Off", "On"});
 		configSwitch(FN_REV, 0.f, 1.f, 0.f, "Reverse", {"Off", "On"});
 		// Kept so later param ids do not move. The cell and the behavior are gone.
@@ -862,6 +870,8 @@ struct XFXSamplerModule : Module {
 		insertAdded = 0;
 		trigLeft = 0;
 		requestDivide = 0;
+		requestMultiply = 0;
+		bufferEdit = 0;
 		dynamicLive = 0;
 		silenceRun = 0;
 		lastSync = 0.f;
@@ -874,6 +884,7 @@ struct XFXSamplerModule : Module {
 		clockAvgPos = 0;
 		tempoSpb = 0.0;
 		tempoLive = 0;
+		syncPrime = 0;
 		syncBeat = 0;
 		syncFrac = 0.0;
 		fitMul = 1.0;
@@ -1327,6 +1338,8 @@ struct XFXSamplerModule : Module {
 		json_object_set_new(root, "rev", json_integer(params[FN_REV].getValue() > 0.5f ? 1 : 0));
 		json_object_set_new(root, "fitLength", json_integer(fitLength.load()));
 		json_object_set_new(root, "fitMode", json_integer(fitMode.load()));
+		if (tempoLive && tempoSpb > 1.0)
+			json_object_set_new(root, "syncSpb", json_real(tempoSpb));
 		return root;
 	}
 
@@ -1635,6 +1648,26 @@ struct XFXSamplerModule : Module {
 			fitMode.store(json_integer_value(fitM) ? 1 : 0);
 		else
 			fitMode.store(0);
+		json_t* spbJ = json_object_get(root, "syncSpb");
+		if (spbJ) {
+			double spb = json_number_value(spbJ);
+			if (spb > 1.0 && spb < 192000.0 * 2.0) {
+				tempoSpb = spb;
+				tempoLive = 1;
+				int period = (int)(spb + 0.5);
+				if (period < 2)
+					period = 2;
+				clockPeriod = period - 1;
+				for (int i = 0; i < 4; i++)
+					clockAvg[i] = period;
+				clockAvgN = 4;
+				clockAvgPos = 0;
+				clockTimer = 0;
+				fitAvgSeen = -1.0;
+				fitMul = 1.0;
+				syncPrime = 1;
+			}
+		}
 		disarmRecording();
 		json_t* rev = json_object_get(root, "rev");
 		if (rev)
@@ -1764,37 +1797,119 @@ struct XFXSamplerModule : Module {
 			saveThread.join();
 	}
 
-	void divideLoop() {
+	void divideLoop(int denom) {
 		int buffer = store.active;
 		int len = store.length(buffer);
 		requestDivide = 0;
-		if (len < 4)
+		if (denom < 2)
+			denom = 2;
+		if (denom > 4)
+			denom = 4;
+		if (len < denom * 2)
 			return;
+		int part = len / denom;
+		if (part < 2)
+			return;
+		bufferEdit = 1;
 		armSeam(32);
 		int slot = historyOpen(buffer, kHistDivide, "XFX Sampler divide");
-		int half = len / 2;
 		int head = (int)loopClock;
 		if (head < 0)
 			head = 0;
 		if (head >= len)
 			head = len - 1;
+		int slice = head / part;
+		if (slice >= denom)
+			slice = denom - 1;
+		int start = slice * part;
 		baseLen = 0;
 		if (slot >= 0) {
-			hist[slot].cropKeep = half;
+			hist[slot].cropKeep = part;
 			hist[slot].cropFade = 0;
-			hist[slot].cropStart = head >= half ? half : 0;
+			hist[slot].cropStart = start;
 			hist[slot].oldFrames = len;
 		}
-		if (head >= half) {
-			store.setOrigin(buffer, store.origin[buffer] + half);
-			loopClock = (double)(head - half);
+		if (start > 0) {
+			store.setOrigin(buffer, store.origin[buffer] + start);
+			loopClock = (double)(head - start);
 			if (loopClock < 0.0)
 				loopClock = 0.0;
 		}
-		store.setLength(buffer, half);
-		scaleBeats(buffer, len, half);
+		store.setLength(buffer, part);
+		scaleBeats(buffer, len, part);
 		if (slot >= 0)
 			historyClose(slot);
+	}
+
+	// Repeat the current buffer in place. The original prefix is left untouched
+	// so undo only has to drop the added frames. Each new copy starts with a
+	// short crossfade from the sample that ended the previous copy.
+	void multiplyLoop(int times) {
+		int buffer = store.active;
+		int len = store.length(buffer);
+		requestMultiply = 0;
+		if (times < 2)
+			times = 2;
+		if (times > 4)
+			times = 4;
+		if (len < 2)
+			return;
+		float rate = sampleRateHeld > 0 ? (float)sampleRateHeld : 48000.f;
+		int cap = recordCap(rate);
+		while (times > 1 && (long long)len * (long long)times > (long long)cap)
+			times--;
+		if (times < 2)
+			return;
+		bufferEdit = 1;
+		int fade = (int)(0.008f * rate + 0.5f);
+		if (fade < 8)
+			fade = 8;
+		if (fade > len / 4)
+			fade = len / 4;
+		if (fade < 1)
+			fade = 1;
+		armSeam(32);
+		int slot = historyOpen(buffer, kHistMultiply, "XFX Sampler multiply");
+		std::vector<float> left((size_t)len);
+		std::vector<float> right((size_t)len);
+		for (int i = 0; i < len; i++)
+			store.read(buffer, i, left[(size_t)i], right[(size_t)i]);
+		for (int copy = 1; copy < times; copy++) {
+			int boundary = copy * len;
+			for (int i = 0; i < len; i++) {
+				float l = left[(size_t)i];
+				float r = right[(size_t)i];
+				if (i < fade) {
+					float u = (float)i / (float)fade;
+					float wTail = std::sqrt(1.f - u);
+					float wHead = std::sqrt(u);
+					float norm = wTail + wHead;
+					int tail = len - 1 - i;
+					if (tail < 0)
+						tail = 0;
+					l = (left[(size_t)tail] * wTail + left[(size_t)i] * wHead) / norm;
+					r = (right[(size_t)tail] * wTail + right[(size_t)i] * wHead) / norm;
+				}
+				store.write(buffer, boundary + i, l, r);
+			}
+		}
+		store.setLength(buffer, len * times);
+		scaleBeats(buffer, len, len * times);
+		if (slot >= 0)
+			historyClose(slot);
+	}
+
+	void finishRecording() {
+		recLatched = 0;
+		recArm = 0;
+		recClosing = 0;
+		recOn = 0;
+		setLatch(FN_REC, 0.f);
+		commitRecordedBeats(false);
+		if (recHist >= 0) {
+			historyClose(recHist);
+			recHist = -1;
+		}
 	}
 
 	void finishInsert() {
@@ -2089,7 +2204,13 @@ struct XFXSamplerModule : Module {
 		if (clockEdge) {
 			int minPeriod = (int)(0.015f * args.sampleRate);
 			int maxPeriod = (int)(2.f * args.sampleRate);
-			if (clockTimer >= minPeriod && clockTimer <= maxPeriod) {
+			// A restored period is already the tempo. The time since this
+			// process() started is not a beat, so the first edge only resets
+			// the timer. The next edge is a full interval.
+			if (syncPrime) {
+				syncPrime = 0;
+			}
+			else if (clockTimer >= minPeriod && clockTimer <= maxPeriod) {
 				clockPeriod = clockTimer;
 				// The edge sample is not counted in clockTimer, so a beat is one sample longer.
 				int spb = clockTimer + 1;
@@ -2331,6 +2452,14 @@ struct XFXSamplerModule : Module {
 			punchOutLeft--;
 		}
 
+		// A new take, a dynamic take, and a take recorded onto the other slot
+		// all grow the buffer. Punch-in writes inside the loop, so a loop that
+		// is already at the cap stays armed. Hitting the cap ends the growing
+		// take and turns REC off instead of leaving the button lit.
+		bool growing = recAway || mode != 1;
+		if (wantRec && recBuffer >= 0 && growing && store.length(recBuffer) >= cap)
+			finishRecording();
+
 		bool odub = params[FN_ODUB].getValue() > 0.5f;
 		if (odub && !odubOn)
 			odubArm = 1;
@@ -2386,7 +2515,7 @@ struct XFXSamplerModule : Module {
 		if (mult && !multOn && len >= 2) {
 			if (multHist >= 0)
 				historyAbort(multHist);
-			multHist = historyOpen(store.active, kHistMultiply, "XFX Sampler multiply");
+			multHist = historyOpen(store.active, kHistMultiply, "XFX Sampler append");
 			baseLen = len;
 			multPos = len;
 			armSeam(32);
@@ -2442,7 +2571,9 @@ struct XFXSamplerModule : Module {
 		insOn = ins ? 1 : 0;
 
 		if (requestDivide)
-			divideLoop();
+			divideLoop(requestDivide);
+		if (requestMultiply)
+			multiplyLoop(requestMultiply);
 
 		for (int i = 0; i < kCvCount; i++) {
 			int target = cvAssign[i];
@@ -2454,7 +2585,7 @@ struct XFXSamplerModule : Module {
 			if (!edge)
 				continue;
 			if (target == kTargetDivide)
-				requestDivide = 1;
+				requestDivide = 2;
 			else if (target >= FN_REC && target <= FN_SWAP && target != FN_UNDO) {
 				if (target == FN_SWAP)
 					params[target].setValue(1.f);
@@ -2463,7 +2594,9 @@ struct XFXSamplerModule : Module {
 			}
 		}
 		if (requestDivide)
-			divideLoop();
+			divideLoop(requestDivide);
+		if (requestMultiply)
+			multiplyLoop(requestMultiply);
 
 		int play = params[FN_PLAY].getValue() > 0.5f ? 1 : 0;
 		bool playStarted = play && !playOn;
@@ -2693,10 +2826,11 @@ struct XFXSamplerModule : Module {
 			// Overdub, multiply, and punch-in write the buffer they are playing.
 			// That bumps the edit counter. It is not a new take, so the playhead
 			// stays where it is. A load or a clear still restarts.
-			bool selfEdit = odubLive || multOn || (wantRec && !recAway);
+			bool selfEdit = odubLive || multOn || (wantRec && !recAway) || bufferEdit;
 			if (!selfEdit)
 				armSeek = 1;
 		}
+		bufferEdit = 0;
 		float blur = params[GRAIN_BLUR].getValue() + cvOffset(GRAIN_BLUR, 1.f);
 		if (blur < 0.f)
 			blur = 0.f;
@@ -3738,9 +3872,9 @@ struct XFXSamplerEngineSwitch : SvgSwitch {
 };
 
 static const char* kTabTips[] = {
-	"Play",
-	"Loop",
-	"Grain"
+	"Play tab. Shows the Play knobs of this sampler. The same module, not a separate mode.",
+	"Loop tab. Shows the Loop knobs of this sampler. The same module, not a separate mode.",
+	"Grain tab. Shows the Grain knobs of this sampler. The same module, not a separate mode."
 };
 
 struct SamplerTabButton : Widget {
@@ -4342,11 +4476,20 @@ struct XFXSamplerWidget : ModuleWidget {
 			}));
 		}
 		menu->addChild(createSubmenuItem("Playback", "", [=](Menu* sub) {
-			sub->addChild(createMenuItem("Multiply loop", m->params[XFXSamplerModule::FN_MULT].getValue() > 0.5f ? "✓" : "", [=]() {
+			sub->addChild(createMenuItem("Append", m->params[XFXSamplerModule::FN_MULT].getValue() > 0.5f ? "✓" : "", [=]() {
 				float v = m->params[XFXSamplerModule::FN_MULT].getValue() > 0.5f ? 0.f : 1.f;
 				m->params[XFXSamplerModule::FN_MULT].setValue(v);
 			}));
-			sub->addChild(createMenuItem("Divide", "", [=]() { m->requestDivide = 1; }));
+			sub->addChild(createSubmenuItem("Multiply", "2x", [=](Menu* ratio) {
+				ratio->addChild(createMenuItem("2x", "", [=]() { m->requestMultiply = 2; }));
+				ratio->addChild(createMenuItem("3x", "", [=]() { m->requestMultiply = 3; }));
+				ratio->addChild(createMenuItem("4x", "", [=]() { m->requestMultiply = 4; }));
+			}));
+			sub->addChild(createSubmenuItem("Divide", "1/2", [=](Menu* ratio) {
+				ratio->addChild(createMenuItem("1/2", "", [=]() { m->requestDivide = 2; }));
+				ratio->addChild(createMenuItem("1/3", "", [=]() { m->requestDivide = 3; }));
+				ratio->addChild(createMenuItem("1/4", "", [=]() { m->requestDivide = 4; }));
+			}));
 			auto nudge = [=](int id, int delta, int lo, int hi) {
 				int v = (int)(m->params[id].getValue() + 0.5f) + delta;
 				if (v < lo)
@@ -6148,7 +6291,7 @@ int samplerCheckAll(const char* pluginDir) {
 		SamplerEditAction* multAct = edit->takeParked();
 		int multBytes = multAct ? multAct->pcmBytes() : 0;
 		std::printf("multiply history stores %d bytes of 16-bit PCM\n", multBytes);
-		fails += samplerFail(multAct && multAct->name == "XFX Sampler multiply", "multiply pushes one history action");
+		fails += samplerFail(multAct && multAct->name == "XFX Sampler append", "append pushes one history action");
 		fails += samplerFail(multBytes == 3 * 4, "multiply stores only the appended frames");
 		if (multAct) {
 			multAct->applyTo(edit, true);
@@ -10253,6 +10396,159 @@ int samplerCheckAll(const char* pluginDir) {
 				runFit(8, engine, fitMode, 2, 8, 0.f, 1.f, 8 * spacing * 2, 8, 0);
 			}
 		}
+	}
+	{
+		XFXSamplerModule* src = new XFXSamplerModule;
+		src->tempoLive = 1;
+		src->tempoSpb = 300.0;
+		src->fitLength.store(4);
+		json_t* saved = src->dataToJson();
+		delete src;
+		XFXSamplerModule* held = new XFXSamplerModule;
+		held->dataFromJson(saved);
+		json_decref(saved);
+		for (int i = 0; i < 2400; i++)
+			held->store.write(0, i, 0.f, 0.f);
+		held->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		held->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+		held->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		held->inputs[XFXSamplerModule::SYNC_INPUT].channels = 1;
+		held->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage(0.f, 0);
+		held->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		fails += samplerFail(held->syncPrime == 1 && held->tempoLive == 1, "a saved sync interval is live before the next clock");
+		for (int i = 0; i < 1000; i++)
+			held->process(pargs);
+		fails += samplerFail(held->loopClock > 1800.0 && held->loopClock < 2200.0, "a loaded loop follows the saved sync interval before a new one is measured");
+		fails += samplerFail(std::fabs(held->tempoSpb - 300.0) < 1.0, "the saved sync interval is unchanged while the clock is low");
+		held->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage(10.f, 0);
+		held->process(pargs);
+		fails += samplerFail(held->syncPrime == 0, "the first clock after load clears the restored-interval guard");
+		fails += samplerFail(std::fabs(held->tempoSpb - 300.0) < 1.0, "the first clock after load does not replace the saved interval");
+		delete held;
+
+		XFXSamplerModule* fresh = new XFXSamplerModule;
+		fresh->inputs[XFXSamplerModule::SYNC_INPUT].channels = 1;
+		fresh->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		for (int i = 0; i < 1000; i++) {
+			fresh->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage(i == 0 || i == 999 ? 10.f : 0.f, 0);
+			fresh->process(pargs);
+		}
+		fails += samplerFail(fresh->tempoLive == 1 && std::fabs(fresh->tempoSpb - 999.0) < 2.0, "a fresh clock still measures its first full interval");
+		delete fresh;
+	}
+	{
+		XFXSamplerModule* names = new XFXSamplerModule;
+		auto label = [&](int id, float value) {
+			rack::SwitchQuantity* q = dynamic_cast<rack::SwitchQuantity*>(names->paramQuantities[id]);
+			if (!q)
+				return std::string();
+			int index = (int)(value + 0.5f);
+			if (index < 0 || index >= (int)q->labels.size())
+				return std::string();
+			return q->labels[(size_t)index];
+		};
+		fails += samplerFail(label(XFXSamplerModule::LOOP_REC_MODE, 0.f) == "New take", "record mode 0 reads New take");
+		fails += samplerFail(label(XFXSamplerModule::LOOP_REC_MODE, 1.f) == "Punch-in", "record mode 1 reads Punch-in");
+		fails += samplerFail(label(XFXSamplerModule::LOOP_REC_MODE, 2.f) == "Dynamic", "record mode 2 reads Dynamic");
+		fails += samplerFail(label(XFXSamplerModule::LOOP_QUANTIZE, 0.f) == "Off", "quantize 0 reads Off");
+		fails += samplerFail(label(XFXSamplerModule::LOOP_QUANTIZE, 1.f) == "Beat", "quantize 1 reads Beat");
+		fails += samplerFail(label(XFXSamplerModule::LOOP_QUANTIZE, 2.f) == "Bar", "quantize 2 reads Bar");
+		fails += samplerFail(label(XFXSamplerModule::LOOP_BARS, 0.f) == "Off (1 bar)", "bars 0 reads Off (1 bar)");
+		fails += samplerFail(label(XFXSamplerModule::LOOP_BARS, 1.f) == "1 bar", "bars 1 reads 1 bar");
+		fails += samplerFail(label(XFXSamplerModule::LOOP_BARS, 2.f) == "2 bars", "bars 2 reads 2 bars");
+		fails += samplerFail(std::strstr(kTabTips[0], "not a separate mode") != NULL, "play tab tooltip says it is a view");
+		fails += samplerFail(std::strstr(kTabTips[1], "not a separate mode") != NULL, "loop tab tooltip says it is a view");
+		fails += samplerFail(std::strstr(kTabTips[2], "not a separate mode") != NULL, "grain tab tooltip says it is a view");
+		delete names;
+	}
+	{
+		float savedRate = pargs.sampleRate;
+		pargs.sampleRate = 80.f;
+		XFXSamplerModule* cap = new XFXSamplerModule;
+		cap->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+		cap->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(1.f, 0);
+		cap->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		cap->params[XFXSamplerModule::FN_REC].setValue(1.f);
+		int limit = cap->recordCap(pargs.sampleRate);
+		for (int i = 0; i < limit + 50; i++)
+			cap->process(pargs);
+		fails += samplerFail(cap->store.length(cap->store.active) == limit, "recording stops at the 120 second cap");
+		fails += samplerFail(cap->params[XFXSamplerModule::FN_REC].getValue() < 0.5f, "recording turns REC off at the cap");
+		fails += samplerFail(cap->recLatched == 0, "recording is not left armed at the cap");
+		delete cap;
+		pargs.sampleRate = savedRate;
+	}
+	{
+		XFXSamplerModule* rep = new XFXSamplerModule;
+		rep->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		rep->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		rep->sampleRateHeld = 48000;
+		for (int i = 0; i < 100; i++)
+			rep->store.write(0, i, 0.01f * (float)(i + 1), 0.f);
+		rep->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		rep->process(pargs);
+		rep->loopClock = 10.0;
+		rep->requestMultiply = 2;
+		rep->process(pargs);
+		float s0 = 0.f, s99 = 0.f, s100 = 0.f, sr = 0.f;
+		rep->store.read(0, 0, s0, sr);
+		rep->store.read(0, 99, s99, sr);
+		rep->store.read(0, 100, s100, sr);
+		fails += samplerFail(rep->store.length(0) == 200, "multiply 2x doubles the buffer");
+		fails += samplerFail(std::fabs(s0 - 0.01f) < 1e-4f && std::fabs(s99 - 1.f) < 1e-4f, "multiply leaves the original buffer untouched");
+		fails += samplerFail(std::fabs(s100 - 1.f) < 1e-3f, "multiply crossfades the join from the previous sample");
+		fails += samplerFail(std::fabs(rep->loopClock - 11.0) < 0.6, "multiply keeps the playhead in the first copy");
+		rep->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
+		rep->process(pargs);
+		rep->drainHistory();
+		SamplerEditAction* multAct = rep->takeParked();
+		fails += samplerFail(multAct && multAct->name == "XFX Sampler multiply", "instant multiply pushes one history action");
+		if (multAct) {
+			multAct->applyTo(rep, true);
+			rep->process(pargs);
+			fails += samplerFail(rep->store.length(0) == 100, "undo of multiply drops the repeated copy");
+			multAct->applyTo(rep, false);
+			rep->process(pargs);
+			fails += samplerFail(rep->store.length(0) == 200, "redo of multiply repeats the copy again");
+			delete multAct;
+		}
+		rep->store.setLength(0, 0);
+		for (int i = 0; i < 40; i++)
+			rep->store.write(0, i, 0.2f, 0.f);
+		rep->sampleRateHeld = 1;
+		rep->multiplyLoop(4);
+		rep->sampleRateHeld = 48000;
+		fails += samplerFail(rep->store.length(0) == 120, "multiply stops at the largest ratio inside the 120 second cap");
+		rep->store.setLength(0, 0);
+		for (int i = 0; i < 90; i++)
+			rep->store.write(0, i, 0.01f * (float)(i + 1), 0.f);
+		rep->sampleRateHeld = 48000;
+		rep->loopClock = 0.0;
+		rep->requestDivide = 3;
+		rep->process(pargs);
+		fails += samplerFail(rep->store.length(0) == 30, "divide 1/3 keeps a third");
+		rep->store.setLength(0, 0);
+		for (int i = 0; i < 80; i++)
+			rep->store.write(0, i, 0.01f * (float)(i + 1), 0.f);
+		rep->loopClock = 50.0;
+		rep->drainHistory();
+		while (SamplerEditAction* extra = rep->takeParked())
+			delete extra;
+		rep->requestDivide = 4;
+		rep->process(pargs);
+		float kept = 0.f;
+		rep->store.read(0, 0, kept, sr);
+		fails += samplerFail(rep->store.length(0) == 20 && std::fabs(kept - 0.41f) < 1e-3f, "divide 1/4 keeps the quarter under the playhead");
+		fails += samplerFail(std::fabs(rep->loopClock - 10.0) < 0.6, "divide keeps the playhead inside the kept quarter");
+		rep->drainHistory();
+		SamplerEditAction* divAct = rep->takeParked();
+		if (divAct) {
+			divAct->applyTo(rep, true);
+			rep->process(pargs);
+			fails += samplerFail(rep->store.length(0) == 80, "undo of divide 1/4 restores the buffer");
+			delete divAct;
+		}
+		delete rep;
 	}
 	releaseSamplerWidget(live);
 	delete preview;
