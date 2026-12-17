@@ -1503,6 +1503,14 @@ int main() {
 	}
 	test_play_pos_wrap();
 	test_sampler_zones();
+#ifdef SAMPLER_SELF_TEST
+	{
+		int bad = samplerAlignSelfTest();
+		std::printf("sampler align self-test mismatches %d\n", bad);
+		if (bad != 0)
+			fail("resample alignment search disagreed with the scalar search");
+	}
+#endif
 	test_spread_dc();
 	test_chorus_spread_level();
 	test_chorus_cubic();

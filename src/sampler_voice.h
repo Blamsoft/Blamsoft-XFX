@@ -14,7 +14,11 @@ static const int kSamplerZones = 16;
 static const int kSamplerGrains = 16;
 static const int kStretchFrame = 2048;
 static const int kStretchHop = 1024;
-static const int kBlurSize = 512;
+	static const int kBlurSize = 512;
+// One grain-alignment window, copied once per search. Large enough for the
+// profiled pitch range; a wider window falls back to the scalar search.
+static const int kAlignScratch = 16384;
+static const int kAlignHop = kStretchFrame / 2;
 static const int kTargetRedo = 64;
 static const int kTargetDivide = 65;
 static const int kTargetPhasor = 66;
@@ -97,6 +101,40 @@ struct SamplerVoice {
 	int ratioRoot;
 	float cachedRatio;
 	float noteVel;
+	// Speculative alignment of the next RESAMPLE grain. Scratch and weights
+	// are filled once per search. Nothing here is allocated in process().
+	int alignOn;
+	int alignReady;
+	double alignTarget;
+	double alignWalk;
+	double alignRate;
+	double alignStep;
+	int alignHop;
+	int alignRadius;
+	int alignInterp;
+	int alignBuffer;
+	int alignOrigin;
+	int alignLength;
+	unsigned alignGen;
+	double alignBest;
+	double alignBestD;
+	double alignETgt;
+	int alignPass;
+	int alignCursor;
+	int alignD0;
+	int alignD1;
+	int alignStepD;
+	int alignStride;
+	int alignWin0;
+	int alignWinN;
+	int alignLinear;
+	int alignBase[kAlignHop];
+	float alignW0[kAlignHop];
+	float alignW1[kAlignHop];
+	float alignW2[kAlignHop];
+	float alignW3[kAlignHop];
+	float alignScratchL[kAlignScratch];
+	float alignScratchR[kAlignScratch];
 	SamplerVoice() : phase(0.0), zone(-1), level(1.f), analysis(0.0), stretchAge(0), rng(1), grainTimer(0), blurFill(0), blurHop(0) {
 		reset();
 	}
@@ -142,6 +180,31 @@ struct SamplerVoice {
 		ratioRoot = -999;
 		cachedRatio = 1.f;
 		noteVel = 10.f;
+		alignOn = 0;
+		alignReady = 0;
+		alignTarget = 0.0;
+		alignWalk = 0.0;
+		alignRate = 0.0;
+		alignStep = 0.0;
+		alignHop = 0;
+		alignRadius = 0;
+		alignInterp = 0;
+		alignBuffer = 0;
+		alignOrigin = 0;
+		alignLength = 0;
+		alignGen = 0;
+		alignBest = -1e300;
+		alignBestD = 0.0;
+		alignETgt = 0.0;
+		alignPass = 0;
+		alignCursor = 0;
+		alignD0 = 0;
+		alignD1 = 0;
+		alignStepD = 1;
+		alignStride = 1;
+		alignWin0 = 0;
+		alignWinN = 0;
+		alignLinear = 1;
 		if (rng == 0)
 			rng = 1;
 		for (int i = 0; i < kStretchFrame; i++) {
@@ -248,3 +311,8 @@ void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse, int grainPha
 // One voice. Engine 0 is tape, 1 is RESAMPLE (time-stretch), 2 is grain.
 // BLUR is applied after the engine and is a straight copy when the amount is 0.
 void samplerVoiceRender(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR);
+
+#ifdef SAMPLER_SELF_TEST
+// 300 random RESAMPLE searches. Returns the number of offsets that disagreed.
+int samplerAlignSelfTest();
+#endif

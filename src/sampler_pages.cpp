@@ -345,42 +345,6 @@ void SamplerStore::clear(int buffer) {
 	envReset(buffer);
 }
 
-int SamplerStore::physical(int buffer, int logical) const {
-	const SamplerInsert& map = insertMap[buffer];
-	if (map.on) {
-		if (logical < map.head)
-			return map.base + logical;
-		if (logical < map.head + map.added)
-			return map.src + (logical - map.head);
-		return map.base + map.head + (logical - map.head - map.added);
-	}
-	return origin[buffer] + logical;
-}
-
-void SamplerStore::readPhysical(const SamplerTable& table, int frame, float& l, float& r) const {
-	l = 0.f;
-	r = 0.f;
-	if (frame < 0)
-		return;
-	int pageIndex = frame / kPageFrames;
-	int offset = frame - pageIndex * kPageFrames;
-	if (pageIndex < 0 || pageIndex >= kMaxPages)
-		return;
-	SamplerPage* page = table.pages[pageIndex];
-	if (!page)
-		return;
-	l = page->left[offset];
-	r = page->right[offset];
-}
-
-void SamplerStore::read(int buffer, int frame, float& l, float& r) const {
-	l = 0.f;
-	r = 0.f;
-	if (buffer < 0 || buffer > 1 || frame < 0 || frame >= buf[buffer].frames)
-		return;
-	readPhysical(buf[buffer], physical(buffer, frame), l, r);
-}
-
 bool SamplerStore::write(int buffer, int frame, float l, float r) {
 	if (buffer < 0 || buffer > 1 || frame < 0)
 		return false;

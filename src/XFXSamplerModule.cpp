@@ -544,6 +544,9 @@ struct XFXSamplerModule : Module {
 	int recClosing;
 	int recLatched;
 	int sampleRateHeld;
+	float inGain;
+	float inGainKnob;
+	int inGainValid;
 	float preL[960];
 	float preR[960];
 	int prePos;
@@ -873,6 +876,9 @@ struct XFXSamplerModule : Module {
 		recClosing = 0;
 		recLatched = 0;
 		sampleRateHeld = 48000;
+		inGain = 1.f;
+		inGainKnob = 0.f;
+		inGainValid = 0;
 		store.active = 0;
 		prePos = 0;
 		for (int c = 0; c < kSamplerVoices; c++) {
@@ -2024,8 +2030,13 @@ struct XFXSamplerModule : Module {
 			R = 0.f;
 		float dryL = L;
 		float dryR = R;
-		float inDb = -60.f + 72.f * params[LOOP_INPUT].getValue();
-		float inGain = std::pow(10.f, inDb / 20.f);
+		float inKnob = params[LOOP_INPUT].getValue();
+		if (!inGainValid || inKnob != inGainKnob) {
+			inGainKnob = inKnob;
+			float inDb = -60.f + 72.f * inKnob;
+			inGain = std::pow(10.f, inDb / 20.f);
+			inGainValid = 1;
+		}
 		L *= 0.2f * inGain;
 		R *= 0.2f * inGain;
 

@@ -6,6 +6,48 @@
 
 static const float kPi = 3.14159265358979323846f;
 
+// Hann, overlap-add, and FFT twiddles. The twiddles are the same running
+// product the radix loop used to form, stored once.
+struct SamplerTrig {
+	float hann[kBlurSize];
+	float ola1024[1024];
+	float ola2048[2048];
+	float reNeg[9][256];
+	float imNeg[9][256];
+	float rePos[9][256];
+	float imPos[9][256];
+	SamplerTrig() {
+		for (int i = 0; i < kBlurSize; i++)
+			hann[i] = 0.5f - 0.5f * cosf(2.f * kPi * (float)i / (float)(kBlurSize - 1));
+		for (int i = 0; i < 1024; i++)
+			ola1024[i] = 0.5f - 0.5f * cosf(2.f * kPi * (float)i / 1024.f);
+		for (int i = 0; i < 2048; i++)
+			ola2048[i] = 0.5f - 0.5f * cosf(2.f * kPi * (float)i / 2048.f);
+		for (int sign = -1; sign <= 1; sign += 2) {
+			int stage = 0;
+			for (int len = 2; len <= kBlurSize; len <<= 1, stage++) {
+				float ang = (float)sign * 2.f * kPi / (float)len;
+				float wRe = cosf(ang);
+				float wIm = sinf(ang);
+				float curRe = 1.f;
+				float curIm = 0.f;
+				int half = len >> 1;
+				float* re = sign < 0 ? reNeg[stage] : rePos[stage];
+				float* im = sign < 0 ? imNeg[stage] : imPos[stage];
+				for (int k = 0; k < half; k++) {
+					re[k] = curRe;
+					im[k] = curIm;
+					float nextRe = curRe * wRe - curIm * wIm;
+					curIm = curRe * wIm + curIm * wRe;
+					curRe = nextRe;
+				}
+			}
+		}
+	}
+};
+
+static const SamplerTrig kTrig;
+
 static uint32_t xorshift32(uint32_t& state) {
 	uint32_t x = state;
 	x ^= x << 13;
@@ -21,7 +63,7 @@ static float unitRand(uint32_t& state) {
 	return (xorshift32(state) & 0xffff) / 65535.f;
 }
 
-static void readAt(SamplerStore& store, int buffer, int origin, int length, int index, float& l, float& r) {
+static inline void readAt(SamplerStore& store, int buffer, int origin, int length, int index, float& l, float& r) {
 	while (index < 0)
 		index += length;
 	while (index >= length)
@@ -29,7 +71,7 @@ static void readAt(SamplerStore& store, int buffer, int origin, int length, int 
 	store.read(buffer, origin + index, l, r);
 }
 
-static void readWrapped(SamplerStore& store, int buffer, int origin, int length, double pos, int interp, float& l, float& r);
+static inline void readWrapped(SamplerStore& store, int buffer, int origin, int length, double pos, int interp, float& l, float& r);
 
 static void readAbs(SamplerStore& store, int buffer, double frame, float& l, float& r) {
 	int total = store.length(buffer);
@@ -322,7 +364,7 @@ static void readLoop(SamplerVoice& voice, SamplerStore& store, int buffer, int o
 	readWrapped(store, buffer, origin, length, local, interp, l, r);
 }
 
-static void readWrapped(SamplerStore& store, int buffer, int origin, int length, double pos, int interp, float& l, float& r) {
+static inline void readWrapped(SamplerStore& store, int buffer, int origin, int length, double pos, int interp, float& l, float& r) {
 	if (length < 1) {
 		l = 0.f;
 		r = 0.f;
@@ -381,6 +423,8 @@ void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse, int grainPha
 	voice.blurDryE = 0.f;
 	voice.blurWetE = 0.f;
 	voice.played = 0.0;
+	voice.alignOn = 0;
+	voice.alignReady = 0;
 	voice.blurFill = 0;
 	voice.blurHop = 0;
 	voice.blurReady = 0;
@@ -447,6 +491,10 @@ static void renderTape(SamplerVoice& voice, SamplerStore& store, int buffer, int
 // Periodic Hann over `frame` samples. With a hop of half that length,
 // hann(i) + hann(i + hop) is exactly 1.
 static float olaHann(int i, int frame) {
+	if (frame == 1024 && (unsigned)i < 1024u)
+		return kTrig.ola1024[i];
+	if (frame == 2048 && (unsigned)i < 2048u)
+		return kTrig.ola2048[i];
 	return 0.5f - 0.5f * cosf(2.f * kPi * (float)i / (float)frame);
 }
 
@@ -463,10 +511,478 @@ static int stretchFrameFor(float pitch) {
 // the nominal hop, and the overlap-add is the signal a tape read would
 // produce. The first hop of a note has nothing to overlap, so it plays the
 // slice start at full level.
+static int floorToInt(double x) {
+	int i = (int)x;
+	if ((double)i > x)
+		i--;
+	return i;
+}
+
+static float4x32 splat4(float x) {
+	float4x32 v = {x, x, x, x};
+	return v;
+}
+
+static void lane4(float4x32 v, float* o) {
+	o[0] = v[0];
+	o[1] = v[1];
+	o[2] = v[2];
+	o[3] = v[3];
+}
+
+static void considerAlign(double ncc, int d, double& best, double& bestD) {
+	bool closer = ncc >= best && fabs((double)d) < fabs(bestD);
+	if (ncc > best || closer) {
+		best = ncc;
+		bestD = (double)d;
+	}
+}
+
+static int alignRadiusOf(float pitch, float sampleRate) {
+	float host = sampleRate > 1000.f ? sampleRate : 48000.f;
+	int tenMs = (int)(0.010f * host + 0.5f);
+	if (tenMs < 64)
+		tenMs = 64;
+	int radius = (int)((float)tenMs / pitch + 0.5f);
+	if (radius < tenMs)
+		radius = tenMs;
+	if (radius > 4096)
+		radius = 4096;
+	return radius;
+}
+
+static double targetEnergy(const float* tgtL, const float* tgtR, int hop) {
+	double e = 0.0;
+	for (int k = 0; k < hop; k++)
+		e += (double)tgtL[k] * tgtL[k] + (double)tgtR[k] * tgtR[k];
+	return e;
+}
+
+// Original search, kept for windows that do not fit the scratch and for the test.
+static void alignScalar(SamplerStore& store, int buffer, int origin, int length, const float* tgtL, const float* tgtR, double nominal, double step, int hop, int radius, int interp, double& best, double& bestD) {
+	best = -1e300;
+	bestD = 0.0;
+	int stride = radius > 512 ? 4 : 1;
+	for (int pass = 0; pass < 2; pass++) {
+		int d0 = pass == 0 ? -radius : (int)bestD - stride;
+		int d1 = pass == 0 ? radius : (int)bestD + stride;
+		int stepD = pass == 0 ? stride : 1;
+		if (d0 < -radius)
+			d0 = -radius;
+		if (d1 > radius)
+			d1 = radius;
+		for (int d = d0; d <= d1; d += stepD) {
+			double corr = 0.0;
+			double eCand = 0.0;
+			double eTgt = 0.0;
+			double at = nominal + (double)d;
+			for (int k = 0; k < hop; k++) {
+				float sl, sr;
+				readWrapped(store, buffer, origin, length, at + (double)k * step, interp, sl, sr);
+				float tl = tgtL[k];
+				float tr = tgtR[k];
+				corr += (double)sl * tl + (double)sr * tr;
+				eCand += (double)sl * sl + (double)sr * sr;
+				eTgt += (double)tl * tl + (double)tr * tr;
+			}
+			double ncc = corr / sqrt(eCand * eTgt + 1e-20);
+			considerAlign(ncc, d, best, bestD);
+		}
+	}
+}
+
+static int alignPrepare(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, double nominal, double step, int hop, int radius, int interp) {
+	if (hop < 1 || hop > kAlignHop || radius < 0 || length < 1)
+		return 0;
+	int linear = (interp == 0 || length < 4) ? 1 : 0;
+	double kSpan = (double)(hop - 1) * step;
+	double lo = nominal - (double)radius;
+	double hi = nominal + (double)radius;
+	if (kSpan >= 0.0)
+		hi += kSpan;
+	else
+		lo += kSpan;
+	int win0 = floorToInt(lo) - 2;
+	int win1 = floorToInt(hi) + 3;
+	int winN = win1 - win0 + 1;
+	if (winN < 8 || winN > kAlignScratch)
+		return 0;
+	for (int n = 0; n < winN; n++)
+		readAt(store, buffer, origin, length, win0 + n, voice.alignScratchL[n], voice.alignScratchR[n]);
+	for (int k = 0; k < hop; k++) {
+		double pos = nominal + (double)k * step;
+		int u = floorToInt(pos);
+		float t = (float)(pos - (double)u);
+		voice.alignBase[k] = u;
+		if (linear) {
+			voice.alignW0[k] = 0.f;
+			voice.alignW1[k] = 0.f;
+			voice.alignW2[k] = t;
+			voice.alignW3[k] = 0.f;
+		}
+		else {
+			float t2 = t * t;
+			float t3 = t2 * t;
+			voice.alignW0[k] = -0.5f * t3 + t2 - 0.5f * t;
+			voice.alignW1[k] = 1.5f * t3 - 2.5f * t2 + 1.f;
+			voice.alignW2[k] = -1.5f * t3 + 2.f * t2 + 0.5f * t;
+			voice.alignW3[k] = 0.5f * t3 - 0.5f * t2;
+		}
+	}
+	int iMin = 0x7fffffff;
+	int iMax = -0x7fffffff;
+	int pad = linear ? 0 : 1;
+	int extra = linear ? 1 : 2;
+	for (int k = 0; k < hop; k++) {
+		int i = voice.alignBase[k] - radius - win0 - pad;
+		int j = voice.alignBase[k] + radius - win0 + extra;
+		if (i < iMin)
+			iMin = i;
+		if (j > iMax)
+			iMax = j;
+	}
+	if (iMin < 0 || iMax >= winN)
+		return 0;
+	voice.alignWin0 = win0;
+	voice.alignWinN = winN;
+	voice.alignLinear = linear;
+	voice.alignHop = hop;
+	return 1;
+}
+
+#if defined(__GNUC__)
+__attribute__((optimize("O3"), noinline))
+#endif
+static void scoreOne(const SamplerVoice& voice, const float* tgtL, const float* tgtR, int d, double& best, double& bestD) {
+	double corr = 0.0;
+	double eCand = 0.0;
+	int hop = voice.alignHop;
+	int win0 = voice.alignWin0;
+	const float* L = voice.alignScratchL;
+	const float* R = voice.alignScratchR;
+	if (voice.alignLinear) {
+		for (int k = 0; k < hop; k++) {
+			int i = voice.alignBase[k] + d - win0;
+			float frac = voice.alignW2[k];
+			float l0 = L[i];
+			float l1 = L[i + 1];
+			float r0 = R[i];
+			float r1 = R[i + 1];
+			float sl = l0 + (l1 - l0) * frac;
+			float sr = r0 + (r1 - r0) * frac;
+			float tl = tgtL[k];
+			float tr = tgtR[k];
+			corr += (double)sl * tl + (double)sr * tr;
+			eCand += (double)sl * sl + (double)sr * sr;
+		}
+	}
+	else {
+		for (int k = 0; k < hop; k++) {
+			int i = voice.alignBase[k] + d - win0;
+			float h0 = voice.alignW0[k];
+			float h1 = voice.alignW1[k];
+			float h2 = voice.alignW2[k];
+			float h3 = voice.alignW3[k];
+			float sl = h0 * L[i - 1] + h1 * L[i] + h2 * L[i + 1] + h3 * L[i + 2];
+			float sr = h0 * R[i - 1] + h1 * R[i] + h2 * R[i + 1] + h3 * R[i + 2];
+			float tl = tgtL[k];
+			float tr = tgtR[k];
+			corr += (double)sl * tl + (double)sr * tr;
+			eCand += (double)sl * sl + (double)sr * sr;
+		}
+	}
+	double ncc = corr / sqrt(eCand * voice.alignETgt + 1e-20);
+	considerAlign(ncc, d, best, bestD);
+}
+
+#if defined(__GNUC__)
+__attribute__((optimize("O3"), noinline))
+#endif
+static void scoreFour(const SamplerVoice& voice, const float* tgtL, const float* tgtR, int d, int stepD, double& best, double& bestD) {
+	double corr[4] = {0.0, 0.0, 0.0, 0.0};
+	double eCand[4] = {0.0, 0.0, 0.0, 0.0};
+	int hop = voice.alignHop;
+	int win0 = voice.alignWin0;
+	const float* L = voice.alignScratchL;
+	const float* R = voice.alignScratchR;
+	int sd = stepD;
+	if (voice.alignLinear) {
+		for (int k = 0; k < hop; k++) {
+			int i = voice.alignBase[k] + d - win0;
+			float frac = voice.alignW2[k];
+			float4x32 l0 = {L[i], L[i + sd], L[i + 2 * sd], L[i + 3 * sd]};
+			float4x32 l1 = {L[i + 1], L[i + sd + 1], L[i + 2 * sd + 1], L[i + 3 * sd + 1]};
+			float4x32 r0 = {R[i], R[i + sd], R[i + 2 * sd], R[i + 3 * sd]};
+			float4x32 r1 = {R[i + 1], R[i + sd + 1], R[i + 2 * sd + 1], R[i + 3 * sd + 1]};
+			float4x32 fv = splat4(frac);
+			float4x32 dl = l1 - l0;
+			float4x32 dr = r1 - r0;
+			float4x32 sl = l0 + dl * fv;
+			float4x32 sr = r0 + dr * fv;
+			float sln[4], srn[4];
+			lane4(sl, sln);
+			lane4(sr, srn);
+			float tl = tgtL[k];
+			float tr = tgtR[k];
+			for (int lane = 0; lane < 4; lane++) {
+				corr[lane] += (double)sln[lane] * tl + (double)srn[lane] * tr;
+				eCand[lane] += (double)sln[lane] * sln[lane] + (double)srn[lane] * srn[lane];
+			}
+		}
+	}
+	else {
+		for (int k = 0; k < hop; k++) {
+			int i = voice.alignBase[k] + d - win0;
+			float4x32 h0 = splat4(voice.alignW0[k]);
+			float4x32 h1 = splat4(voice.alignW1[k]);
+			float4x32 h2 = splat4(voice.alignW2[k]);
+			float4x32 h3 = splat4(voice.alignW3[k]);
+			float4x32 l0 = {L[i - 1], L[i - 1 + sd], L[i - 1 + 2 * sd], L[i - 1 + 3 * sd]};
+			float4x32 l1 = {L[i], L[i + sd], L[i + 2 * sd], L[i + 3 * sd]};
+			float4x32 l2 = {L[i + 1], L[i + 1 + sd], L[i + 1 + 2 * sd], L[i + 1 + 3 * sd]};
+			float4x32 l3 = {L[i + 2], L[i + 2 + sd], L[i + 2 + 2 * sd], L[i + 2 + 3 * sd]};
+			float4x32 r0 = {R[i - 1], R[i - 1 + sd], R[i - 1 + 2 * sd], R[i - 1 + 3 * sd]};
+			float4x32 r1 = {R[i], R[i + sd], R[i + 2 * sd], R[i + 3 * sd]};
+			float4x32 r2 = {R[i + 1], R[i + 1 + sd], R[i + 1 + 2 * sd], R[i + 1 + 3 * sd]};
+			float4x32 r3 = {R[i + 2], R[i + 2 + sd], R[i + 2 + 2 * sd], R[i + 2 + 3 * sd]};
+			float4x32 sl = h0 * l0 + h1 * l1 + h2 * l2 + h3 * l3;
+			float4x32 sr = h0 * r0 + h1 * r1 + h2 * r2 + h3 * r3;
+			float sln[4], srn[4];
+			lane4(sl, sln);
+			lane4(sr, srn);
+			float tl = tgtL[k];
+			float tr = tgtR[k];
+			for (int lane = 0; lane < 4; lane++) {
+				corr[lane] += (double)sln[lane] * tl + (double)srn[lane] * tr;
+				eCand[lane] += (double)sln[lane] * sln[lane] + (double)srn[lane] * srn[lane];
+			}
+		}
+	}
+	for (int lane = 0; lane < 4; lane++) {
+		double ncc = corr[lane] / sqrt(eCand[lane] * voice.alignETgt + 1e-20);
+		considerAlign(ncc, d + lane * stepD, best, bestD);
+	}
+}
+
+static void alignPassReset(SamplerVoice& voice, int pass) {
+	int radius = voice.alignRadius;
+	int stride = voice.alignStride;
+	int d0 = pass == 0 ? -radius : (int)voice.alignBestD - stride;
+	int d1 = pass == 0 ? radius : (int)voice.alignBestD + stride;
+	int stepD = pass == 0 ? stride : 1;
+	if (d0 < -radius)
+		d0 = -radius;
+	if (d1 > radius)
+		d1 = radius;
+	voice.alignPass = pass;
+	voice.alignD0 = d0;
+	voice.alignD1 = d1;
+	voice.alignStepD = stepD;
+	voice.alignCursor = d0;
+}
+
+static void alignConsume(SamplerVoice& voice, const float* tgtL, const float* tgtR, int budget) {
+	int left = budget;
+	while (left > 0 && voice.alignOn && !voice.alignReady) {
+		if (voice.alignCursor > voice.alignD1) {
+			if (voice.alignPass == 0) {
+				alignPassReset(voice, 1);
+				continue;
+			}
+			voice.alignReady = 1;
+			voice.alignOn = 0;
+			return;
+		}
+		int stepD = voice.alignStepD;
+		int d = voice.alignCursor;
+		if (left >= 4 && d + 3 * stepD <= voice.alignD1) {
+			scoreFour(voice, tgtL, tgtR, d, stepD, voice.alignBest, voice.alignBestD);
+			voice.alignCursor = d + 4 * stepD;
+			left -= 4;
+		}
+		else {
+			scoreOne(voice, tgtL, tgtR, d, voice.alignBest, voice.alignBestD);
+			voice.alignCursor = d + stepD;
+			left -= 1;
+		}
+	}
+}
+
+static int alignSync(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const float* tgtL, const float* tgtR, double nominal, double step, int hop, int radius, int interp, double& bestD) {
+	if (!alignPrepare(voice, store, buffer, origin, length, nominal, step, hop, radius, interp))
+		return 0;
+	voice.alignRadius = radius;
+	voice.alignStride = radius > 512 ? 4 : 1;
+	voice.alignBest = -1e300;
+	voice.alignBestD = 0.0;
+	voice.alignETgt = targetEnergy(tgtL, tgtR, hop);
+	voice.alignOn = 1;
+	voice.alignReady = 0;
+	alignPassReset(voice, 0);
+	alignConsume(voice, tgtL, tgtR, 1 << 30);
+	bestD = voice.alignBestD;
+	voice.alignOn = 0;
+	voice.alignReady = 0;
+	return 1;
+}
+
+// Identical voices (same playhead, pitch, and previous grain) share one search.
+struct AlignMemo {
+	int valid;
+	double nominal;
+	double step;
+	double bestD;
+	int hop;
+	int radius;
+	int interp;
+	int buffer;
+	int origin;
+	int length;
+	unsigned gen;
+	float tgtL[kAlignHop];
+	float tgtR[kAlignHop];
+	int specOn;
+	double specTarget;
+	double specStep;
+	int specHop;
+	int specRadius;
+	int specInterp;
+	int specBuffer;
+	int specOrigin;
+	int specLength;
+	unsigned specGen;
+};
+
+static AlignMemo gAlignMemo;
+
+static int alignMemoTake(SamplerStore& store, int buffer, int origin, int length, const float* tgtL, const float* tgtR, double nominal, double step, int hop, int radius, int interp, double& bestD) {
+	if (!gAlignMemo.valid || hop < 1 || hop > kAlignHop || buffer < 0 || buffer > 1)
+		return 0;
+	if (gAlignMemo.nominal != nominal || gAlignMemo.step != step || gAlignMemo.hop != hop)
+		return 0;
+	if (gAlignMemo.radius != radius || gAlignMemo.interp != interp || gAlignMemo.buffer != buffer)
+		return 0;
+	if (gAlignMemo.origin != origin || gAlignMemo.length != length)
+		return 0;
+	if (gAlignMemo.gen != store.gen[buffer].load())
+		return 0;
+	if (memcmp(gAlignMemo.tgtL, tgtL, sizeof(float) * (size_t)hop) != 0)
+		return 0;
+	if (memcmp(gAlignMemo.tgtR, tgtR, sizeof(float) * (size_t)hop) != 0)
+		return 0;
+	bestD = gAlignMemo.bestD;
+	return 1;
+}
+
+static void alignMemoSave(SamplerStore& store, int buffer, int origin, int length, const float* tgtL, const float* tgtR, double nominal, double step, int hop, int radius, int interp, double bestD) {
+	if (hop < 1 || hop > kAlignHop || buffer < 0 || buffer > 1)
+		return;
+	gAlignMemo.valid = 1;
+	gAlignMemo.nominal = nominal;
+	gAlignMemo.step = step;
+	gAlignMemo.bestD = bestD;
+	gAlignMemo.hop = hop;
+	gAlignMemo.radius = radius;
+	gAlignMemo.interp = interp;
+	gAlignMemo.buffer = buffer;
+	gAlignMemo.origin = origin;
+	gAlignMemo.length = length;
+	gAlignMemo.gen = store.gen[buffer].load();
+	memcpy(gAlignMemo.tgtL, tgtL, sizeof(float) * (size_t)hop);
+	memcpy(gAlignMemo.tgtR, tgtR, sizeof(float) * (size_t)hop);
+}
+
+static int alignSpecClaim(double target, double step, int hop, int radius, int interp, int buffer, int origin, int length, unsigned gen) {
+	if (gAlignMemo.specOn && gAlignMemo.specTarget == target && gAlignMemo.specStep == step && gAlignMemo.specHop == hop && gAlignMemo.specRadius == radius && gAlignMemo.specInterp == interp && gAlignMemo.specBuffer == buffer && gAlignMemo.specOrigin == origin && gAlignMemo.specLength == length && gAlignMemo.specGen == gen)
+		return 0;
+	gAlignMemo.specOn = 1;
+	gAlignMemo.specTarget = target;
+	gAlignMemo.specStep = step;
+	gAlignMemo.specHop = hop;
+	gAlignMemo.specRadius = radius;
+	gAlignMemo.specInterp = interp;
+	gAlignMemo.specBuffer = buffer;
+	gAlignMemo.specOrigin = origin;
+	gAlignMemo.specLength = length;
+	gAlignMemo.specGen = gen;
+	return 1;
+}
+
+static int alignTake(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, double nominal, double step, int hop, int radius, int interp, double& bestD) {
+	if (!voice.alignReady)
+		return 0;
+	if (buffer < 0 || buffer > 1)
+		return 0;
+	if (voice.alignTarget != nominal || voice.alignStep != step || voice.alignHop != hop)
+		return 0;
+	if (voice.alignRadius != radius || voice.alignInterp != interp || voice.alignBuffer != buffer)
+		return 0;
+	if (voice.alignOrigin != origin || voice.alignLength != length)
+		return 0;
+	if (voice.alignGen != store.gen[buffer].load())
+		return 0;
+	bestD = voice.alignBestD;
+	voice.alignReady = 0;
+	return 1;
+}
+
+static void alignBegin(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, double nominal, double step, int hop, int radius, int interp, double rate) {
+	voice.alignOn = 0;
+	voice.alignReady = 0;
+	if (hop < 1 || buffer < 0 || buffer > 1)
+		return;
+	double target = nominal;
+	for (int i = 0; i < hop; i++)
+		target += rate;
+	if (!alignSpecClaim(target, step, hop, radius, interp, buffer, origin, length, store.gen[buffer].load()))
+		return;
+	const float* tgtL = voice.stretchL + hop;
+	const float* tgtR = voice.stretchR + hop;
+	if (!alignPrepare(voice, store, buffer, origin, length, target, step, hop, radius, interp)) {
+		gAlignMemo.specOn = 0;
+		return;
+	}
+	voice.alignTarget = target;
+	voice.alignWalk = nominal;
+	voice.alignRate = rate;
+	voice.alignStep = step;
+	voice.alignHop = hop;
+	voice.alignRadius = radius;
+	voice.alignInterp = interp;
+	voice.alignBuffer = buffer;
+	voice.alignOrigin = origin;
+	voice.alignLength = length;
+	voice.alignGen = store.gen[buffer].load();
+	voice.alignStride = radius > 512 ? 4 : 1;
+	voice.alignBest = -1e300;
+	voice.alignBestD = 0.0;
+	voice.alignETgt = targetEnergy(tgtL, tgtR, hop);
+	voice.alignOn = 1;
+	voice.alignReady = 0;
+	alignPassReset(voice, 0);
+}
+
+static void alignAdvance(SamplerVoice& voice, double rate, int hold) {
+	if (hold || rate != voice.alignRate) {
+		if (voice.alignOn || voice.alignReady)
+			gAlignMemo.specOn = 0;
+		voice.alignOn = 0;
+		voice.alignReady = 0;
+		return;
+	}
+	if (!voice.alignOn && !voice.alignReady)
+		return;
+	voice.alignWalk += rate;
+	if (voice.alignOn && !voice.alignReady && voice.alignHop > 0)
+		alignConsume(voice, voice.stretchL + voice.alignHop, voice.stretchR + voice.alignHop, 2);
+}
+
 static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR) {
 	if (length < 2) {
 		outL = 0.f;
 		outR = 0.f;
+		voice.alignOn = 0;
+		voice.alignReady = 0;
 		return;
 	}
 	float pitchAbs = render.pitchRatio < 0.f ? -render.pitchRatio : render.pitchRatio;
@@ -484,6 +1000,8 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 		voice.analysis = voice.phase;
 		voice.stretchAge = 0;
 		voice.stretchHasPrev = 0;
+		voice.alignOn = 0;
+		voice.alignReady = 0;
 		return;
 	}
 	int playHop = voice.stretchHop > 1 ? voice.stretchHop : 512;
@@ -519,50 +1037,20 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 			voice.stretchDry = 0;
 		}
 		else if (canOverlap) {
-			float host = render.sampleRate > 1000.f ? render.sampleRate : 48000.f;
-			int tenMs = (int)(0.010f * host + 0.5f);
-			if (tenMs < 64)
-				tenMs = 64;
-			int radius = (int)((float)tenMs / pitch + 0.5f);
-			if (radius < tenMs)
-				radius = tenMs;
-			if (radius > 4096)
-				radius = 4096;
-			int stride = radius > 512 ? 4 : 1;
-			double best = -1e300;
+			int radius = alignRadiusOf(pitch, render.sampleRate);
 			double bestD = 0.0;
-			for (int pass = 0; pass < 2; pass++) {
-				int d0 = pass == 0 ? -radius : (int)bestD - stride;
-				int d1 = pass == 0 ? radius : (int)bestD + stride;
-				int stepD = pass == 0 ? stride : 1;
-				if (d0 < -radius)
-					d0 = -radius;
-				if (d1 > radius)
-					d1 = radius;
-				for (int d = d0; d <= d1; d += stepD) {
-					double corr = 0.0;
-					double eCand = 0.0;
-					double eTgt = 0.0;
-					double at = nominal + (double)d;
-					for (int k = 0; k < hop; k++) {
-						float sl, sr;
-						// Candidate and target are both the pitch-ratio read.
-						// The target is the previous grain's second half, which
-						// is where this grain's first half will be mixed in.
-						readWrapped(store, buffer, origin, length, at + (double)k * step, render.interp, sl, sr);
-						float tl = voice.prevL[hop + k];
-						float tr = voice.prevR[hop + k];
-						corr += (double)sl * tl + (double)sr * tr;
-						eCand += (double)sl * sl + (double)sr * sr;
-						eTgt += (double)tl * tl + (double)tr * tr;
-					}
-					double ncc = corr / sqrt(eCand * eTgt + 1e-20);
-					bool closer = ncc >= best && fabs((double)d) < fabs(bestD);
-					if (ncc > best || closer) {
-						best = ncc;
-						bestD = (double)d;
-					}
+			const float* tgtL = voice.prevL + hop;
+			const float* tgtR = voice.prevR + hop;
+			if (alignMemoTake(store, buffer, origin, length, tgtL, tgtR, nominal, step, hop, radius, render.interp, bestD)) {
+			}
+			else if (alignTake(voice, store, buffer, origin, length, nominal, step, hop, radius, render.interp, bestD))
+				alignMemoSave(store, buffer, origin, length, tgtL, tgtR, nominal, step, hop, radius, render.interp, bestD);
+			else {
+				if (!alignSync(voice, store, buffer, origin, length, tgtL, tgtR, nominal, step, hop, radius, render.interp, bestD)) {
+					double best = -1e300;
+					alignScalar(store, buffer, origin, length, tgtL, tgtR, nominal, step, hop, radius, render.interp, best, bestD);
 				}
+				alignMemoSave(store, buffer, origin, length, tgtL, tgtR, nominal, step, hop, radius, render.interp, bestD);
 			}
 			frameStart = nominal + bestD;
 			voice.stretchDry = 0;
@@ -588,6 +1076,7 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 		voice.stretchHasPrev = 1;
 		voice.stretchAge = 0;
 		playHop = hop;
+		alignBegin(voice, store, buffer, origin, length, nominal, step, hop, alignRadiusOf(pitch, render.sampleRate), render.interp, (double)render.timeRate);
 	}
 	int age = voice.stretchAge;
 	int hop = voice.stretchHop > 1 ? voice.stretchHop : playHop;
@@ -623,6 +1112,7 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 	}
 	voice.readValid = 1;
 	voice.stretchAge++;
+	alignAdvance(voice, (double)render.timeRate, render.holdPhase);
 	outL = l * voice.level;
 	outR = r * voice.level;
 }
@@ -778,15 +1268,15 @@ static void fftRadix(float* re, float* im, int n, int sign) {
 			im[j] = ti;
 		}
 	}
-	for (int len = 2; len <= n; len <<= 1) {
-		float ang = (float)sign * 2.f * kPi / (float)len;
-		float wRe = cosf(ang);
-		float wIm = sinf(ang);
+	int stage = 0;
+	for (int len = 2; len <= n; len <<= 1, stage++) {
+		const float* twRe = sign < 0 ? kTrig.reNeg[stage] : kTrig.rePos[stage];
+		const float* twIm = sign < 0 ? kTrig.imNeg[stage] : kTrig.imPos[stage];
 		for (int i = 0; i < n; i += len) {
-			float curRe = 1.f;
-			float curIm = 0.f;
 			int half = len >> 1;
 			for (int k = 0; k < half; k++) {
+				float curRe = twRe[k];
+				float curIm = twIm[k];
 				int a = i + k;
 				int b = a + half;
 				float vr = re[b] * curRe - im[b] * curIm;
@@ -795,16 +1285,13 @@ static void fftRadix(float* re, float* im, int n, int sign) {
 				im[b] = im[a] - vi;
 				re[a] += vr;
 				im[a] += vi;
-				float nextRe = curRe * wRe - curIm * wIm;
-				curIm = curRe * wIm + curIm * wRe;
-				curRe = nextRe;
 			}
 		}
 	}
 }
 
 static float hann512(int i) {
-	return 0.5f - 0.5f * cosf(2.f * kPi * (float)i / (float)(kBlurSize - 1));
+	return kTrig.hann[i];
 }
 
 static void applyBlur(SamplerVoice& voice, float blur, float inL, float inR, float& outL, float& outR) {
@@ -928,3 +1415,53 @@ void samplerVoiceRender(SamplerVoice& voice, SamplerStore& store, int buffer, in
 		renderTape(voice, store, buffer, origin, length, render, dryL, dryR);
 	applyBlur(voice, render.blur, dryL, dryR, outL, outR);
 }
+
+#ifdef SAMPLER_SELF_TEST
+int samplerAlignSelfTest() {
+	SamplerStore store;
+	const int N = 8000;
+	for (int i = 0; i < N; i++) {
+		float s = sinf(2.f * kPi * (float)i / 87.f) + 0.25f * sinf(2.f * kPi * (float)i / 13.f);
+		if (!store.write(0, i, s, 0.5f * s))
+			return 300;
+	}
+	int frames = store.length(0);
+	SamplerVoice* voice = new SamplerVoice();
+	int bad = 0;
+	int fast = 0;
+	uint32_t rng = 0x12345678u;
+	for (int n = 0; n < 300; n++) {
+		float pitch = 0.45f + unitRand(rng) * (3.f - 0.45f);
+		int interp = n & 1;
+		int dir = (n & 2) ? -1 : 1;
+		double step = (double)pitch * (double)dir;
+		int hop = pitch < 0.5f ? 1024 : 512;
+		int radius = alignRadiusOf(pitch, 48000.f);
+		double nominal = (double)(xorshift32(rng) % (uint32_t)(frames > 1 ? frames : 1));
+		float tgtL[1024];
+		float tgtR[1024];
+		for (int k = 0; k < hop; k++) {
+			float l, r;
+			readWrapped(store, 0, 0, frames, nominal + (double)k * step, interp, l, r);
+			tgtL[k] = l;
+			tgtR[k] = r;
+		}
+		double bestS = -1e300;
+		double bestDS = 0.0;
+		double bestD = 0.0;
+		alignScalar(store, 0, 0, frames, tgtL, tgtR, nominal, step, hop, radius, interp, bestS, bestDS);
+		int ok = alignSync(*voice, store, 0, 0, frames, tgtL, tgtR, nominal, step, hop, radius, interp, bestD);
+		if (ok)
+			fast++;
+		double diff = voice->alignBest - bestS;
+		if (diff < 0.0)
+			diff = -diff;
+		if (!ok || bestD != bestDS || diff > 4e-9)
+			bad++;
+	}
+	delete voice;
+	if (fast != 300)
+		return 300;
+	return bad;
+}
+#endif
