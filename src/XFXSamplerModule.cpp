@@ -482,6 +482,11 @@ struct XFXSamplerModule : Module {
 	int trigLeft;
 	int requestDivide;
 	int requestMultiply;
+	// 2, 3, or 4. The Multiply menu and a Multiply CV edge both use it.
+	int multiplyRatio;
+	// What a normal take does when REC ends. 0 stop, 1 play, 2 overdub.
+	// Background recording onto the other slot does not use this.
+	int afterRecord;
 	// Instant divide or multiply rewrites this buffer itself. The generation
 	// bump must not restart the playhead; the loop clock stays where it was.
 	int bufferEdit;
@@ -801,6 +806,8 @@ struct XFXSamplerModule : Module {
 		sumMono = false;
 		zoneCount = 0;
 		gateStopsAtEnd = false;
+		multiplyRatio = 2;
+		afterRecord = 0;
 		requestCrop = 0;
 		clearZones();
 		cvAssign[0] = PLAY_SPEED;
@@ -1270,6 +1277,8 @@ struct XFXSamplerModule : Module {
 			Module::onReset(e);
 		tab = 0;
 		sumMono = false;
+		multiplyRatio = 2;
+		afterRecord = 0;
 		zoneCount = 0;
 		gateStopsAtEnd = false;
 		clearZones();
@@ -1338,6 +1347,8 @@ struct XFXSamplerModule : Module {
 		json_object_set_new(root, "rev", json_integer(params[FN_REV].getValue() > 0.5f ? 1 : 0));
 		json_object_set_new(root, "fitLength", json_integer(fitLength.load()));
 		json_object_set_new(root, "fitMode", json_integer(fitMode.load()));
+		json_object_set_new(root, "multiplyRatio", json_integer(multiplyRatio));
+		json_object_set_new(root, "afterRecord", json_integer(afterRecord));
 		if (tempoLive && tempoSpb > 1.0)
 			json_object_set_new(root, "syncSpb", json_real(tempoSpb));
 		return root;
@@ -1592,7 +1603,7 @@ struct XFXSamplerModule : Module {
 		if (cv) {
 			for (int i = 0; i < kCvCount; i++) {
 				int v = (int)json_integer_value(json_array_get(cv, i));
-				if (v < -1 || (v >= NUM_PARAMS && v != kTargetVelocity && v != kTargetPhasor && v != kTargetRedo && v != kTargetDivide))
+				if (v < -1 || (v >= NUM_PARAMS && v != kTargetVelocity && v != kTargetPhasor && v != kTargetRedo && v != kTargetDivide && v != kTargetMultiply))
 					v = -1;
 				cvAssign[i] = v;
 			}
@@ -1648,6 +1659,28 @@ struct XFXSamplerModule : Module {
 			fitMode.store(json_integer_value(fitM) ? 1 : 0);
 		else
 			fitMode.store(0);
+		json_t* ratioJ = json_object_get(root, "multiplyRatio");
+		if (ratioJ) {
+			int r = (int)json_integer_value(ratioJ);
+			if (r < 2)
+				r = 2;
+			if (r > 4)
+				r = 4;
+			multiplyRatio = r;
+		}
+		else
+			multiplyRatio = 2;
+		json_t* afterJ = json_object_get(root, "afterRecord");
+		if (afterJ) {
+			int r = (int)json_integer_value(afterJ);
+			if (r < 0)
+				r = 0;
+			if (r > 2)
+				r = 2;
+			afterRecord = r;
+		}
+		else
+			afterRecord = 0;
 		json_t* spbJ = json_object_get(root, "syncSpb");
 		if (spbJ) {
 			double spb = json_number_value(spbJ);
@@ -1694,6 +1727,9 @@ struct XFXSamplerModule : Module {
 			}
 			else if (a == kTargetDivide) {
 				desc = "Divide";
+			}
+			else if (a == kTargetMultiply) {
+				desc = "Multiply";
 			}
 			else if (a >= 0 && a < CV_ATTEN1 && paramQuantities[a]) {
 				desc = paramQuantities[a]->name;
@@ -1910,6 +1946,18 @@ struct XFXSamplerModule : Module {
 			historyClose(recHist);
 			recHist = -1;
 		}
+		followRecord();
+	}
+
+	// A take that was not recorded onto the other slot can start the new
+	// audio. Play rises once, so a loop seeks to Start a single time and a
+	// one-shot gets one gate rise. Overdub waits for that seek.
+	void followRecord() {
+		if (recAway || afterRecord <= 0)
+			return;
+		setLatch(FN_PLAY, 1.f);
+		if (afterRecord >= 2)
+			setLatch(FN_ODUB, 1.f);
 	}
 
 	void finishInsert() {
@@ -2426,6 +2474,7 @@ struct XFXSamplerModule : Module {
 				if (mode == 1)
 					punchOutLeft = 32;
 				commitRecordedBeats(false);
+				followRecord();
 			}
 		}
 		if (recClosing && boundary) {
@@ -2435,6 +2484,7 @@ struct XFXSamplerModule : Module {
 			if (mode == 1)
 				punchOutLeft = 32;
 			commitRecordedBeats(clockEdge != 0);
+			followRecord();
 		}
 		if (!recButton && !recClosing)
 			recArm = recLatched ? recArm : 0;
@@ -2549,7 +2599,10 @@ struct XFXSamplerModule : Module {
 			odubArm = 0;
 			odubLive = 0;
 		}
-		if (odubArm && !odubLive && boundary && len >= 2) {
+		// A take that just raised PLAY still has the old read position. Wait
+		// one sample so the seek lands on Start before the first overdub write.
+		bool playRising = params[FN_PLAY].getValue() > 0.5f && !playOn;
+		if (odubArm && !odubLive && boundary && len >= 2 && !playRising) {
 			if (odubHist >= 0)
 				historyAbort(odubHist);
 			odubHist = historyOpen(store.active, kHistOverdub, "XFX Sampler overdub");
@@ -2683,6 +2736,14 @@ struct XFXSamplerModule : Module {
 				continue;
 			if (target == kTargetDivide)
 				requestDivide = 2;
+			else if (target == kTargetMultiply) {
+				int times = multiplyRatio;
+				if (times < 2)
+					times = 2;
+				if (times > 4)
+					times = 4;
+				requestMultiply = times;
+			}
 			else if (target >= FN_REC && target <= FN_SWAP && target != FN_UNDO) {
 				if (target == FN_SWAP)
 					params[target].setValue(1.f);
@@ -4569,6 +4630,7 @@ struct XFXSamplerWidget : ModuleWidget {
 				add(kTargetVelocity, "Velocity");
 				add(kTargetPhasor, "Phasor");
 				add(kTargetDivide, "Divide");
+				add(kTargetMultiply, "Multiply");
 				for (int p = 0; p < XFXSamplerModule::CV_ATTEN1; p++) {
 					if (p == XFXSamplerModule::FN_UNDO)
 						continue;
@@ -4582,10 +4644,24 @@ struct XFXSamplerWidget : ModuleWidget {
 				float v = m->params[XFXSamplerModule::FN_MULT].getValue() > 0.5f ? 0.f : 1.f;
 				m->params[XFXSamplerModule::FN_MULT].setValue(v);
 			}));
-			sub->addChild(createSubmenuItem("Multiply", "2x", [=](Menu* ratio) {
-				ratio->addChild(createMenuItem("2x", "", [=]() { m->requestMultiply = 2; }));
-				ratio->addChild(createMenuItem("3x", "", [=]() { m->requestMultiply = 3; }));
-				ratio->addChild(createMenuItem("4x", "", [=]() { m->requestMultiply = 4; }));
+			sub->addChild(createSubmenuItem("Multiply", string::f("%dx", m->multiplyRatio), [=](Menu* ratio) {
+				auto pick = [=](int times) {
+					m->multiplyRatio = times;
+					m->requestMultiply = times;
+				};
+				ratio->addChild(createMenuItem("2x", m->multiplyRatio == 2 ? "✓" : "", [=]() { pick(2); }));
+				ratio->addChild(createMenuItem("3x", m->multiplyRatio == 3 ? "✓" : "", [=]() { pick(3); }));
+				ratio->addChild(createMenuItem("4x", m->multiplyRatio == 4 ? "✓" : "", [=]() { pick(4); }));
+			}));
+			const char* afterName = "Stop";
+			if (m->afterRecord == 1)
+				afterName = "Play";
+			else if (m->afterRecord == 2)
+				afterName = "Overdub";
+			sub->addChild(createSubmenuItem("After record", afterName, [=](Menu* mode) {
+				mode->addChild(createMenuItem("Stop", m->afterRecord == 0 ? "✓" : "", [=]() { m->afterRecord = 0; }));
+				mode->addChild(createMenuItem("Play", m->afterRecord == 1 ? "✓" : "", [=]() { m->afterRecord = 1; }));
+				mode->addChild(createMenuItem("Overdub", m->afterRecord == 2 ? "✓" : "", [=]() { m->afterRecord = 2; }));
 			}));
 			sub->addChild(createSubmenuItem("Divide", "1/2", [=](Menu* ratio) {
 				ratio->addChild(createMenuItem("1/2", "", [=]() { m->requestDivide = 2; }));
@@ -10746,6 +10822,165 @@ int samplerCheckAll(const char* pluginDir) {
 					runInsert(engine, stereo, sync);
 			}
 		}
+	}
+	{
+		XFXSamplerModule* mult = new XFXSamplerModule;
+		for (int i = 0; i < 10; i++)
+			mult->store.write(0, i, 0.2f, 0.f);
+		mult->multiplyRatio = 3;
+		mult->cvAssign[0] = kTargetMultiply;
+		mult->inputs[XFXSamplerModule::CV1_INPUT].channels = 1;
+		mult->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(0.f, 0);
+		mult->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		mult->process(pargs);
+		fails += samplerFail(mult->store.length(0) == 10, "multiply CV waits for a rising edge");
+		mult->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(5.f, 0);
+		mult->process(pargs);
+		fails += samplerFail(mult->store.length(0) == 30, "multiply CV uses the current ratio");
+		mult->process(pargs);
+		fails += samplerFail(mult->store.length(0) == 30, "multiply CV does not repeat while the gate is held");
+		mult->multiplyRatio = 2;
+		mult->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(0.f, 0);
+		mult->process(pargs);
+		mult->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(5.f, 0);
+		mult->process(pargs);
+		fails += samplerFail(mult->store.length(0) == 60, "multiply CV defaults back to 2x");
+		mult->cvAssign[1] = kTargetDivide;
+		json_t* saved = mult->dataToJson();
+		XFXSamplerModule* loaded = new XFXSamplerModule;
+		loaded->dataFromJson(saved);
+		fails += samplerFail(loaded->cvAssign[0] == kTargetMultiply && loaded->cvAssign[1] == kTargetDivide, "multiply and divide CV targets round-trip");
+		fails += samplerFail(loaded->multiplyRatio == 2, "multiply ratio round-trips");
+		json_object_del(saved, "multiplyRatio");
+		json_object_del(saved, "afterRecord");
+		XFXSamplerModule* old = new XFXSamplerModule;
+		old->multiplyRatio = 4;
+		old->afterRecord = 2;
+		old->dataFromJson(saved);
+		fails += samplerFail(old->multiplyRatio == 2 && old->afterRecord == 0, "a patch without the new keys keeps multiply at 2x and after-record at stop");
+		fails += samplerFail(old->cvAssign[1] == kTargetDivide, "an older divide CV target still loads");
+		json_decref(saved);
+		delete old;
+		delete loaded;
+		delete mult;
+	}
+	{
+		auto recordTake = [&](XFXSamplerModule* m, int samples) {
+			m->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+			m->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(2.f, 0);
+			m->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+			m->params[XFXSamplerModule::FN_REC].setValue(1.f);
+			for (int i = 0; i < samples; i++)
+				m->process(pargs);
+			m->params[XFXSamplerModule::FN_REC].setValue(0.f);
+			m->process(pargs);
+		};
+		XFXSamplerModule* stopped = new XFXSamplerModule;
+		stopped->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		stopped->afterRecord = 0;
+		recordTake(stopped, 24);
+		fails += samplerFail(stopped->params[XFXSamplerModule::FN_PLAY].getValue() < 0.5f && stopped->params[XFXSamplerModule::FN_ODUB].getValue() < 0.5f, "after record stop leaves playback off");
+		delete stopped;
+
+		XFXSamplerModule* played = new XFXSamplerModule;
+		played->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		played->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		played->afterRecord = 1;
+		recordTake(played, 24);
+		fails += samplerFail(played->params[XFXSamplerModule::FN_PLAY].getValue() > 0.5f, "after record play starts the new take");
+		fails += samplerFail(played->loopClock < 3.0, "after record play starts at the beginning");
+		float heard = played->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+		fails += samplerFail(std::fabs(heard) > 0.2f, "after record play is audible");
+		double clock = played->loopClock;
+		played->process(pargs);
+		fails += samplerFail(played->loopClock > clock && played->loopClock < 6.0, "after record play does not restart on the next sample");
+		delete played;
+
+		XFXSamplerModule* shot = new XFXSamplerModule;
+		shot->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+		shot->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+		shot->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+		shot->afterRecord = 1;
+		recordTake(shot, 200);
+		fails += samplerFail(shot->voices[0].envStage == 1 || shot->voices[0].envStage == 2, "after record play starts a one-shot");
+		double progressed = shot->voices[0].played;
+		shot->process(pargs);
+		fails += samplerFail(shot->voices[0].played > progressed && shot->voices[0].envStage != 0, "a one-shot after record is not triggered twice");
+		delete shot;
+
+		XFXSamplerModule* over = new XFXSamplerModule;
+		over->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		over->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		over->params[XFXSamplerModule::LOOP_FEEDBACK].setValue(0.f);
+		over->afterRecord = 2;
+		recordTake(over, 24);
+		fails += samplerFail(over->params[XFXSamplerModule::FN_PLAY].getValue() > 0.5f && over->params[XFXSamplerModule::FN_ODUB].getValue() > 0.5f, "after record overdub arms play and overdub");
+		fails += samplerFail(over->odubLive == 0, "overdub waits until playback has seeked to the start");
+		over->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(5.f, 0);
+		over->process(pargs);
+		fails += samplerFail(over->odubLive == 1, "overdub starts on the sample after the seek");
+		delete over;
+
+		XFXSamplerModule* away = new XFXSamplerModule;
+		away->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		away->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		for (int i = 0; i < 80; i++)
+			away->store.write(0, i, 0.3f, 0.f);
+		away->afterRecord = 1;
+		away->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		away->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		for (int i = 0; i < 12; i++)
+			away->process(pargs);
+		double running = away->loopClock;
+		away->params[XFXSamplerModule::FN_REC].setValue(1.f);
+		away->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+		away->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(2.f, 0);
+		for (int i = 0; i < 16; i++)
+			away->process(pargs);
+		fails += samplerFail(away->recAway == 1, "recording while a loop plays uses the other slot");
+		away->params[XFXSamplerModule::FN_REC].setValue(0.f);
+		away->process(pargs);
+		fails += samplerFail(away->store.active == 0 && away->loopClock > running, "after record does not restart the loop that kept playing");
+		delete away;
+
+		XFXSamplerModule* quant = new XFXSamplerModule;
+		quant->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		quant->afterRecord = 1;
+		quant->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+		quant->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(2.f, 0);
+		quant->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		quant->params[XFXSamplerModule::FN_REC].setValue(1.f);
+		for (int i = 0; i < 30; i++)
+			quant->process(pargs);
+		quant->params[XFXSamplerModule::LOOP_QUANTIZE].setValue(1.f);
+		quant->inputs[XFXSamplerModule::SYNC_INPUT].channels = 1;
+		quant->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage(0.f, 0);
+		quant->clockPeriod = 1000;
+		quant->clockTimer = 100;
+		quant->lastSync = 0.f;
+		quant->params[XFXSamplerModule::FN_REC].setValue(0.f);
+		quant->process(pargs);
+		fails += samplerFail(quant->recClosing == 1 && quant->params[XFXSamplerModule::FN_PLAY].getValue() < 0.5f, "quantize holds the take, and play, until the clock");
+		for (int i = 0; i < 700; i++)
+			quant->process(pargs);
+		fails += samplerFail(quant->params[XFXSamplerModule::FN_PLAY].getValue() < 0.5f, "play stays off through the rest of the bar");
+		quant->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage(10.f, 0);
+		quant->process(pargs);
+		fails += samplerFail(quant->recLatched == 0 && quant->params[XFXSamplerModule::FN_PLAY].getValue() > 0.5f, "the clock ends the take and starts playback once");
+		delete quant;
+
+		XFXSamplerModule* kept = new XFXSamplerModule;
+		kept->afterRecord = 2;
+		kept->multiplyRatio = 4;
+		json_t* pref = kept->dataToJson();
+		XFXSamplerModule* back = new XFXSamplerModule;
+		back->dataFromJson(pref);
+		fails += samplerFail(back->afterRecord == 2 && back->multiplyRatio == 4, "after record and the multiply ratio are saved");
+		json_decref(pref);
+		back->onReset({});
+		fails += samplerFail(back->afterRecord == 0 && back->multiplyRatio == 2, "reset restores stop and 2x");
+		delete back;
+		delete kept;
 	}
 	releaseSamplerWidget(live);
 	delete preview;

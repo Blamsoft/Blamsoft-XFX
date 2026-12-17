@@ -25,6 +25,9 @@ static const int kTargetRedo = 64;
 static const int kTargetDivide = 65;
 static const int kTargetPhasor = 66;
 static const int kTargetVelocity = 67;
+// Instant multiply, same rising-edge kind of target as Divide. 68 keeps
+// every previously saved target id meaning what it did.
+static const int kTargetMultiply = 68;
 
 struct SamplerZone {
 	int enabled;
