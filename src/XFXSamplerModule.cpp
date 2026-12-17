@@ -397,7 +397,9 @@ struct XFXSamplerModule : Module {
 
 	int tab;
 	int shownTab;
-	int cvAssign[3];
+	// Written from the UI thread, read every sample. Atomic so an assignment
+	// cannot stay invisible to the audio thread or tear on the way in.
+	std::atomic<int> cvAssign[3];
 	bool sumMono;
 	int zoneCount;
 	SamplerZone zones[kSamplerZones];
@@ -1717,12 +1719,40 @@ struct XFXSamplerModule : Module {
 		playOn = 0;
 	}
 
+	int getCvTarget(int which) const {
+		if (which < 0 || which >= kCvCount)
+			return -1;
+		return cvAssign[which].load(std::memory_order_acquire);
+	}
+
+	void setCvTarget(int which, int id) {
+		if (which < 0 || which >= kCvCount)
+			return;
+		cvAssign[which].store(id, std::memory_order_release);
+		refreshCvPorts();
+	}
+
+	std::string cvTargetName(int which) const {
+		int a = getCvTarget(which);
+		if (a == kTargetVelocity)
+			return "Velocity";
+		if (a == kTargetPhasor)
+			return "Phasor";
+		if (a == kTargetDivide)
+			return "Divide";
+		if (a == kTargetMultiply)
+			return "Multiply";
+		if (a >= 0 && a < CV_ATTEN1 && paramQuantities[a])
+			return paramQuantities[a]->name;
+		return "Unassigned";
+	}
+
 	void refreshCvPorts() {
 		for (int i = 0; i < kCvCount; i++) {
 			int id = CV1_INPUT + i;
 			std::string name = string::f("CV %d", i + 1);
 			std::string desc = "Unassigned";
-			int a = cvAssign[i];
+			int a = getCvTarget(i);
 			if (a == kTargetVelocity) {
 				desc = "Velocity";
 			}
@@ -4737,25 +4767,45 @@ struct XFXSamplerWidget : ModuleWidget {
 			}
 		}));
 		for (int which = 0; which < XFXSamplerModule::kCvCount; which++) {
-			menu->addChild(createSubmenuItem(string::f("CV %d target", which + 1), "", [=](Menu* sub) {
-				auto add = [=](int id, const char* name) {
-					sub->addChild(createMenuItem(name, m->cvAssign[which] == id ? "✓" : "", [=]() {
-						m->cvAssign[which] = id;
-						m->refreshCvPorts();
-					}));
-				};
-				add(-1, "Unassigned");
-				add(kTargetVelocity, "Velocity");
-				add(kTargetPhasor, "Phasor");
-				add(kTargetDivide, "Divide");
-				add(kTargetMultiply, "Multiply");
-				for (int p = 0; p < XFXSamplerModule::CV_ATTEN1; p++) {
-					if (p == XFXSamplerModule::FN_UNDO)
-						continue;
-					std::string name = m->paramQuantities[p] ? m->paramQuantities[p]->name : "Parameter";
-					add(p, name.c_str());
+			// Copy the index. The submenu is built later, on hover, and the
+			// row's label is refreshed from the module every frame so a click
+			// cannot leave the old checkmark on screen.
+			const int cv = which;
+			struct CvTargetItem : MenuItem {
+				XFXSamplerModule* module;
+				int which;
+				void step() override {
+					text = string::f("CV %d target", which + 1);
+					rightText = module->cvTargetName(which) + "  " + RIGHT_ARROW;
+					MenuItem::step();
 				}
-			}));
+				ui::Menu* createChildMenu() override {
+					ui::Menu* sub = new ui::Menu;
+					auto add = [=](int id, std::string name) {
+						sub->addChild(createCheckMenuItem(name, "",
+							[=]() { return module->getCvTarget(which) == id; },
+							[=]() { module->setCvTarget(which, id); },
+							false, true));
+					};
+					add(-1, "Unassigned");
+					add(kTargetVelocity, "Velocity");
+					add(kTargetPhasor, "Phasor");
+					add(kTargetDivide, "Divide");
+					add(kTargetMultiply, "Multiply");
+					for (int p = 0; p < XFXSamplerModule::CV_ATTEN1; p++) {
+						if (p == XFXSamplerModule::FN_UNDO)
+							continue;
+						const int id = p;
+						std::string name = module->paramQuantities[id] ? module->paramQuantities[id]->name : "Parameter";
+						add(id, name);
+					}
+					return sub;
+				}
+			};
+			CvTargetItem* item = new CvTargetItem;
+			item->module = m;
+			item->which = cv;
+			menu->addChild(item);
 		}
 		menu->addChild(createSubmenuItem("Playback", "", [=](Menu* sub) {
 			sub->addChild(createMenuItem("Append", m->params[XFXSamplerModule::FN_MULT].getValue() > 0.5f ? "✓" : "", [=]() {
@@ -10963,6 +11013,21 @@ int samplerCheckAll(const char* pluginDir) {
 		mult->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(5.f, 0);
 		mult->process(pargs);
 		fails += samplerFail(mult->store.length(0) == 60, "multiply CV defaults back to 2x");
+		mult->setCvTarget(0, XFXSamplerModule::PLAY_PITCH);
+		fails += samplerFail(mult->getCvTarget(0) == XFXSamplerModule::PLAY_PITCH, "the first CV assignment sticks");
+		mult->refreshCvPorts();
+		fails += samplerFail(mult->inputInfos[XFXSamplerModule::CV1_INPUT]->description == "Play - Pitch", "the CV port shows the assignment that stuck");
+		mult->setCvTarget(0, XFXSamplerModule::PLAY_SPEED);
+		mult->setCvTarget(0, XFXSamplerModule::PLAY_START);
+		fails += samplerFail(mult->getCvTarget(0) == XFXSamplerModule::PLAY_START, "a later CV assignment replaces the previous one");
+		mult->setCvTarget(0, kTargetMultiply);
+		mult->multiplyRatio = 2;
+		mult->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(0.f, 0);
+		mult->process(pargs);
+		int before = mult->store.length(0);
+		mult->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(5.f, 0);
+		mult->process(pargs);
+		fails += samplerFail(mult->store.length(0) == before * 2, "the audio thread sees a CV target set from the menu path");
 		mult->cvAssign[1] = kTargetDivide;
 		json_t* saved = mult->dataToJson();
 		XFXSamplerModule* loaded = new XFXSamplerModule;
