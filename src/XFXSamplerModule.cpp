@@ -420,12 +420,15 @@ struct XFXSamplerModule : Module {
 	int punchIn;
 	int punchOutLeft;
 	int seamLeft;
+	int seamTotal;
 	int seamLen;
 	int seamBuffer;
 	int lastWinOrigin;
 	int lastWinLen;
 	int lastSlice;
 	double seamPhase[kSamplerVoices];
+	float seamHoldL[kSamplerVoices];
+	float seamHoldR[kSamplerVoices];
 	float glideRate[kSamplerVoices];
 	float glidePitch[kSamplerVoices];
 	int lastEngine;
@@ -851,6 +854,7 @@ struct XFXSamplerModule : Module {
 		punchIn = 0;
 		punchOutLeft = 0;
 		seamLeft = 0;
+		seamTotal = 32;
 		seamLen = 0;
 		seamBuffer = 0;
 		lastWinOrigin = -1;
@@ -2060,11 +2064,87 @@ struct XFXSamplerModule : Module {
 	void armSeam(int frames) {
 		if (frames < 8)
 			frames = 8;
+		seamTotal = frames;
 		seamBuffer = store.active;
 		seamLen = store.length(store.active);
+		for (int c = 0; c < kSamplerVoices; c++) {
+			seamHoldL[c] = voices[c].lastL;
+			seamHoldR[c] = voices[c].lastR;
+		}
+		int base = lastWinOrigin >= 0 ? lastWinOrigin : 0;
 		for (int c = 0; c < kSamplerVoices; c++)
-			seamPhase[c] = voices[c].phase;
+			seamPhase[c] = voices[c].phase + (double)base;
 		seamLeft = frames;
+	}
+
+	// phase is a count of samples from the start of the window. Moving Start
+	// changes that origin, so a held phase would slide through the buffer.
+	// With Fit off, keep the absolute sample. A position that lands outside
+	// the new window wraps to Start (or End, in reverse) instead of being
+	// dragged. Returns whether any voice had to wrap.
+	bool holdPlayhead(int oldOrigin, int oldWin, int origin, int win, bool looping, bool reverse, int engine) {
+		if (oldWin < 2 || win < 2)
+			return false;
+		bool wrapped = false;
+		for (int c = 0; c < kSamplerVoices; c++) {
+			auto norm = [&](double pos, int span) {
+				double s = (double)span;
+				if (s < 1.0)
+					return 0.0;
+				while (pos >= s)
+					pos -= s;
+				while (pos < 0.0)
+					pos += s;
+				return pos;
+			};
+			// Tape follows phase. Resample follows its time cursor. Granular
+			// follows the scan, which is what the display reads back.
+			double oldPhase = voices[c].phase;
+			if (engine == 1)
+				oldPhase = voices[c].analysis;
+			else if (engine == 2)
+				oldPhase = voices[c].grainScanPos;
+			oldPhase = norm(oldPhase, oldWin);
+			double abs = (double)oldOrigin + oldPhase;
+			double start = (double)origin;
+			double end = start + (double)win;
+			double newPhase;
+			bool left = false;
+			if (abs >= start && abs < end)
+				newPhase = abs - start;
+			else {
+				left = true;
+				if (!looping)
+					newPhase = abs < start ? 0.0 : (double)win - 1.0;
+				else
+					newPhase = reverse ? (double)win - 1.0 : 0.0;
+			}
+			double delta = newPhase - oldPhase;
+			auto shift = [&](double pos) {
+				pos = norm(pos, oldWin) + delta;
+				if (pos < 0.0 || pos >= (double)win)
+					pos = newPhase;
+				return pos;
+			};
+			voices[c].phase = newPhase;
+			voices[c].analysis = shift(voices[c].analysis);
+			voices[c].stretchOrigin = shift(voices[c].stretchOrigin);
+			voices[c].stretchPrevOrigin = shift(voices[c].stretchPrevOrigin);
+			voices[c].readPos = shift(voices[c].readPos);
+			voices[c].grainScanPos = shift(voices[c].grainScanPos);
+			for (int g = 0; g < kSamplerGrains; g++)
+				voices[c].grainPos[g] = shift(voices[c].grainPos[g]);
+			if (!left)
+				continue;
+			wrapped = true;
+			voices[c].stretchHasPrev = 0;
+			voices[c].stretchAge = 0;
+			voices[c].alignOn = 0;
+			voices[c].alignReady = 0;
+			for (int g = 0; g < kSamplerGrains; g++)
+				voices[c].grainAge[g] = voices[c].grainLen[g];
+		}
+		return wrapped;
 	}
 
 	void ensureSaveThread() {
@@ -2963,21 +3043,48 @@ struct XFXSamplerModule : Module {
 			lenKnob = 0.f;
 		if (lenKnob > 1.f)
 			lenKnob = 1.f;
-		if (lastWinOrigin != origin || lastWinLen != win) {
-			if (play && !wantRec && lastWinLen >= 2)
-				armSeam(32);
-			lastWinOrigin = origin;
-			lastWinLen = win;
-		}
-		int sliceNow = (int)(params[PLAY_SLICE].getValue() + 0.5f);
-		if (play && !wantRec && lastSlice >= 0 && sliceNow != lastSlice)
-			armSeam(32);
-		lastSlice = sliceNow;
 		int engine = (int)(params[PLAY_ENGINE].getValue() + 0.5f);
 		if (engine < 0)
 			engine = 0;
 		if (engine > 2)
 			engine = 2;
+		int sliceNow = (int)(params[PLAY_SLICE].getValue() + 0.5f);
+		bool sliceJumped = lastSlice >= 0 && sliceNow != lastSlice;
+		bool windowMoved = lastWinOrigin >= 0 && lastWinLen >= 2 && (lastWinOrigin != origin || lastWinLen != win);
+		// Fit keeps the phase in window units, because the region is the
+		// timeline. Fit off keeps the absolute sample, so a moving Start or
+		// Length does not drag the sound. A slice change is a real jump.
+		if (windowMoved && !sliceJumped && !fitActive && !armSeek && win >= 2) {
+			bool reverse = playSign < 0;
+			bool looping = playMode == kModeLoop || playMode == kModeLoopGate;
+			int oldOrigin = lastWinOrigin;
+			double oldAbs[kSamplerVoices];
+			for (int c = 0; c < kSamplerVoices; c++) {
+				double pos = voices[c].phase;
+				double span = (double)lastWinLen;
+				while (pos >= span)
+					pos -= span;
+				while (pos < 0.0)
+					pos += span;
+				oldAbs[c] = (double)oldOrigin + pos;
+			}
+			bool wrapped = holdPlayhead(oldOrigin, lastWinLen, origin, win, looping, reverse, engine);
+			if (wrapped && play && !wantRec) {
+				int fade = (int)(0.008f * args.sampleRate + 0.5f);
+				if (fade < 8)
+					fade = 8;
+				if (fade > win / 4)
+					fade = win / 4;
+				armSeam(fade);
+				for (int c = 0; c < kSamplerVoices; c++)
+					seamPhase[c] = oldAbs[c];
+			}
+		}
+		else if ((windowMoved || sliceJumped) && play && !wantRec && lastWinLen >= 2)
+			armSeam(32);
+		lastWinOrigin = origin;
+		lastWinLen = win;
+		lastSlice = sliceNow;
 		if (engine != lastEngine || playMode != lastPlayMode) {
 			armSeek = 1;
 			lastEngine = engine;
@@ -3509,25 +3616,36 @@ struct XFXSamplerModule : Module {
 			}
 			// The seam blends the raw loop point back in. Tape is reading that
 			// point; a pitched or stretched voice is not, and the blend clicks.
-			if (engine == 0 && play && seamLeft > 0 && seamLen >= 2) {
-				double pos = seamPhase[c];
-				double slen = (double)seamLen;
-				while (pos >= slen)
-					pos -= slen;
-				while (pos < 0.0)
-					pos += slen;
+			if (play && seamLeft > 0 && seamLen >= 2) {
 				float ol, orr;
-				store.read(seamBuffer, (int)pos, ol, orr);
-				float t = 32 > 0 ? (float)seamLeft / 32.f : 0.f;
+				if (engine == 0) {
+					double pos = seamPhase[c];
+					double slen = (double)seamLen;
+					while (pos >= slen)
+						pos -= slen;
+					while (pos < 0.0)
+						pos += slen;
+					store.read(seamBuffer, (int)pos, ol, orr);
+					ol *= voices[c].level;
+					orr *= voices[c].level;
+					seamPhase[c] += (double)speed;
+				}
+				else {
+					// The stretch and grain readers are not at seamPhase.
+					// Fade from the sample that was sounding when the seam armed.
+					ol = seamHoldL[c];
+					orr = seamHoldR[c];
+				}
+				float denom = seamTotal > 0 ? (float)seamTotal : 32.f;
+				float t = (float)seamLeft / denom;
 				if (t < 0.f)
 					t = 0.f;
 				if (t > 1.f)
 					t = 1.f;
 				float fadeOut = std::sqrt(t);
 				float fadeIn = std::sqrt(1.f - t);
-				sampleL = ol * voices[c].level * fadeOut + sampleL * fadeIn;
-				sampleR = orr * voices[c].level * fadeOut + sampleR * fadeIn;
-				seamPhase[c] += (double)speed;
+				sampleL = ol * fadeOut + sampleL * fadeIn;
+				sampleR = orr * fadeOut + sampleR * fadeIn;
 			}
 			if (playMode != kModeLoop && voices[c].envStage != 0 && win >= 2) {
 				// The end point is the rate the reader just used. Keep-pitch plays
@@ -10981,6 +11099,141 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(back->afterRecord == 0 && back->multiplyRatio == 2, "reset restores stop and 2x");
 		delete back;
 		delete kept;
+	}
+	{
+		const int n = 4000;
+		auto make = [&](int engine) {
+			XFXSamplerModule* m = new XFXSamplerModule;
+			for (int i = 0; i < n; i++)
+				m->store.write(0, i, 0.0002f * (float)i, 0.f);
+			m->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+			m->params[XFXSamplerModule::PLAY_ENGINE].setValue((float)engine);
+			m->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+			m->params[XFXSamplerModule::PLAY_PITCH].setValue(0.f);
+			m->params[XFXSamplerModule::PLAY_START].setValue(0.f);
+			m->params[XFXSamplerModule::PLAY_LENGTH].setValue(1.f);
+			m->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+			m->params[XFXSamplerModule::GRAIN_SPRAY].setValue(0.f);
+			m->params[XFXSamplerModule::GRAIN_DETUNE].setValue(0.f);
+			m->params[XFXSamplerModule::GRAIN_SPREAD].setValue(0.f);
+			m->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+			m->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+			m->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+			m->fitLength.store(0);
+			return m;
+		};
+		for (int engine = 0; engine < 3; engine++) {
+			const char* eng = engine == 0 ? "OFF" : (engine == 1 ? "RESAMPLE" : "GRANULAR");
+			XFXSamplerModule* fixed = make(engine);
+			XFXSamplerModule* swept = make(engine);
+			fixed->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+			swept->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+			for (int i = 0; i < 1500; i++) {
+				fixed->process(pargs);
+				swept->process(pargs);
+			}
+			float maxDiff = 0.f;
+			float maxStep = 0.f;
+			float prevSwept = swept->playheadNorm.load(std::memory_order_acquire);
+			float prevFixed = fixed->playheadNorm.load(std::memory_order_acquire);
+			for (int i = 0; i < 200; i++) {
+				// Stay well clear of both edges so the loop crossfade is not
+				// what is being measured. The playhead remains inside.
+				float start = 0.05f * ((float)i / 199.f);
+				swept->params[XFXSamplerModule::PLAY_START].setValue(start);
+				fixed->process(pargs);
+				swept->process(pargs);
+				float hs = swept->playheadNorm.load(std::memory_order_acquire);
+				float hf = fixed->playheadNorm.load(std::memory_order_acquire);
+				maxDiff = std::max(maxDiff, std::fabs(hs - hf));
+				float stepS = hs - prevSwept;
+				float stepF = hf - prevFixed;
+				if (stepS < 0.f)
+					stepS += 1.f;
+				if (stepF < 0.f)
+					stepF += 1.f;
+				maxStep = std::max(maxStep, std::fabs(stepS - stepF));
+				prevSwept = hs;
+				prevFixed = hf;
+				if (engine == 0 && i == 199) {
+					float shown = hs * (float)n;
+					float heard = swept->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0) / (0.0002f * 5.f);
+					char msg[120];
+					std::snprintf(msg, sizeof msg, "%s start sweep keeps the display on the sounding sample", eng);
+					fails += samplerFail(std::fabs(shown - heard) < 3.f, msg);
+				}
+			}
+			char msg[120];
+			std::snprintf(msg, sizeof msg, "%s start sweep does not drag the playhead", eng);
+			fails += samplerFail(maxDiff < 2.f / (float)n, msg);
+			std::snprintf(msg, sizeof msg, "%s start sweep does not click", eng);
+			fails += samplerFail(maxStep < 2.f / (float)n, msg);
+
+			XFXSamplerModule* lenSweep = make(engine);
+			lenSweep->params[XFXSamplerModule::PLAY_START].setValue(0.2f);
+			lenSweep->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+			XFXSamplerModule* lenFixed = make(engine);
+			lenFixed->params[XFXSamplerModule::PLAY_START].setValue(0.2f);
+			lenFixed->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+			for (int i = 0; i < 200; i++) {
+				lenSweep->process(pargs);
+				lenFixed->process(pargs);
+			}
+			maxDiff = 0.f;
+			for (int i = 0; i < 100; i++) {
+				float lenKnob = 1.f - 0.3f * ((float)i / 99.f);
+				lenSweep->params[XFXSamplerModule::PLAY_LENGTH].setValue(lenKnob);
+				lenSweep->process(pargs);
+				lenFixed->process(pargs);
+				float a = lenSweep->playheadNorm.load(std::memory_order_acquire);
+				float b = lenFixed->playheadNorm.load(std::memory_order_acquire);
+				maxDiff = std::max(maxDiff, std::fabs(a - b));
+			}
+			std::snprintf(msg, sizeof msg, "%s length sweep does not drag the playhead", eng);
+			fails += samplerFail(maxDiff < 2.f / (float)n, msg);
+			delete lenSweep;
+			delete lenFixed;
+			delete fixed;
+			delete swept;
+		}
+		XFXSamplerModule* wrapped = make(0);
+		wrapped->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		for (int i = 0; i < 500; i++)
+			wrapped->process(pargs);
+		float before = wrapped->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+		wrapped->params[XFXSamplerModule::PLAY_LENGTH].setValue(0.1f);
+		float prev = before;
+		float maxStep = 0.f;
+		for (int i = 0; i < 40; i++) {
+			wrapped->process(pargs);
+			float y = wrapped->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+			maxStep = std::max(maxStep, std::fabs(y - prev));
+			prev = y;
+		}
+		float at = wrapped->playheadNorm.load(std::memory_order_acquire);
+		fails += samplerFail(at < 0.15f, "end moving behind the playhead wraps to start");
+		fails += samplerFail(maxStep < 0.08f, "wrapping when end crosses the playhead is crossfaded");
+		delete wrapped;
+
+		XFXSamplerModule* sliced = make(0);
+		sliced->params[XFXSamplerModule::PLAY_SLICES].setValue(4.f);
+		sliced->params[XFXSamplerModule::PLAY_SLICE].setValue(0.f);
+		sliced->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		for (int i = 0; i < 80; i++)
+			sliced->process(pargs);
+		sliced->params[XFXSamplerModule::PLAY_SLICE].setValue(2.f);
+		sliced->process(pargs);
+		float head = sliced->playheadNorm.load(std::memory_order_acquire);
+		fails += samplerFail(head > 0.45f && head < 0.8f, "a slice jump lands in the selected slice");
+		float atJump = sliced->playheadNorm.load(std::memory_order_acquire);
+		for (int i = 0; i < 20; i++)
+			sliced->process(pargs);
+		float later = sliced->playheadNorm.load(std::memory_order_acquire);
+		float advanced = later - atJump;
+		if (advanced < 0.f)
+			advanced += 1.f;
+		fails += samplerFail(advanced > 12.f / (float)n && advanced < 28.f / (float)n, "a slice jump then plays at the normal rate");
+		delete sliced;
 	}
 	releaseSamplerWidget(live);
 	delete preview;
