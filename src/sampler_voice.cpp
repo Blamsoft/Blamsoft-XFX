@@ -1495,6 +1495,17 @@ void samplerVoiceRender(SamplerVoice& voice, SamplerStore& store, int buffer, in
 			float speedAbs = render.timeRate < 0.f ? -render.timeRate : render.timeRate;
 			double dir = render.timeRate < 0.f ? -1.0 : 1.0;
 			timePos += (double)speedAbs * dir;
+			// Loop and Loop gated keep the Speed clock inside the Start-to-End
+			// region. One-shot plays off the end and must not jump back.
+			if (render.looping) {
+				double len = (double)length;
+				if (len > 0.0) {
+					while (timePos >= len)
+						timePos -= len;
+					while (timePos < 0.0)
+						timePos += len;
+				}
+			}
 			voice.analysis = timePos;
 			voice.phase = timePos;
 			voice.readPos = timePos;

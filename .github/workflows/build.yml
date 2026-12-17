@@ -83,7 +83,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Blamsoft-XFX-${{ env.VER }}-alpha22-${{ matrix.arch }}
+          name: Blamsoft-XFX-${{ env.VER }}-alpha24-${{ matrix.arch }}
           path: dist/*.vcvplugin
           if-no-files-found: error
 

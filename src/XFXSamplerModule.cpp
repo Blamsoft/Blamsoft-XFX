@@ -3025,6 +3025,7 @@ struct XFXSamplerModule : Module {
 			render.grainSpread = params[GRAIN_SPREAD].getValue();
 			render.holdPhase = 0;
 			render.loopFade = 0;
+			render.looping = (playMode == kModeLoop || playMode == kModeLoopGate) ? 1 : 0;
 			if ((playMode == kModeLoop || playMode == kModeLoopGate) && win > 16) {
 				int fade = (int)(0.008f * args.sampleRate + 0.5f);
 				if (fade < 8)
@@ -3128,9 +3129,12 @@ struct XFXSamplerModule : Module {
 				seamPhase[c] += (double)speed;
 			}
 			if (playMode != kModeLoop && voices[c].envStage != 0 && win >= 2) {
-				// RESAMPLE's end point is the time rate the reader just used.
-				// That is Speed, or Speed times the clock fit, and never Pitch.
-				float step = engine == 0 ? std::fabs(usedRate) : (engine == 1 ? jobTime[c] : std::fabs(usedSpeed));
+				// The end point is the rate the reader just used. Keep-pitch plays
+				// through the RESAMPLE reader while the engine param stays OFF
+				// or GRANULAR, so the param is not the reader. RESAMPLE's rate
+				// is Speed, or Speed times the clock fit, and never Pitch.
+				int readEngine = jobRender[c].engine;
+				float step = readEngine == 1 ? jobTime[c] : (readEngine == 0 ? std::fabs(usedRate) : std::fabs(usedSpeed));
 				if (step < 1e-4f)
 					step = 1e-4f;
 				voices[c].played += (double)step;
@@ -4350,6 +4354,7 @@ static void releaseSamplerWidget(XFXSamplerWidget* w) {
 	delete w;
 	delete module;
 }
+
 
 int samplerCheckAll(const char* pluginDir) {
 	int fails = 0;
@@ -9249,10 +9254,9 @@ int samplerCheckAll(const char* pluginDir) {
 			while (end < 0.0)
 				end += len;
 			out.head = end;
-			float tempo = 1.f;
-			if (clock && fitMode == 0)
-				tempo = (float)nBuf / (2.f * (float)spacing);
-			float expect = 440.f * std::pow(2.f, semis / 12.f) * tempo;
+			// Both fit modes on RESAMPLE change timing only. Pitch stays on the
+			// note; the fit ratio is not a varispeed pitch shift.
+			float expect = 440.f * std::pow(2.f, semis / 12.f);
 			out.cents = centsNear(tone, toneN, expect);
 			(void)prev;
 		};
@@ -9423,7 +9427,7 @@ int samplerCheckAll(const char* pluginDir) {
 						char msg[180];
 						std::snprintf(msg, sizeof msg, "RESAMPLE tempo-fit %s %s %+.0f st stays on the clock", fit ? "keep pitch" : "varispeed", modeName[mode], semisList[pi]);
 						fails += samplerFail(headMs < 1.f && perMs < 1.f, msg);
-						std::snprintf(msg, sizeof msg, "RESAMPLE tempo-fit %s %s %+.0f st pitch within 5 cents", fit ? "keep pitch" : "varispeed", modeName[mode], semisList[pi]);
+						std::snprintf(msg, sizeof msg, "RESAMPLE tempo-fit %s %s %+.0f st pitch stays on the note", fit ? "keep pitch" : "varispeed", modeName[mode], semisList[pi]);
 						fails += samplerFail(std::fabs(hit.cents) < 5.f, msg);
 					}
 				}
@@ -9923,6 +9927,142 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(low < 0.05f, "loop gated stops when the gate is low");
 		fails += samplerFail(gated->params[XFXSamplerModule::FN_PLAY].getValue() < 0.5f, "loop gated does not use the Play latch");
 		delete gated;
+	}
+	{
+		// Audio repeat period, not the playhead. A burst at the start of the
+		// region has to come back once per N clocks for every engine, both fit
+		// modes, and both loop modes. A 1x read of the whole buffer is a
+		// different period, so a reader that ignores the region fails.
+		const int sr = 48000;
+		const int spacing = 2000;
+		const char* engName[] = {"OFF", "RESAMPLE", "GRANULAR"};
+		const char* fitName[] = {"varispeed", "keep pitch"};
+		const char* modeName[] = {"loop", "loop gated"};
+		auto runFit = [&](int fullClocks, int engine, int fitMode, int playMode, int beats, float startKnob, float lenKnob, int changeAfter, int expectClocks, const char* label) {
+			const int full = fullClocks * spacing;
+			XFXSamplerModule* m = new XFXSamplerModule;
+			int origin = (int)(startKnob * (float)full);
+			int win = full - origin;
+			if (lenKnob < 0.999f)
+				win = (int)(lenKnob * (float)(full - origin));
+			if (win < 2)
+				win = full;
+			int burst = win / 4;
+			if (burst < 32)
+				burst = 32;
+			if (burst > win / 2)
+				burst = win / 2;
+			for (int i = 0; i < full; i++) {
+				int local = i - origin;
+				float s = (local >= 0 && local < burst) ? 0.9f : 0.f;
+				m->store.write(0, i, s, 0.f);
+			}
+			m->params[XFXSamplerModule::PLAY_MODE].setValue((float)playMode);
+			m->params[XFXSamplerModule::PLAY_ENGINE].setValue((float)engine);
+			m->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+			m->params[XFXSamplerModule::PLAY_PITCH].setValue(0.f);
+			m->params[XFXSamplerModule::PLAY_ROOT].setValue(60.f);
+			m->params[XFXSamplerModule::PLAY_START].setValue(startKnob);
+			m->params[XFXSamplerModule::PLAY_LENGTH].setValue(lenKnob);
+			m->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+			m->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+			m->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+			m->params[XFXSamplerModule::GRAIN_BLUR].setValue(0.f);
+			m->params[XFXSamplerModule::GRAIN_SIZE].setValue(0.f);
+			m->params[XFXSamplerModule::GRAIN_DENSITY].setValue(0.f);
+			m->params[XFXSamplerModule::GRAIN_POSITION].setValue(0.f);
+			m->params[XFXSamplerModule::GRAIN_SPRAY].setValue(0.f);
+			m->params[XFXSamplerModule::GRAIN_SHAPE].setValue(1.f);
+			m->params[XFXSamplerModule::GRAIN_SCAN].setValue(1.f);
+			m->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
+			m->fitLength.store(beats);
+			m->fitMode.store(fitMode);
+			m->inputs[XFXSamplerModule::SYNC_INPUT].channels = 1;
+			m->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+			if (playMode == 3) {
+				m->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+				m->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+			}
+			int period = spacing;
+			int edgeAcc = 0;
+			int playSamples = 0;
+			auto clock = [&](bool playing) {
+				if (playing && changeAfter >= 0 && playSamples == changeAfter) {
+					period = spacing / 2;
+					edgeAcc = 0;
+				}
+				m->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage(edgeAcc == 0 ? 5.f : 0.f, 0);
+				edgeAcc++;
+				if (edgeAcc >= period)
+					edgeAcc = 0;
+				if (playing)
+					playSamples++;
+			};
+			for (int i = 0; i < spacing * 4; i++) {
+				clock(false);
+				m->process(pargs);
+			}
+			if (playMode == 2)
+				m->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+			else
+				m->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+			int expect = expectClocks * (changeAfter >= 0 ? spacing / 2 : spacing);
+			int settle = changeAfter >= 0 ? changeAfter + spacing * 3 : 0;
+			int runFor = settle + expect * 2 + spacing;
+			int minSep = expect / 2;
+			if (minSep < 32)
+				minSep = 32;
+			std::vector<int> hits;
+			float prev = 0.f;
+			int lastHit = -100000;
+			for (int i = 0; i < runFor; i++) {
+				clock(true);
+				m->process(pargs);
+				float v = std::fabs(m->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+				if (v > 0.8f && prev <= 0.8f && i - lastHit > minSep) {
+					hits.push_back(i);
+					lastHit = i;
+				}
+				prev = v;
+			}
+			int gap = -1;
+			for (size_t i = 1; i < hits.size(); i++) {
+				if (hits[i - 1] >= settle)
+					gap = hits[i] - hits[i - 1];
+			}
+			int err = gap < 0 ? 1000000 : gap - expect;
+			if (err < 0)
+				err = -err;
+			int tol = (int)(0.020f * (float)sr);
+			int pct = expect / 40;
+			if (pct > tol)
+				tol = pct;
+			if (tol < 64)
+				tol = 64;
+			char msg[220];
+			std::snprintf(msg, sizeof msg, "%s %s %s fit %d audio repeats every %d clocks%s", engName[engine], fitName[fitMode], label ? label : modeName[playMode == 3 ? 1 : 0], beats, expectClocks, changeAfter >= 0 ? " after a tempo change" : "");
+			std::printf("%s gap %d expect %d hits %zu\n", msg, gap, expect, hits.size());
+			fails += samplerFail(err <= tol, msg);
+			int whole = full;
+			int regionAt1 = win;
+			if (gap >= 0 && whole != expect)
+				fails += samplerFail(std::abs(gap - expect) < std::abs(gap - whole), msg);
+			if (gap >= 0 && regionAt1 != expect)
+				fails += samplerFail(std::abs(gap - expect) < std::abs(gap - regionAt1), msg);
+			delete m;
+		};
+		const int beatsList[] = {1, 4, 8, 16};
+		for (int engine = 0; engine < 3; engine++) {
+			for (int fitMode = 0; fitMode < 2; fitMode++) {
+				for (int playMode = 2; playMode <= 3; playMode++) {
+					for (int bi = 0; bi < 4; bi++)
+						runFit(8, engine, fitMode, playMode, beatsList[bi], 0.f, 1.f, -1, beatsList[bi], 0);
+					runFit(16, engine, fitMode, playMode, 4, 0.f, 0.125f, -1, 4, "partial");
+					runFit(16, engine, fitMode, playMode, 8, 0.25f, 0.5f, -1, 8, "partial");
+				}
+				runFit(8, engine, fitMode, 2, 8, 0.f, 1.f, 8 * spacing * 2, 8, 0);
+			}
+		}
 	}
 	releaseSamplerWidget(live);
 	delete preview;

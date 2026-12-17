@@ -289,13 +289,14 @@ struct SamplerRender {
 	int holdPhase;
 	int interp;
 	int loopFade;
+	int looping;
 	float sampleRate;
 	// Null when the caller has a single voice. The module sets this to its memo.
 	SamplerAlignMemo* alignMemo;
 	SamplerRender()
 		: engine(0), timeRate(1.f), pitchRatio(1.f), blur(0.f), grainSize(0.f), grainDensity(0.f),
 		grainPosition(0.f), grainSpray(0.f), grainScan(1.f), grainShape(0.f), grainDetune(0.f),
-		grainSpread(0.f), holdPhase(0), interp(0), loopFade(0), sampleRate(48000.f), alignMemo(0) {}
+		grainSpread(0.f), holdPhase(0), interp(0), loopFade(0), looping(0), sampleRate(48000.f), alignMemo(0) {}
 };
 
 // XFX Wave uses the pitch-input channel count, and 1 when that input is empty.
