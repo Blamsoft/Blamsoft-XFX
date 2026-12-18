@@ -463,6 +463,11 @@ struct XFXSamplerModule : Module {
 	int insOn;
 	int swapOn;
 	int swapArmed;
+	// Set when the sounding playhead wraps. SWAP waits for this, not the
+	// 1x transport clock, so a slower Speed is not cut off early.
+	int heardWrap;
+	int swapPrevValid;
+	double swapPrevPos;
 	// UI thread posts 1 for buffer A or 2 for buffer B. Audio consumes it.
 	std::atomic<int> bankPick;
 	std::atomic<float> playheadNorm;
@@ -676,6 +681,17 @@ struct XFXSamplerModule : Module {
 			}
 			return ParamQuantity::getDisplayValueString();
 		}
+		std::string getDescription() override {
+			// Grain knobs do nothing until the engine is Granular. Say so in the
+			// hover text. The parameter name and the stored value stay put, so
+			// automation and MIDI mapping are unchanged.
+			if (module && paramId >= XFXSamplerModule::GRAIN_SIZE && paramId <= XFXSamplerModule::GRAIN_BLUR) {
+				int engine = (int)(module->params[XFXSamplerModule::PLAY_ENGINE].getValue() + 0.5f);
+				if (engine != 2)
+					return "Change engine to Granular";
+			}
+			return ParamQuantity::getDescription();
+		}
 	};
 
 	XFXSamplerModule() {
@@ -724,6 +740,7 @@ struct XFXSamplerModule : Module {
 		configSwitch(LOOP_BARS, 0.f, 8.f, 0.f, "Loop - Bars", {"Off (1 bar)", "1 bar", "2 bars", "3 bars", "4 bars", "5 bars", "6 bars", "7 bars", "8 bars"});
 		paramQuantities[LOOP_BARS]->description = "How many bars a quantized recording waits. 0 waits one bar, the same as 1.";
 		configSwitch(LOOP_REC_MODE, 0.f, 2.f, 0.f, "Loop - Record Mode", {"New take", "Punch-in", "Dynamic"});
+		paramQuantities[LOOP_REC_MODE]->description = "New take clears the buffer and records. Punch-in writes into the loop you are hearing. Dynamic records while the input is above the threshold.";
 
 		configParam(PLAY_SPEED, -2.f, 2.f, 1.f, "Play - Speed", "x");
 		paramQuantities[PLAY_SPEED]->description = "In OFF, Speed is varispeed: pitch and time change together. In RESAMPLE, Speed sets time only.";
@@ -758,7 +775,7 @@ struct XFXSamplerModule : Module {
 		paramQuantities[GRAIN_POSITION]->description = "Where in the buffer a new grain begins, before spray.";
 		lin(GRAIN_SPRAY, 0.1f, "Position spray", "%", 0.f, 50.f);
 		paramQuantities[GRAIN_SPRAY]->description = "Random start offset, up to this many percent of the buffer on either side of the start position.";
-		configParam(GRAIN_SCAN, -2.f, 2.f, 1.f, "Scan speed", "x");
+		configParam<SamplerQuantity>(GRAIN_SCAN, -2.f, 2.f, 1.f, "Scan speed", "x");
 		paramQuantities[GRAIN_SCAN]->description = "How fast the playhead moves through the region, on top of Speed. 0 holds it still so a Phasor can scrub. Negative plays backwards. Pitch does not change this rate.";
 		lin(GRAIN_SHAPE, 0.f, "Grain window shape", "%", 0.f, 100.f);
 		paramQuantities[GRAIN_SHAPE]->description = "0 percent is a smooth Hann window. 100 percent is a sharp rectangle.";
@@ -782,7 +799,7 @@ struct XFXSamplerModule : Module {
 		configButton(FN_UNDO, "Undo");
 		paramQuantities[FN_UNDO]->description = "Removed. Buffer edits are in Rack's Edit menu.";
 		configButton(FN_SWAP, "Swap");
-		paramQuantities[FN_SWAP]->description = "Arms a switch to the other slot at the next loop wrap. The A and B tabs do the same. Playback continues until then, and the cell stays lit while the switch is waiting.";
+		paramQuantities[FN_SWAP]->description = "Arms a switch to the other slot when the sounding loop wraps. Press SWAP again to cancel. The A and B tabs do the same. The cell stays lit while the switch is waiting.";
 		configButton(FN_LOAD, "Load");
 		configButton(FN_CROP, "Crop");
 		configSwitch(MONITOR_PARAM, 0.f, 1.f, 0.f, "Listen", {"Off", "On"});
@@ -872,6 +889,9 @@ struct XFXSamplerModule : Module {
 		insOn = 0;
 		swapOn = 0;
 		swapArmed = 0;
+		heardWrap = 0;
+		swapPrevValid = 0;
+		swapPrevPos = 0.0;
 		swapLeft = 0;
 		swapTotal = 0;
 		swapBuffer = 0;
@@ -1842,6 +1862,33 @@ struct XFXSamplerModule : Module {
 		swapArmed = 0;
 		swapOn = 0;
 		params[FN_SWAP].setValue(0.f);
+	}
+
+	// Keep the note that is still sounding on a free voice and run it through
+	// Release. The channel voice is then free to start the new gate.
+	int parkRelease(int from, int numChannels) {
+		if (from < 0 || from >= kSamplerVoices)
+			return -1;
+		SamplerVoice& src = voices[from];
+		if (src.envStage == 0 || src.env <= 1e-4f)
+			return -1;
+		if (numChannels >= kSamplerVoices)
+			return -1;
+		int slot = -1;
+		for (int i = kSamplerVoices - 1; i >= numChannels; i--) {
+			if (voices[i].envStage == 0) {
+				slot = i;
+				break;
+			}
+		}
+		if (slot < 0)
+			return -1;
+		voices[slot] = src;
+		voices[slot].envStage = 3;
+		voices[slot].seek = 0;
+		voices[slot].gateWas = 0;
+		voices[slot].tailLeft = 0;
+		return slot;
 	}
 
 	~XFXSamplerModule() override {
@@ -3025,14 +3072,33 @@ struct XFXSamplerModule : Module {
 		bool swapButton = params[FN_SWAP].getValue() > 0.5f;
 		if (swapButton && !swapOn)
 			swapArmed = 1;
+		// Pressing SWAP again, while it is still waiting, cancels it.
+		if (!swapButton && swapArmed)
+			swapArmed = 0;
 		swapOn = swapButton ? 1 : 0;
+		bool sounding = playMode == kModeLoop && play;
+		if (!sounding) {
+			for (int c = 0; c < kSamplerVoices; c++) {
+				if (voices[c].envStage != 0) {
+					sounding = true;
+					break;
+				}
+			}
+		}
+		// Loop waits for the sounding playhead to wrap. One-shot and Loop gated
+		// do too, while a note is still running, so a gate does not cut the swap
+		// the way a stopped transport does. Nothing playing swaps immediately.
+		int useWrap = heardWrap;
+		heardWrap = 0;
 		bool didSwap = false;
-		if (swapArmed && (wrapped || !play || len < 2)) {
+		if (swapArmed && (useWrap || !sounding || len < 2)) {
 			swapEngine = (int)(params[PLAY_ENGINE].getValue() + 0.5f);
 			beginSwap(fadeFrames);
 			swapArmed = 0;
 			didSwap = true;
 			params[FN_SWAP].setValue(0.f);
+			swapOn = 0;
+			swapPrevValid = 0;
 			len = store.length(store.active);
 		}
 		float speed = params[PLAY_SPEED].getValue() + cvOffset(PLAY_SPEED, 4.f);
@@ -3361,10 +3427,17 @@ struct XFXSamplerModule : Module {
 					voices[c].noteVel = sampled;
 				}
 				if (rising && win >= 2) {
-					if (voices[c].envStage != 0) {
-						// A restart while this voice is still sounding has to
-						// ramp. 32 samples is a jump, and it gets shorter as
-						// the sample rate rises.
+					int parked = -1;
+					if (voices[c].envStage != 0 && voices[c].env > 1e-3f)
+						parked = parkRelease(c, numChannels);
+					if (parked >= 0) {
+						if (parked + 1 > voiceLimit)
+							voiceLimit = parked + 1;
+						voices[c].tailLeft = 0;
+					}
+					else if (voices[c].envStage != 0) {
+						// No free voice for the release. A short ramp is the
+						// fallback so the restart does not click.
 						int fade = declickN;
 						if (fade < 2)
 							fade = 2;
@@ -3556,6 +3629,8 @@ struct XFXSamplerModule : Module {
 				render.loopFade = fade;
 			}
 			bool didSeek = (voices[c].seek || armSeek) && win >= 2;
+			if (didSeek)
+				swapPrevValid = 0;
 			if (didSeek) {
 				// A gate edge already stored the tail. Any other restart of a
 				// voice that is still sounding, such as a new window, ramps too.
@@ -3823,6 +3898,36 @@ struct XFXSamplerModule : Module {
 			playheadNorm.store(primary, std::memory_order_release);
 			// Release after the channel stores so the display's acquire sees them.
 			playheadBuffer.store(shown, std::memory_order_release);
+			// A wrap is the playhead jumping from the end back to the start, or
+			// the other way in reverse. A seek clears swapPrevValid above.
+			heardWrap = 0;
+			if (swapPrevValid && voices[0].readValid && win >= 2) {
+				double pos = voices[0].readPos;
+				double span = (double)win;
+				while (pos >= span)
+					pos -= span;
+				while (pos < 0.0)
+					pos += span;
+				// Forward playback only jumps backward when the region wraps.
+				// Reverse only jumps forward. A seek clears the previous sample.
+				if (playSign > 0 && swapPrevPos - pos > 1.0)
+					heardWrap = 1;
+				if (playSign < 0 && pos - swapPrevPos > 1.0)
+					heardWrap = 1;
+			}
+			if (voices[0].readValid && win >= 2) {
+				double pos = voices[0].readPos;
+				double span = (double)win;
+				while (pos >= span)
+					pos -= span;
+				while (pos < 0.0)
+					pos += span;
+				swapPrevPos = pos;
+				swapPrevValid = 1;
+			}
+			else {
+				swapPrevValid = 0;
+			}
 		}
 		armSeek = 0;
 		if (swapLeft > 0)
@@ -4369,7 +4474,8 @@ struct LcdCell : ParamWidget {
 		if (paramId < 0 || !module)
 			return;
 		float current = module->params[paramId].getValue();
-		float next = (index >= 6) ? 1.f : (current > 0.5f ? 0.f : 1.f);
+		// SWAP toggles. Pressing it again while it is waiting cancels the swap.
+		float next = current > 0.5f ? 0.f : 1.f;
 		if (APP && APP->engine) {
 			ParamQuantity* q = getParamQuantity();
 			if (q)
@@ -8903,7 +9009,13 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(stageNow == 3 && envNow > 0.05f, "retrigger happens during the release");
 		fails += samplerFail(oldMid == 0, "release retrigger clears the grain pool");
 		fails += samplerFail(posMid / (double)dN < 0.06, "release retrigger reads the start, not the tail");
-		fails += samplerFail(mid < first * 1.15f + 0.02f, "release retrigger stays within 1.15x at START 0");
+		int tailVoices = 0;
+		for (int c = 1; c < kSamplerVoices; c++) {
+			if (drum->voices[c].envStage == 3 && drum->voices[c].env > 0.05f)
+				tailVoices++;
+		}
+		fails += samplerFail(tailVoices >= 1, "release retrigger keeps the previous note's release");
+		fails += samplerFail(mid < first * 2.5f + 0.02f, "release retrigger stays within 2.5x while the old note releases");
 		delete drum;
 	}
 	{
@@ -11457,6 +11569,204 @@ int samplerCheckAll(const char* pluginDir) {
 			fails += samplerFail(std::fabs(out / (0.0002f * 5.f) - still * (float)region) < 3.f, msg);
 			delete ph;
 		}
+	}
+	{
+		m->params[XFXSamplerModule::PLAY_ENGINE].setValue(0.f);
+		const int grainKnobs[] = {
+			XFXSamplerModule::GRAIN_SIZE, XFXSamplerModule::GRAIN_DENSITY, XFXSamplerModule::GRAIN_POSITION,
+			XFXSamplerModule::GRAIN_SPRAY, XFXSamplerModule::GRAIN_SCAN, XFXSamplerModule::GRAIN_SHAPE,
+			XFXSamplerModule::GRAIN_DETUNE, XFXSamplerModule::GRAIN_SPREAD, XFXSamplerModule::GRAIN_BLUR
+		};
+		for (int id : grainKnobs) {
+			std::string desc = m->paramQuantities[id]->getDescription();
+			fails += samplerFail(desc == "Change engine to Granular", "grain knob tooltip asks for the Granular engine");
+		}
+		m->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+		fails += samplerFail(m->paramQuantities[XFXSamplerModule::GRAIN_SCAN]->getDescription() == "Change engine to Granular", "resample still hides the grain tooltip");
+		m->params[XFXSamplerModule::PLAY_ENGINE].setValue(2.f);
+		std::string scanDesc = m->paramQuantities[XFXSamplerModule::GRAIN_SCAN]->getDescription();
+		fails += samplerFail(scanDesc.find("playhead") != std::string::npos, "granular scan tooltip is the normal description");
+		fails += samplerFail(m->paramQuantities[XFXSamplerModule::GRAIN_SIZE]->getDescription().find("5 ms") != std::string::npos, "granular size tooltip is the normal description");
+		m->params[XFXSamplerModule::PLAY_ENGINE].setValue(0.f);
+
+		auto* recMode = dynamic_cast<SwitchQuantity*>(m->paramQuantities[XFXSamplerModule::LOOP_REC_MODE]);
+		fails += samplerFail(recMode && recMode->labels.size() == 3, "record mode has three names");
+		fails += samplerFail(recMode && recMode->labels[0] == "New take", "record mode 0 is New take");
+		fails += samplerFail(recMode && recMode->labels[1] == "Punch-in", "record mode 1 is Punch-in");
+		fails += samplerFail(recMode && recMode->labels[2] == "Dynamic", "record mode 2 is Dynamic");
+
+		ui::Menu* rootMenu = new ui::Menu;
+		live->appendContextMenu(rootMenu);
+		int slicesMinus = 0;
+		int slicesPlus = 0;
+		int sliceMinus = 0;
+		int slicePlus = 0;
+		int slicesAnd = 0;
+		for (Widget* child : rootMenu->children) {
+			auto* item = dynamic_cast<ui::MenuItem*>(child);
+			if (!item || item->text != "Playback")
+				continue;
+			ui::Menu* sub = item->createChildMenu();
+			for (Widget* row : sub->children) {
+				auto* mi = dynamic_cast<ui::MenuItem*>(row);
+				if (!mi)
+					continue;
+				if (mi->text == "Slices -")
+					slicesMinus++;
+				if (mi->text == "Slices +")
+					slicesPlus++;
+				if (mi->text == "Slice -")
+					sliceMinus++;
+				if (mi->text == "Slice +")
+					slicePlus++;
+				if (mi->text == "slices - and +" || mi->text == "Slices - and +")
+					slicesAnd++;
+			}
+			delete sub;
+		}
+		delete rootMenu;
+		fails += samplerFail(slicesMinus == 1 && slicesPlus == 1, "playback menu has one Slices - and one Slices +");
+		fails += samplerFail(sliceMinus == 1 && slicePlus == 1, "playback menu has one Slice - and one Slice +");
+		fails += samplerFail(slicesAnd == 0, "playback menu has no duplicate slices - and + row");
+	}
+	{
+		XFXSamplerModule* sw = new XFXSamplerModule;
+		sw->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		sw->params[XFXSamplerModule::PLAY_SPEED].setValue(0.5f);
+		sw->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		sw->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		const int n = 2000;
+		sw->store.setLength(0, n);
+		sw->store.setLength(1, n);
+		for (int i = 0; i < n; i++) {
+			sw->store.write(0, i, 0.2f, 0.2f);
+			sw->store.write(1, i, -0.4f, -0.4f);
+		}
+		sw->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		for (int i = 0; i < 100; i++)
+			sw->process(pargs);
+		sw->params[XFXSamplerModule::FN_SWAP].setValue(1.f);
+		sw->process(pargs);
+		fails += samplerFail(sw->swapArmed == 1, "swap arms while the loop is playing");
+		for (int i = 0; i < 2500; i++)
+			sw->process(pargs);
+		fails += samplerFail(sw->store.active == 0 && sw->swapArmed == 1, "slow loop does not swap before the playhead wraps");
+		int guard = 0;
+		for (; guard < 3000 && sw->store.active == 0; guard++)
+			sw->process(pargs);
+		fails += samplerFail(sw->store.active == 1, "slow loop swaps when the playhead wraps");
+		fails += samplerFail(sw->params[XFXSamplerModule::FN_SWAP].getValue() < 0.5f, "swap turns off after it fires");
+
+		sw->params[XFXSamplerModule::FN_SWAP].setValue(1.f);
+		sw->process(pargs);
+		fails += samplerFail(sw->swapArmed == 1, "swap can arm again");
+		sw->params[XFXSamplerModule::FN_SWAP].setValue(0.f);
+		sw->process(pargs);
+		fails += samplerFail(sw->swapArmed == 0, "pressing swap again cancels the pending swap");
+		int active = sw->store.active;
+		for (int i = 0; i < 5000; i++)
+			sw->process(pargs);
+		fails += samplerFail(sw->store.active == active, "a cancelled swap does not change buffers");
+
+		LcdCell* cell = new LcdCell;
+		cell->module = sw;
+		cell->index = 6;
+		cell->paramId = XFXSamplerModule::FN_SWAP;
+		sw->params[XFXSamplerModule::FN_SWAP].setValue(0.f);
+		widget::EventContext ev;
+		event::Button click;
+		click.context = &ev;
+		click.button = GLFW_MOUSE_BUTTON_LEFT;
+		click.action = GLFW_PRESS;
+		cell->onButton(click);
+		fails += samplerFail(sw->params[XFXSamplerModule::FN_SWAP].getValue() > 0.5f, "swap cell turns on");
+		click.context = &ev;
+		cell->onButton(click);
+		fails += samplerFail(sw->params[XFXSamplerModule::FN_SWAP].getValue() < 0.5f, "swap cell turns off");
+		delete cell;
+
+		XFXSamplerModule* loop = new XFXSamplerModule;
+		loop->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		loop->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		loop->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		loop->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		loop->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+		loop->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		loop->store.setLength(0, 1000);
+		for (int i = 0; i < 1000; i++)
+			loop->store.write(0, i, 0.3f, 0.3f);
+		for (int i = 0; i < 200; i++)
+			loop->process(pargs);
+		float looping = std::fabs(loop->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+		loop->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		for (int i = 0; i < 80; i++)
+			loop->process(pargs);
+		float still = std::fabs(loop->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+		fails += samplerFail(looping > 0.2f && still > 0.2f, "loop keeps playing when the gate goes low");
+		fails += samplerFail(loop->params[XFXSamplerModule::FN_PLAY].getValue() > 0.5f, "gate low does not turn loop play off");
+		delete loop;
+		delete sw;
+
+		XFXSamplerModule* rec = new XFXSamplerModule;
+		Module::ProcessArgs slow = pargs;
+		slow.sampleRate = 2.f;
+		slow.sampleTime = 0.5f;
+		rec->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+		rec->params[XFXSamplerModule::LOOP_REC_MODE].setValue(0.f);
+		rec->params[XFXSamplerModule::FN_REC].setValue(1.f);
+		int cap = rec->recordCap(slow.sampleRate);
+		for (int i = 0; i < cap + 40; i++) {
+			rec->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(0.2f, 0);
+			rec->process(slow);
+		}
+		fails += samplerFail(rec->store.length(0) <= cap, "recording stops at the 120 second cap");
+		fails += samplerFail(rec->params[XFXSamplerModule::FN_REC].getValue() < 0.5f, "recording turns REC off at the cap");
+		fails += samplerFail(rec->recOn == 0, "recording clears the REC state at the cap");
+		int stopped = rec->store.length(0);
+		for (int i = 0; i < 30; i++)
+			rec->process(slow);
+		fails += samplerFail(rec->store.length(0) == stopped, "recording does not grow after REC turns off");
+		delete rec;
+
+		XFXSamplerModule* note = new XFXSamplerModule;
+		note->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+		note->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		note->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.35f);
+		note->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.55f);
+		note->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		note->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+		note->store.setLength(0, 8000);
+		for (int i = 0; i < 8000; i++)
+			note->store.write(0, i, 0.4f, 0.4f);
+		note->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		int grew = 0;
+		for (; grew < 20000 && note->voices[0].env < 0.95f; grew++)
+			note->process(pargs);
+		float sustain = std::fabs(note->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+		note->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		note->process(pargs);
+		note->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		note->process(pargs);
+		float overlap = std::fabs(note->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+		int releasing = 0;
+		for (int c = 1; c < kSamplerVoices; c++) {
+			if (note->voices[c].envStage == 3 && note->voices[c].env > 0.5f)
+				releasing++;
+		}
+		fails += samplerFail(grew < 20000 && sustain > 1.f, "the note reaches sustain before the retrigger");
+		fails += samplerFail(note->voices[0].env < 0.35f, "the new gate starts a new attack");
+		fails += samplerFail(releasing >= 1, "the previous note keeps a release voice");
+		fails += samplerFail(overlap > sustain * 0.5f, "retrigger does not cut the release to silence");
+		float prev = overlap;
+		float maxStep = 0.f;
+		for (int i = 0; i < 40; i++) {
+			note->process(pargs);
+			float y = std::fabs(note->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+			maxStep = std::max(maxStep, std::fabs(y - prev));
+			prev = y;
+		}
+		fails += samplerFail(maxStep < 0.35f, "the overlapping release does not click");
+		delete note;
 	}
 	releaseSamplerWidget(live);
 	delete preview;
