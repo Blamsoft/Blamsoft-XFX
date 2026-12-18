@@ -1248,9 +1248,9 @@ static void renderGrain(SamplerVoice& voice, SamplerStore& store, int buffer, in
 				pos = 1.f;
 			float spray = (unitRand(voice.rng) - 0.5f) * render.grainSpray;
 			double start = (double)(pos + spray) * (double)length;
+			// Scan 0 holds the grain on the playhead. A near-zero value is a very
+			// slow scan, not a hidden 1x. Pitch is not part of this rate.
 			float scan = render.grainScan;
-			if (scan > -0.02f && scan < 0.02f)
-				scan = 1.f;
 			float detune = (unitRand(voice.rng) - 0.5f) * render.grainDetune * 0.1f;
 			float dir = render.timeRate < 0.f ? -1.f : 1.f;
 			// New grains join the scan head, so an overlap reads one place in the
@@ -1286,18 +1286,26 @@ static void renderGrain(SamplerVoice& voice, SamplerStore& store, int buffer, in
 	}
 	{
 		float scanRate = render.grainScan;
-		if (scanRate > -0.02f && scanRate < 0.02f)
-			scanRate = 1.f;
-		float dir = render.timeRate < 0.f ? -1.f : 1.f;
 		if (render.loopFade > 1)
 			prepareLoopSeam(voice, store, buffer, origin, length, render.loopFade, render.sampleRate);
-		double scanStep = (double)render.pitchRatio * (double)scanRate * (double)dir;
+		// The playhead crosses the region at Speed times Scan. Pitch only
+		// changes how fast a grain reads, so it cannot make one-shot loop.
+		double scanStep = (double)render.timeRate * (double)scanRate;
 		voice.grainScanPos += scanStep;
 		double len = (double)length;
-		while (voice.grainScanPos >= len)
-			voice.grainScanPos -= len;
-		while (voice.grainScanPos < 0.0)
-			voice.grainScanPos += len;
+		if (render.looping) {
+			while (voice.grainScanPos >= len)
+				voice.grainScanPos -= len;
+			while (voice.grainScanPos < 0.0)
+				voice.grainScanPos += len;
+		}
+		else if (len > 0.0) {
+			// One-shot stays on the last sample. Wrapping here is the loop.
+			if (voice.grainScanPos >= len)
+				voice.grainScanPos = len - 1e-4;
+			if (voice.grainScanPos < 0.0)
+				voice.grainScanPos = 0.0;
+		}
 	}
 	float sumL = 0.f;
 	float sumR = 0.f;
@@ -1487,6 +1495,24 @@ static void applyBlur(SamplerVoice& voice, float blur, float inL, float inR, flo
 void samplerVoiceRender(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR) {
 	float dryL = 0.f;
 	float dryR = 0.f;
+	// Phasor (and any other held position) is the playhead on every engine.
+	// The sample under that position is what plays, so the line and the sound
+	// stay on the same frame instead of a transport or a grain walking off it.
+	if (render.holdPhase && length >= 2) {
+		double pos = voice.phase;
+		float l = 0.f;
+		float r = 0.f;
+		readLoop(voice, store, buffer, origin, length, pos, render.interp, 1, l, r);
+		voice.phase = pos;
+		voice.analysis = pos;
+		voice.grainScanPos = pos;
+		voice.readPos = pos;
+		voice.readValid = 1;
+		dryL = l * voice.level;
+		dryR = r * voice.level;
+		applyBlur(voice, render.blur, dryL, dryR, outL, outR);
+		return;
+	}
 	if (render.engine == 1) {
 		// RESAMPLE is the stretch reader. Pitch and V/Oct only change the
 		// grain spacing. The playhead is the Speed clock, the same position
@@ -1514,8 +1540,53 @@ void samplerVoiceRender(SamplerVoice& voice, SamplerStore& store, int buffer, in
 			voice.readValid = 1;
 		}
 	}
-	else if (render.engine == 2)
-		renderGrain(voice, store, buffer, origin, length, render, dryL, dryR);
+	else if (render.engine == 2) {
+		// The playhead moves at Speed times Scan. Pitch is independent, so it
+		// must not be part of that step and one-shot must not wrap with it.
+		// Grains stay in lock only when that is the same rate they already
+		// read at. Otherwise the stretch reader keeps the pitch while the
+		// playhead keeps the time.
+		float dir = render.timeRate < 0.f ? -1.f : 1.f;
+		float grainRate = render.pitchRatio * render.grainScan * dir;
+		float headRate = render.timeRate * render.grainScan;
+		if (fabsf(headRate) < 1e-5f) {
+			float l = 0.f;
+			float r = 0.f;
+			readLoop(voice, store, buffer, origin, length, voice.grainScanPos, render.interp, 1, l, r);
+			voice.readPos = voice.grainScanPos;
+			voice.readValid = 1;
+			dryL = l * voice.level;
+			dryR = r * voice.level;
+		}
+		else if (fabsf(grainRate - headRate) < 1e-3f)
+			renderGrain(voice, store, buffer, origin, length, render, dryL, dryR);
+		else {
+			SamplerRender timed = render;
+			timed.engine = 1;
+			timed.timeRate = headRate;
+			voice.analysis = voice.grainScanPos;
+			renderStretch(voice, store, buffer, origin, length, timed, dryL, dryR);
+			double pos = voice.grainScanPos + (double)headRate;
+			double len = (double)length;
+			if (render.looping) {
+				while (pos >= len)
+					pos -= len;
+				while (pos < 0.0)
+					pos += len;
+			}
+			else if (len > 0.0) {
+				if (pos >= len)
+					pos = len - 1e-4;
+				if (pos < 0.0)
+					pos = 0.0;
+			}
+			voice.grainScanPos = pos;
+			voice.analysis = pos;
+			voice.phase = pos;
+			voice.readPos = pos;
+			voice.readValid = 1;
+		}
+	}
 	else
 		renderTape(voice, store, buffer, origin, length, render, dryL, dryR);
 	applyBlur(voice, render.blur, dryL, dryR, outL, outR);

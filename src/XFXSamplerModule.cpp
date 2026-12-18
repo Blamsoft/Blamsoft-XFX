@@ -728,7 +728,7 @@ struct XFXSamplerModule : Module {
 		configParam(PLAY_SPEED, -2.f, 2.f, 1.f, "Play - Speed", "x");
 		paramQuantities[PLAY_SPEED]->description = "In OFF, Speed is varispeed: pitch and time change together. In RESAMPLE, Speed sets time only.";
 		configParam(PLAY_PITCH, -24.f, 24.f, 0.f, "Play - Pitch", " semitones");
-		paramQuantities[PLAY_PITCH]->description = "In RESAMPLE, Pitch and V/Oct change pitch only. Speed sets the timing.";
+		paramQuantities[PLAY_PITCH]->description = "In RESAMPLE and GRANULAR, Pitch and V/Oct change pitch only. Speed sets the timing. One-shot still crosses the region once.";
 		lin(PLAY_START, 0.f, "Play - Start", "%", 0.f, 100.f);
 		lin(PLAY_LENGTH, 1.f, "Play - Length", "%", 0.f, 100.f);
 		lin(PLAY_GLIDE, 0.f, "Play - Glide", "", 0.f, 1.f);
@@ -759,7 +759,7 @@ struct XFXSamplerModule : Module {
 		lin(GRAIN_SPRAY, 0.1f, "Position spray", "%", 0.f, 50.f);
 		paramQuantities[GRAIN_SPRAY]->description = "Random start offset, up to this many percent of the buffer on either side of the start position.";
 		configParam(GRAIN_SCAN, -2.f, 2.f, 1.f, "Scan speed", "x");
-		paramQuantities[GRAIN_SCAN]->description = "How fast a grain moves through the buffer. Negative plays backwards, and a value within ±0.02 still plays at 1x.";
+		paramQuantities[GRAIN_SCAN]->description = "How fast the playhead moves through the region, on top of Speed. 0 holds it still so a Phasor can scrub. Negative plays backwards. Pitch does not change this rate.";
 		lin(GRAIN_SHAPE, 0.f, "Grain window shape", "%", 0.f, 100.f);
 		paramQuantities[GRAIN_SHAPE]->description = "0 percent is a smooth Hann window. 100 percent is a sharp rectangle.";
 		configParam<SamplerQuantity>(GRAIN_DETUNE, 0.f, 1.f, 0.f, "Random detune", "cents");
@@ -788,8 +788,10 @@ struct XFXSamplerModule : Module {
 		configSwitch(MONITOR_PARAM, 0.f, 1.f, 0.f, "Listen", {"Off", "On"});
 		paramQuantities[MONITOR_PARAM]->description = "Passes the input through to the output in all modes.";
 
-		for (int i = 0; i < kCvCount; i++)
+		for (int i = 0; i < kCvCount; i++) {
 			configParam(CV_ATTEN1 + i, -1.f, 1.f, 0.f, string::f("CV %d - Trim", i + 1), "%", 0.f, 100.f, 0.f);
+			paramQuantities[CV_ATTEN1 + i]->description = "Scales a parameter target. Phasor, Velocity, Divide, and Multiply read the 0 to 10 V cable directly, so this knob does not change them.";
+		}
 
 		configInput(IN_L_INPUT, "Left");
 		configInput(IN_R_INPUT, "Right");
@@ -1757,7 +1759,7 @@ struct XFXSamplerModule : Module {
 				desc = "Velocity";
 			}
 			else if (a == kTargetPhasor) {
-				desc = "Phasor";
+				desc = "Playhead position, 0 to 10 V. Trim does not scale this.";
 			}
 			else if (a == kTargetDivide) {
 				desc = "Divide";
@@ -3572,7 +3574,17 @@ struct XFXSamplerModule : Module {
 			// rise or PLAY starts at Start. The fit rate, not that phase,
 			// is what makes the region last N clocks.
 			if (phasorOn && win >= 2) {
-				voices[c].phase = (double)(phasorVolt[c] / 10.f) * (double)win;
+				// 0 V is the start of the region and 10 V is the end. The trim
+				// knob is not applied: this is a position, like Velocity.
+				double pos = (double)(phasorVolt[c] / 10.f) * (double)win;
+				if (pos < 0.0)
+					pos = 0.0;
+				if (pos >= (double)win)
+					pos = (double)win - 1e-4;
+				voices[c].phase = pos;
+				voices[c].analysis = pos;
+				voices[c].grainScanPos = pos;
+				voices[c].readPos = pos;
 				render.holdPhase = 1;
 			}
 			bool runVoice = false;
@@ -3684,6 +3696,14 @@ struct XFXSamplerModule : Module {
 				// is Speed, or Speed times the clock fit, and never Pitch.
 				int readEngine = jobRender[c].engine;
 				float step = readEngine == 1 ? jobTime[c] : (readEngine == 0 ? std::fabs(usedRate) : std::fabs(usedSpeed));
+				if (readEngine == 2) {
+					// One pass at the scan rate. Pitch is not part of the count,
+					// so +24 does not play the region four times.
+					float scan = jobRender[c].grainScan;
+					if (scan < 0.f)
+						scan = -scan;
+					step *= scan;
+				}
 				if (step < 1e-4f)
 					step = 1e-4f;
 				voices[c].played += (double)step;
@@ -11299,6 +11319,144 @@ int samplerCheckAll(const char* pluginDir) {
 			advanced += 1.f;
 		fails += samplerFail(advanced > 12.f / (float)n && advanced < 28.f / (float)n, "a slice jump then plays at the normal rate");
 		delete sliced;
+	}
+
+	{
+		// Granular one-shot at pitch +24 and speed 0.25 used to wrap the region
+		// 16 times, because the scan step included pitch and always wrapped.
+		const int region = 4800;
+		XFXSamplerModule* shot = new XFXSamplerModule;
+		shot->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+		shot->params[XFXSamplerModule::PLAY_ENGINE].setValue(2.f);
+		shot->params[XFXSamplerModule::PLAY_SPEED].setValue(0.25f);
+		shot->params[XFXSamplerModule::PLAY_PITCH].setValue(24.f);
+		shot->params[XFXSamplerModule::GRAIN_SCAN].setValue(1.f);
+		shot->params[XFXSamplerModule::GRAIN_SPRAY].setValue(0.f);
+		shot->params[XFXSamplerModule::GRAIN_DETUNE].setValue(0.f);
+		shot->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		shot->store.setLength(0, region);
+		for (int i = 0; i < region; i++)
+			shot->store.write(0, i, 0.0002f * (float)i, 0.0002f * (float)i);
+		shot->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		int wraps = 0;
+		double prev = 0.0;
+		double peak = 0.0;
+		for (int i = 0; i < 8000; i++) {
+			shot->process(pargs);
+			double pos = shot->voices[0].grainScanPos;
+			if (pos + 50.0 < prev)
+				wraps++;
+			if (pos > peak)
+				peak = pos;
+			prev = pos;
+		}
+		float midHead = shot->playheadNorm.load(std::memory_order_acquire);
+		int midStage = shot->voices[0].envStage;
+		fails += samplerFail(wraps == 0, "granular one-shot at +24 and 0.25x does not wrap");
+		fails += samplerFail(peak > 1500.0 && peak < 2800.0, "granular one-shot at +24 and 0.25x is one quarter through");
+		fails += samplerFail(midHead > 0.25f && midHead < 0.6f, "granular one-shot playhead matches that pass");
+		fails += samplerFail(midStage != 0, "granular one-shot is still playing at the speed rate");
+		for (int i = 0; i < 10000; i++) {
+			shot->process(pargs);
+			double pos = shot->voices[0].grainScanPos;
+			if (pos + 50.0 < prev)
+				wraps++;
+			if (pos > peak)
+				peak = pos;
+			prev = pos;
+		}
+		float lateHead = shot->playheadNorm.load(std::memory_order_acquire);
+		fails += samplerFail(wraps == 0, "granular one-shot does not wrap on the way to the end");
+		fails += samplerFail(lateHead > 0.85f && lateHead <= 1.f, "granular one-shot playhead reaches the end once");
+		fails += samplerFail(shot->voices[0].envStage != 0, "granular one-shot has not stopped early");
+		for (int i = 0; i < 8000; i++) {
+			shot->process(pargs);
+			double pos = shot->voices[0].grainScanPos;
+			if (pos + 50.0 < prev)
+				wraps++;
+			if (pos > peak)
+				peak = pos;
+			prev = pos;
+		}
+		fails += samplerFail(wraps == 0, "granular one-shot never wraps before it stops");
+		fails += samplerFail(peak > (double)region - 80.0, "granular one-shot reaches the end of the region once");
+		fails += samplerFail(shot->voices[0].envStage == 0, "granular one-shot stops at the end");
+		delete shot;
+
+		// Scan 0 used to be rewritten to 1x. It has to hold the playhead.
+		XFXSamplerModule* frozen = new XFXSamplerModule;
+		frozen->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		frozen->params[XFXSamplerModule::PLAY_ENGINE].setValue(2.f);
+		frozen->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+		frozen->params[XFXSamplerModule::GRAIN_SCAN].setValue(0.f);
+		frozen->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		frozen->store.setLength(0, region);
+		for (int i = 0; i < region; i++)
+			frozen->store.write(0, i, 0.0002f * (float)i, 0.f);
+		frozen->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		for (int i = 0; i < 2000; i++)
+			frozen->process(pargs);
+		double held = frozen->voices[0].grainScanPos;
+		float heldHead = frozen->playheadNorm.load(std::memory_order_acquire);
+		fails += samplerFail(held < 1.0, "granular scan 0 does not advance the playhead");
+		fails += samplerFail(heldHead >= 0.f && heldHead < 0.01f, "granular scan 0 keeps the display at the start");
+		delete frozen;
+
+		// Phasor is a direct 0-10 V position. Trim at 0 must not silence it, and
+		// Speed or Scan must not walk the playhead off the voltage.
+		for (int engine = 0; engine < 3; engine++) {
+			const char* eng = engine == 0 ? "OFF" : (engine == 1 ? "RESAMPLE" : "GRANULAR");
+			XFXSamplerModule* ph = new XFXSamplerModule;
+			ph->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+			ph->params[XFXSamplerModule::PLAY_ENGINE].setValue((float)engine);
+			ph->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+			ph->params[XFXSamplerModule::GRAIN_SCAN].setValue(1.f);
+			ph->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+			ph->params[XFXSamplerModule::CV_ATTEN1].setValue(0.f);
+			ph->cvAssign[0] = kTargetPhasor;
+			ph->inputs[XFXSamplerModule::CV1_INPUT].channels = 1;
+			ph->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+			ph->store.setLength(0, region);
+			for (int i = 0; i < region; i++)
+				ph->store.write(0, i, 0.0002f * (float)i, 0.0002f * (float)i);
+			ph->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+			float volts[3] = {2.5f, 5.f, 7.5f};
+			float expect[3] = {0.25f, 0.5f, 0.75f};
+			for (int s = 0; s < 3; s++) {
+				ph->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(volts[s], 0);
+				for (int i = 0; i < 32; i++)
+					ph->process(pargs);
+				float head = ph->playheadNorm.load(std::memory_order_acquire);
+				float out = ph->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+				float shown = head * (float)region;
+				float heard = out / (0.0002f * 5.f);
+				char msg[140];
+				std::snprintf(msg, sizeof msg, "%s phasor %.1f V sets the playhead", eng, volts[s]);
+				fails += samplerFail(std::fabs(head - expect[s]) < 0.02f, msg);
+				std::snprintf(msg, sizeof msg, "%s phasor audio matches the playhead", eng);
+				fails += samplerFail(std::fabs(shown - heard) < 3.f, msg);
+			}
+			ph->params[XFXSamplerModule::CV_ATTEN1].setValue(1.f);
+			ph->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(5.f, 0);
+			ph->process(pargs);
+			float trimmed = ph->playheadNorm.load(std::memory_order_acquire);
+			char msg[140];
+			std::snprintf(msg, sizeof msg, "%s phasor ignores the trim knob", eng);
+			fails += samplerFail(std::fabs(trimmed - 0.5f) < 0.02f, msg);
+			ph->params[XFXSamplerModule::PLAY_SPEED].setValue(0.f);
+			ph->params[XFXSamplerModule::GRAIN_SCAN].setValue(0.f);
+			ph->params[XFXSamplerModule::CV_ATTEN1].setValue(0.f);
+			ph->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(5.f, 0);
+			for (int i = 0; i < 64; i++)
+				ph->process(pargs);
+			float still = ph->playheadNorm.load(std::memory_order_acquire);
+			float out = ph->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+			std::snprintf(msg, sizeof msg, "%s phasor scrubs with speed 0 and scan 0", eng);
+			fails += samplerFail(std::fabs(still - 0.5f) < 0.02f, msg);
+			std::snprintf(msg, sizeof msg, "%s phasor is audible with speed 0 and scan 0", eng);
+			fails += samplerFail(std::fabs(out / (0.0002f * 5.f) - still * (float)region) < 3.f, msg);
+			delete ph;
+		}
 	}
 	releaseSamplerWidget(live);
 	delete preview;
