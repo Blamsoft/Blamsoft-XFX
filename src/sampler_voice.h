@@ -286,10 +286,17 @@ struct SamplerAlignMemo {
 	int specOrigin;
 	int specLength;
 	unsigned specGen;
+	// Per-sample work left for incremental alignment and grain starts.
+	// The module refills these before the voices run.
+	int rowBudget;
+	int grainBudget;
+	int rebuildBudget;
+	int polyVoices;
 	SamplerAlignMemo()
 		: valid(0), nominal(0.0), step(0.0), bestD(0.0), hop(0), radius(0), interp(0),
 		buffer(0), origin(0), length(0), gen(0), specOn(0), specTarget(0.0), specStep(0.0),
-		specHop(0), specRadius(0), specInterp(0), specBuffer(0), specOrigin(0), specLength(0), specGen(0) {}
+		specHop(0), specRadius(0), specInterp(0), specBuffer(0), specOrigin(0), specLength(0), specGen(0),
+		rowBudget(8), grainBudget(2), rebuildBudget(2), polyVoices(1) {}
 };
 
 struct SamplerRender {

@@ -1479,7 +1479,7 @@ struct XFXSamplerModule : Module {
 		if (sliceCount < 1)
 			sliceCount = 1;
 		if (sliceCount > 1 && win >= sliceCount) {
-			int sliceIndex = (int)(params[PLAY_SLICE].getValue() + 0.5f);
+			int sliceIndex = (int)(params[PLAY_SLICE].getValue() + cvOffset(PLAY_SLICE, 63.f) + 0.5f);
 			if (sliceIndex < 0)
 				sliceIndex = 0;
 			if (sliceIndex >= sliceCount)
@@ -3313,7 +3313,7 @@ struct XFXSamplerModule : Module {
 			engine = 0;
 		if (engine > 2)
 			engine = 2;
-		int sliceNow = (int)(params[PLAY_SLICE].getValue() + 0.5f);
+		int sliceNow = (int)(params[PLAY_SLICE].getValue() + cvOffset(PLAY_SLICE, 63.f) + 0.5f);
 		bool sliceJumped = lastSlice >= 0 && sliceNow != lastSlice;
 		bool windowMoved = lastWinOrigin >= 0 && lastWinLen >= 2 && (lastWinOrigin != origin || lastWinLen != win);
 		// Fit keeps the phase in window units, because the region is the
@@ -3878,6 +3878,10 @@ struct XFXSamplerModule : Module {
 			jobTime[c] = std::fabs(render.timeRate);
 			jobRender[c] = render;
 		}
+		alignMemo.polyVoices = voiceLimit;
+		alignMemo.rowBudget = voiceLimit > 1 ? 2 : 16;
+		alignMemo.grainBudget = voiceLimit > 1 ? 1 : 4;
+		alignMemo.rebuildBudget = voiceLimit > 1 ? 2 : 16;
 		for (int c = 0; c + 1 < voiceLimit; c += 2) {
 			if (jobRun[c])
 				samplerVoiceRender(voices[c], store, store.active, origin, win, jobRender[c], jobL[c], jobR[c]);
@@ -12631,6 +12635,101 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(late < 0.05f, "granular one-shot with pitch and speed apart stops at the end");
 		fails += samplerFail(scan > (double)frames - 2.0 && scan < (double)frames, "granular one-shot scan stays at the end instead of wrapping");
 		delete once;
+	}
+	{
+		for (int engine = 1; engine <= 2; engine++) {
+			XFXSamplerModule* chord = new XFXSamplerModule;
+			chord->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+			chord->params[XFXSamplerModule::PLAY_ENGINE].setValue((float)engine);
+			chord->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+			chord->params[XFXSamplerModule::PLAY_PITCH].setValue(0.f);
+			chord->params[XFXSamplerModule::GRAIN_SCAN].setValue(1.f);
+			chord->inputs[XFXSamplerModule::VOCT_INPUT].channels = 16;
+			chord->inputs[XFXSamplerModule::GATE_INPUT].channels = 16;
+			chord->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 16;
+			for (int c = 0; c < 16; c++) {
+				chord->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage((float)c / 12.f, c);
+				chord->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, c);
+			}
+			for (int i = 0; i < 8000; i++) {
+				float s = 0.4f * std::sin(2.f * 3.14159265f * 220.f * (float)i / 48000.f);
+				chord->store.write(0, i, s, s);
+			}
+			chord->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+			for (int i = 0; i < 2000; i++)
+				chord->process(pargs);
+			double worst = 0.0;
+			double sum = 0.0;
+			int worstAt = 0;
+			float peak = 0.f;
+			const int steps = 8000;
+			for (int i = 0; i < steps; i++) {
+				struct timespec t0, t1;
+				clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t0);
+				chord->process(pargs);
+				clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t1);
+				double us = (double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e3;
+				sum += us;
+				if (us > worst) {
+					worst = us;
+					worstAt = i;
+				}
+				float y = std::fabs(chord->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+				if (y > peak)
+					peak = y;
+			}
+			std::printf("poly16 engine %d mean %.1f us worst %.1f us at %d peak %.3f\n", engine, sum / (double)steps, worst, worstAt, peak);
+			fails += samplerFail(worst < 250.0, engine == 1 ? "16-voice RESAMPLE stays under 250 us" : "16-voice GRANULAR stays under 250 us");
+			fails += samplerFail(peak > 0.05f, engine == 1 ? "16-voice RESAMPLE still sounds" : "16-voice GRANULAR still sounds");
+			delete chord;
+		}
+	}
+	{
+		XFXSamplerModule* slice = new XFXSamplerModule;
+		slice->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		slice->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		slice->params[XFXSamplerModule::PLAY_SLICES].setValue(4.f);
+		slice->params[XFXSamplerModule::PLAY_SLICE].setValue(0.f);
+		slice->cvAssign[0] = XFXSamplerModule::PLAY_SLICE;
+		slice->params[XFXSamplerModule::CV_ATTEN1].setValue(1.f);
+		slice->inputs[XFXSamplerModule::CV1_INPUT].channels = 1;
+		slice->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		for (int i = 0; i < 4000; i++)
+			slice->store.write(0, i, 0.0002f * (float)i, 0.f);
+		slice->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		slice->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(0.f, 0);
+		for (int i = 0; i < 200; i++)
+			slice->process(pargs);
+		float low = slice->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+		slice->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(4.f, 0);
+		for (int i = 0; i < 400; i++)
+			slice->process(pargs);
+		float high = slice->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+		// 4 V with trim 1 and span 63 moves about 25 slices, clamped to the last of 4.
+		fails += samplerFail(high > low + 0.2f, "Play - Slice CV selects a later slice");
+		delete slice;
+	}
+	{
+		XFXSamplerModule* frozen = new XFXSamplerModule;
+		frozen->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		frozen->params[XFXSamplerModule::PLAY_ENGINE].setValue(2.f);
+		frozen->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		frozen->params[XFXSamplerModule::GRAIN_SCAN].setValue(0.f);
+		frozen->params[XFXSamplerModule::GRAIN_SPRAY].setValue(0.f);
+		frozen->params[XFXSamplerModule::GRAIN_POSITION].setValue(0.f);
+		frozen->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		for (int i = 0; i < 4000; i++)
+			frozen->store.write(0, i, 0.0002f * (float)i, 0.f);
+		frozen->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		for (int i = 0; i < 800; i++)
+			frozen->process(pargs);
+		float a = frozen->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+		frozen->params[XFXSamplerModule::GRAIN_POSITION].setValue(0.5f);
+		for (int i = 0; i < 800; i++)
+			frozen->process(pargs);
+		float b = frozen->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+		fails += samplerFail(std::fabs(b - a) > 0.05f, "granular Position scrubs while Scan is frozen");
+		delete frozen;
 	}
 	releaseSamplerWidget(live);
 	delete preview;

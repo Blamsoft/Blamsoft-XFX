@@ -834,9 +834,10 @@ static void alignScoreRows(SamplerVoice& voice, const float* tgtL, const float* 
 		float tl = tgtL[k];
 		float tr = tgtR[k];
 		int origin = voice.alignBase[k] - win0 - radius;
+		int stride = voice.alignStride > 1 ? voice.alignStride : 1;
 		if (voice.alignLinear) {
 			float frac = voice.alignW2[k];
-			for (int n = 0; n < nd; n++) {
+			for (int n = 0; n < nd; n += stride) {
 				int i = origin + n;
 				float l0 = L[i];
 				float l1 = L[i + 1];
@@ -853,7 +854,7 @@ static void alignScoreRows(SamplerVoice& voice, const float* tgtL, const float* 
 			float h1 = voice.alignW1[k];
 			float h2 = voice.alignW2[k];
 			float h3 = voice.alignW3[k];
-			for (int n = 0; n < nd; n++) {
+			for (int n = 0; n < nd; n += stride) {
 				int i = origin + n;
 				float sl = h0 * L[i - 1] + h1 * L[i] + h2 * L[i + 1] + h3 * L[i + 2];
 				float sr = h0 * R[i - 1] + h1 * R[i] + h2 * R[i + 1] + h3 * R[i + 2];
@@ -870,7 +871,8 @@ static void alignFinishRows(SamplerVoice& voice) {
 	double best = -1e300;
 	double bestD = 0.0;
 	double eTgt = voice.alignETgt;
-	for (int n = 0; n < nd; n++) {
+	int stride = voice.alignStride > 1 ? voice.alignStride : 1;
+	for (int n = 0; n < nd; n += stride) {
 		double ncc = voice.alignCorr[n] / sqrt(voice.alignEner[n] * eTgt + 1e-20);
 		considerAlign(ncc, n - radius, best, bestD);
 	}
@@ -892,8 +894,45 @@ static void alignConsumeRows(SamplerVoice& voice, const float* tgtL, const float
 	if (k1 > k)
 		alignScoreRows(voice, tgtL, tgtR, k, k1);
 	voice.alignK = k1;
-	if (k1 >= hop)
+	if (k1 >= hop) {
 		alignFinishRows(voice);
+		int stride = voice.alignStride;
+		if (stride > 1) {
+			int radius = voice.alignRadius;
+			int center = (int)voice.alignBestD;
+			double best = voice.alignBest;
+			double bestD = voice.alignBestD;
+			for (int d = center - stride; d <= center + stride; d++) {
+				if (d < -radius || d > radius)
+					continue;
+				double corr = 0.0;
+				double ener = 0.0;
+				int n = d + radius;
+				for (int k = 0; k < hop; k++) {
+					float tl = tgtL[k];
+					float tr = tgtR[k];
+					int origin = voice.alignBase[k] - voice.alignWin0 - radius;
+					int i = origin + n;
+					float sl, sr;
+					if (voice.alignLinear) {
+						float frac = voice.alignW2[k];
+						sl = voice.alignScratchL[i] + (voice.alignScratchL[i + 1] - voice.alignScratchL[i]) * frac;
+						sr = voice.alignScratchR[i] + (voice.alignScratchR[i + 1] - voice.alignScratchR[i]) * frac;
+					}
+					else {
+						sl = voice.alignW0[k] * voice.alignScratchL[i - 1] + voice.alignW1[k] * voice.alignScratchL[i] + voice.alignW2[k] * voice.alignScratchL[i + 1] + voice.alignW3[k] * voice.alignScratchL[i + 2];
+						sr = voice.alignW0[k] * voice.alignScratchR[i - 1] + voice.alignW1[k] * voice.alignScratchR[i] + voice.alignW2[k] * voice.alignScratchR[i + 1] + voice.alignW3[k] * voice.alignScratchR[i + 2];
+					}
+					corr += (double)sl * tl + (double)sr * tr;
+					ener += (double)sl * sl + (double)sr * sr;
+				}
+				double ncc = corr / sqrt(ener * voice.alignETgt + 1e-20);
+				considerAlign(ncc, d, best, bestD);
+			}
+			voice.alignBest = best;
+			voice.alignBestD = bestD;
+		}
+	}
 }
 
 static void alignConsume(SamplerVoice& voice, const float* tgtL, const float* tgtR, int budget) {
@@ -1079,6 +1118,8 @@ static void alignBegin(SamplerVoice& voice, SamplerAlignMemo* memo, SamplerStore
 	voice.alignLength = length;
 	voice.alignGen = store.gen[buffer].load();
 	voice.alignStride = radius > 512 ? 4 : 1;
+	if (memo && memo->polyVoices > 1 && voice.alignStride < 8)
+		voice.alignStride = 8;
 	voice.alignBest = -1e300;
 	voice.alignBestD = 0.0;
 	voice.alignETgt = targetEnergy(tgtL, tgtR, hop);
@@ -1105,6 +1146,8 @@ static void alignAdvance(SamplerVoice& voice, SamplerAlignMemo* memo, double rat
 		return;
 	voice.alignWalk += rate;
 	if (voice.alignOn && !voice.alignReady && voice.alignHop > 0) {
+		// One module shares a small row budget across voices. A chord cannot
+		// score every voice's offsets on the same sample.
 		const float* tgtL = voice.stretchL + voice.alignHop;
 		const float* tgtR = voice.stretchR + voice.alignHop;
 		if (voice.alignRows)
@@ -1144,7 +1187,19 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 		return;
 	}
 	int playHop = voice.stretchHop > 1 ? voice.stretchHop : 512;
-	if (voice.stretchAge <= 0 || voice.stretchAge >= playHop) {
+	bool rebuild = voice.stretchAge <= 0 || voice.stretchAge >= playHop;
+	// Equal hop lengths keep a chord rebuilding on the same sample. The
+	// current frame still has samples past the hop, so a voice can wait
+	// when this sample's rebuild budget is already used.
+	if (rebuild && render.alignMemo && render.alignMemo->polyVoices > 1 && voice.stretchHasPrev && voice.stretchHop > 1 && voice.stretchHop <= 512 && voice.stretchAge < voice.stretchFrame - 2) {
+		if (render.alignMemo->rebuildBudget <= 0)
+			rebuild = false;
+		else
+			render.alignMemo->rebuildBudget--;
+	}
+	if (!rebuild && voice.stretchFrame > 4 && voice.stretchAge >= voice.stretchFrame - 2)
+		rebuild = true;
+	if (rebuild) {
 		float pitch = render.pitchRatio;
 		if (pitch < 0.f)
 			pitch = -pitch;
@@ -1201,6 +1256,8 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 				if (voice.alignLastOk && fabs(voice.alignLastD) <= (double)radius)
 					center = voice.alignLastD;
 				int small = radius < 64 ? radius : 64;
+				if (memo && memo->polyVoices > 1 && small > 48)
+					small = 48;
 				double localD = 0.0;
 				if (alignSync(voice, store, buffer, origin, length, tgtL, tgtR, nominal + center, step, hop, small, render.interp, localD))
 					bestD = center + localD;
@@ -1239,6 +1296,10 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 	int age = voice.stretchAge;
 	int hop = voice.stretchHop > 1 ? voice.stretchHop : playHop;
 	int frame = voice.stretchFrame > 1 ? voice.stretchFrame : hop * 2;
+	if (age >= frame)
+		age = frame - 1;
+	if (age < 0)
+		age = 0;
 	double dirNow = render.timeRate < 0.f ? -1.0 : 1.0;
 	float pitchNow = render.pitchRatio;
 	if (pitchNow < 0.f)
@@ -1355,25 +1416,38 @@ static void renderGrain(SamplerVoice& voice, SamplerStore& store, int buffer, in
 					if (prev < 0 || voice.grainAge[p] < voice.grainAge[prev])
 						prev = p;
 				}
-				if (prev >= 0) {
+				if (prev >= 0 && (!render.alignMemo || render.alignMemo->grainBudget > 0)) {
+					if (render.alignMemo)
+						render.alignMemo->grainBudget--;
 					int bestD = 0;
 					double bestC = -1e300;
-					for (int d = -256; d <= 256; d++) {
-						double corr = 0.0;
-						double ea = 0.0;
-						double eb = 0.0;
-						for (int k = 0; k < 32; k++) {
-							float al, ar, bl, br;
-							readAt(store, buffer, origin, length, (int)floor(start + (double)d + (double)k * (double)inc), al, ar);
-							readAt(store, buffer, origin, length, (int)floor(voice.grainPos[prev] + (double)k * (double)voice.grainInc[prev]), bl, br);
-							corr += (double)al * bl + (double)ar * br;
-							ea += (double)al * al + (double)ar * ar;
-							eb += (double)bl * bl + (double)br * br;
-						}
-						double ncc = corr / sqrt(ea * eb + 1e-20);
-						if (ncc > bestC) {
-							bestC = ncc;
-							bestD = d;
+					// Coarse step 16 across ±256, then ±8 around that peak.
+					// Twelve samples are enough to keep the overlap in phase.
+					for (int pass = 0; pass < 2; pass++) {
+						int d0 = pass == 0 ? -256 : bestD - 8;
+						int d1 = pass == 0 ? 256 : bestD + 8;
+						int stepD = pass == 0 ? 16 : 1;
+						if (d0 < -256)
+							d0 = -256;
+						if (d1 > 256)
+							d1 = 256;
+						for (int d = d0; d <= d1; d += stepD) {
+							double corr = 0.0;
+							double ea = 0.0;
+							double eb = 0.0;
+							for (int k = 0; k < 12; k++) {
+								float al, ar, bl, br;
+								readAt(store, buffer, origin, length, (int)floor(start + (double)d + (double)k * (double)inc), al, ar);
+								readAt(store, buffer, origin, length, (int)floor(voice.grainPos[prev] + (double)k * (double)voice.grainInc[prev]), bl, br);
+								corr += (double)al * bl + (double)ar * br;
+								ea += (double)al * al + (double)ar * ar;
+								eb += (double)bl * bl + (double)br * br;
+							}
+							double ncc = corr / sqrt(ea * eb + 1e-20);
+							if (ncc > bestC) {
+								bestC = ncc;
+								bestD = d;
+							}
 						}
 					}
 					start += (double)bestD;
@@ -1648,21 +1722,11 @@ void samplerVoiceRender(SamplerVoice& voice, SamplerStore& store, int buffer, in
 		// Scan, so Pitch, V/Oct, and Speed can differ without dropping Size,
 		// Density, Position, Spray, Shape, Detune, or Spread. One-shot still
 		// stops at the end of the window inside renderGrain.
-		float headRate = render.timeRate * render.grainScan;
-		if (fabsf(headRate) < 1e-5f) {
-			float l = 0.f;
-			float r = 0.f;
-			readLoop(voice, store, buffer, origin, length, voice.grainScanPos, render.interp, 1, l, r);
-			voice.readPos = voice.grainScanPos;
-			voice.readValid = 1;
-			dryL = l * voice.level;
-			dryR = r * voice.level;
-		}
-		else {
-			renderGrain(voice, store, buffer, origin, length, render, dryL, dryR);
-			voice.phase = voice.grainScanPos;
-			voice.analysis = voice.grainScanPos;
-		}
+		// Scan 0 still runs the grain cloud so Position and Spray move the
+		// frozen read. The scan itself stays put.
+		renderGrain(voice, store, buffer, origin, length, render, dryL, dryR);
+		voice.phase = voice.grainScanPos;
+		voice.analysis = voice.grainScanPos;
 	}
 	else
 		renderTape(voice, store, buffer, origin, length, render, dryL, dryR);
