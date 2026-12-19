@@ -1884,6 +1884,20 @@ struct XFXSamplerModule : Module {
 			fadeFrames = 1;
 		swapTotal = fadeFrames;
 		swapLeft = fadeFrames;
+		// An idle swap has nothing to fade. Reading the old slot from phase 0
+		// would burst the previous buffer while the new one is silent.
+		int mode = (int)(params[PLAY_MODE].getValue() + 0.5f);
+		bool sounding = playOn && (mode == kModeLoop || mode == kModeLoopGate);
+		if (!sounding) {
+			for (int c = 0; c < kSamplerVoices; c++) {
+				if (voices[c].envStage != 0) {
+					sounding = true;
+					break;
+				}
+			}
+		}
+		if (!sounding)
+			swapLeft = 0;
 		loopClock = 0.0;
 		armSeek = 1;
 		for (int c = 0; c < kSamplerVoices; c++)
@@ -2268,6 +2282,11 @@ struct XFXSamplerModule : Module {
 			return false;
 		bool wrapped = false;
 		for (int c = 0; c < kSamplerVoices; c++) {
+			// Idle voices sit at phase 0. Moving Start must not treat them as
+			// a playhead that fell out of the window.
+			bool live = voices[c].readValid || voices[c].envStage != 0 || (looping && c == 0);
+			if (!live)
+				continue;
 			auto norm = [&](double pos, int span) {
 				double s = (double)span;
 				if (s < 1.0)
@@ -2295,8 +2314,21 @@ struct XFXSamplerModule : Module {
 				newPhase = abs - start;
 			else {
 				left = true;
-				if (!looping)
+				if (!looping) {
+					// Stay on the edge. Parking at the end used to wrap and
+					// replay the one-shot from the start.
 					newPhase = abs < start ? 0.0 : (double)win - 1.0;
+					if (voices[c].envStage != 0) {
+						float rate = sampleRateHeld > 0 ? (float)sampleRateHeld : 48000.f;
+						int fade = (int)(0.005f * rate + 0.5f);
+						if (fade < 8)
+							fade = 8;
+						voices[c].envStage = 3;
+						voices[c].endRelease = 1;
+						voices[c].releaseLeft = fade;
+						voices[c].releaseStep = voices[c].env / (float)fade;
+					}
+				}
 				else
 					newPhase = reverse ? (double)win - 1.0 : 0.0;
 			}
@@ -3302,7 +3334,18 @@ struct XFXSamplerModule : Module {
 				oldAbs[c] = (double)oldOrigin + pos;
 			}
 			bool wrapped = holdPlayhead(oldOrigin, lastWinLen, origin, win, looping, reverse, engine);
-			if (wrapped && play && !wantRec) {
+			bool audible = looping && play;
+			if (!audible) {
+				for (int c = 0; c < kSamplerVoices; c++) {
+					if (voices[c].envStage != 0) {
+						audible = true;
+						break;
+					}
+				}
+			}
+			// A seam that is still fading must finish. Re-arming it every
+			// sample while the knob moves keeps the old audio alive.
+			if (wrapped && audible && !wantRec && seamLeft <= 0) {
 				int fade = (int)(0.008f * args.sampleRate + 0.5f);
 				if (fade < 8)
 					fade = 8;
@@ -3313,8 +3356,19 @@ struct XFXSamplerModule : Module {
 					seamPhase[c] = oldAbs[c];
 			}
 		}
-		else if ((windowMoved || sliceJumped) && play && !wantRec && lastWinLen >= 2)
-			armSeam(32);
+		else if ((windowMoved || sliceJumped) && !wantRec && lastWinLen >= 2 && seamLeft <= 0) {
+			bool audible = (playMode == kModeLoop || playMode == kModeLoopGate) && play;
+			if (!audible) {
+				for (int c = 0; c < kSamplerVoices; c++) {
+					if (voices[c].envStage != 0) {
+						audible = true;
+						break;
+					}
+				}
+			}
+			if (audible)
+				armSeam(32);
+		}
 		lastWinOrigin = origin;
 		lastWinLen = win;
 		lastSlice = sliceNow;
@@ -3595,6 +3649,9 @@ struct XFXSamplerModule : Module {
 					voices[c].played = 0.0;
 					voices[c].env = 0.f;
 					voices[c].envStage = 1;
+					voices[c].endRelease = 0;
+					voices[c].releaseLeft = 0;
+					voices[c].releaseStep = 0.f;
 				}
 				if ((playMode == kModeOneShotGate || playMode == kModeLoopGate) && falling && voices[c].envStage != 0 && voices[c].envStage != 3)
 					voices[c].envStage = 3;
@@ -3837,7 +3894,8 @@ struct XFXSamplerModule : Module {
 			float usedRate = jobRate[c];
 			float usedSpeed = jobSpeed[c];
 			bool gate = jobGate[c];
-			if (swapLeft > 0 && swapLen >= 2) {
+			bool voiceSounding = voices[c].envStage != 0 || ((playMode == kModeLoop || playMode == kModeLoopGate) && play);
+			if (swapLeft > 0 && swapLen >= 2 && (voiceSounding || std::fabs(voices[c].lastL) > 1e-6f || std::fabs(voices[c].lastR) > 1e-6f)) {
 				float t = swapTotal > 0 ? (float)swapLeft / (float)swapTotal : 0.f;
 				if (t < 0.f)
 					t = 0.f;
@@ -3878,7 +3936,8 @@ struct XFXSamplerModule : Module {
 			}
 			// The seam blends the raw loop point back in. Tape is reading that
 			// point; a pitched or stretched voice is not, and the blend clicks.
-			if (play && seamLeft > 0 && seamLen >= 2) {
+			bool seamAudible = ((playMode == kModeLoop || playMode == kModeLoopGate) && play) || voices[c].envStage != 0;
+			if (seamAudible && seamLeft > 0 && seamLen >= 2) {
 				float ol, orr;
 				if (engine == 0) {
 					double pos = seamPhase[c];
@@ -3942,27 +4001,81 @@ struct XFXSamplerModule : Module {
 						while (voices[c].played >= (double)win)
 							voices[c].played -= (double)win;
 					}
-					else {
+					else if ((playMode == kModeOneShot || playMode == kModeOneShotGate) && !voices[c].endRelease) {
+						// Hold the end fade until attack has risen. A long
+						// release on a short window used to enter release at 0.
+						if (voices[c].envStage == 2 || voices[c].env >= 1.f) {
+							voices[c].envStage = 3;
+							voices[c].endRelease = 1;
+							voices[c].releaseLeft = 1;
+							voices[c].releaseStep = voices[c].env;
+						}
+					}
+					else if (!voices[c].endRelease) {
 						voices[c].envStage = 3;
 					}
 				}
-				if ((playMode == kModeOneShot || playMode == kModeOneShotGate) && (voices[c].envStage == 1 || voices[c].envStage == 2)) {
-					double remain = ((double)win - voices[c].played) / (double)step;
-					if (remain <= (double)relN)
-						voices[c].envStage = 3;
+				double windowSamples = (double)win / (double)step;
+				int attackSpan = atkN;
+				if ((double)atkN + (double)relN > windowSamples) {
+					int cap = (int)(windowSamples * 0.5);
+					if (cap < 1)
+						cap = 1;
+					if (attackSpan > cap)
+						attackSpan = cap;
 				}
 				if (voices[c].envStage == 1) {
-					voices[c].env += 1.f / (float)atkN;
+					voices[c].env += 1.f / (float)attackSpan;
 					if (voices[c].env >= 1.f) {
 						voices[c].env = 1.f;
 						voices[c].envStage = 2;
 					}
 				}
-				else if (voices[c].envStage == 3) {
-					voices[c].env -= 1.f / (float)relN;
+				// Attack rises before any end-of-window release. Starting that
+				// release on sample 0 left the envelope at zero.
+				if ((playMode == kModeOneShot || playMode == kModeOneShotGate) && voices[c].envStage == 2) {
+					double remain = ((double)win - voices[c].played) / (double)step;
+					bool attackDone = voices[c].env >= 1.f || voices[c].played >= (double)attackSpan;
+					if (attackDone && remain <= (double)relN) {
+						voices[c].envStage = 3;
+						voices[c].endRelease = 1;
+						double fade = (double)relN;
+						if (remain < fade)
+							fade = remain;
+						if (fade < 1.0)
+							fade = 1.0;
+						voices[c].releaseLeft = (int)(fade + 0.5);
+						if (voices[c].releaseLeft < 1)
+							voices[c].releaseLeft = 1;
+						voices[c].releaseStep = voices[c].env / (float)voices[c].releaseLeft;
+					}
+				}
+				else if (voices[c].envStage == 1 && (playMode == kModeOneShot || playMode == kModeOneShotGate) && (double)atkN + (double)relN > windowSamples && voices[c].played >= (double)attackSpan) {
+					// The capped attack has reached its peak. Fade from here
+					// across whatever window is left.
+					double remain = ((double)win - voices[c].played) / (double)step;
+					voices[c].envStage = 3;
+					voices[c].endRelease = 1;
+					double fade = remain;
+					if (fade < 1.0)
+						fade = 1.0;
+					voices[c].releaseLeft = (int)(fade + 0.5);
+					if (voices[c].releaseLeft < 1)
+						voices[c].releaseLeft = 1;
+					voices[c].releaseStep = voices[c].env / (float)voices[c].releaseLeft;
+				}
+				if (voices[c].envStage == 3) {
+					if (voices[c].endRelease && voices[c].releaseLeft > 0) {
+						voices[c].env -= voices[c].releaseStep;
+						voices[c].releaseLeft--;
+					}
+					else
+						voices[c].env -= 1.f / (float)relN;
 					if (voices[c].env <= 0.f) {
 						voices[c].env = 0.f;
 						voices[c].envStage = 0;
+						voices[c].endRelease = 0;
+						voices[c].releaseLeft = 0;
 						for (int g = 0; g < kSamplerGrains; g++) {
 							voices[c].grainLen[g] = 0;
 							voices[c].grainAge[g] = 0;
@@ -12254,6 +12367,179 @@ int samplerCheckAll(const char* pluginDir) {
 		samplerWaveBand(55.f, cy, amp);
 		fails += samplerFail(cy - amp >= 13.f && cy + amp <= 51.f, "a full peak stays below the caption and above the frame");
 		delete wave;
+	}
+	{
+		// Idle A/B swap must stay silent in every engine and play mode.
+		int silent = 1;
+		for (int engine = 0; engine < 3 && silent; engine++) {
+			for (int mode = 0; mode < 4 && silent; mode++) {
+				XFXSamplerModule* sw = new XFXSamplerModule;
+				sw->params[XFXSamplerModule::PLAY_ENGINE].setValue((float)engine);
+				sw->params[XFXSamplerModule::PLAY_MODE].setValue((float)mode);
+				sw->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+				sw->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
+				sw->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+				for (int b = 0; b < 2; b++) {
+					for (int i = 0; i < 4000; i++) {
+						float s = 0.8f * std::sin(2.f * 3.14159265f * 220.f * (float)i / 48000.f);
+						sw->store.write(b, i, s, s);
+					}
+				}
+				for (int i = 0; i < 32; i++)
+					sw->process(pargs);
+				sw->params[XFXSamplerModule::FN_SWAP].setValue(1.f);
+				float peak = 0.f;
+				for (int i = 0; i < 800; i++) {
+					sw->process(pargs);
+					float y = std::fabs(sw->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+					if (y > peak)
+						peak = y;
+				}
+				if (peak > 1e-4f)
+					silent = 0;
+				delete sw;
+			}
+		}
+		fails += samplerFail(silent, "idle A/B swap stays silent in every engine and mode");
+	}
+	{
+		XFXSamplerModule* shot = new XFXSamplerModule;
+		shot->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+		shot->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		shot->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+		shot->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		for (int i = 0; i < 2400; i++) {
+			float s = 0.7f * std::sin(2.f * 3.14159265f * 330.f * (float)i / 48000.f);
+			shot->store.write(0, i, s, s);
+		}
+		shot->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		for (int i = 0; i < 4000; i++)
+			shot->process(pargs);
+		float revived = 0.f;
+		for (int i = 0; i < 600; i++) {
+			shot->params[XFXSamplerModule::PLAY_START].setValue(0.05f + 0.2f * (float)(i % 20) / 20.f);
+			shot->params[XFXSamplerModule::PLAY_LENGTH].setValue(0.4f + 0.2f * (float)(i % 15) / 15.f);
+			shot->process(pargs);
+			float y = std::fabs(shot->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+			if (y > revived)
+				revived = y;
+		}
+		fails += samplerFail(revived < 1e-3f, "moving Start and Length after a one-shot ends stays silent");
+		delete shot;
+	}
+	{
+		XFXSamplerModule* hold = new XFXSamplerModule;
+		hold->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+		hold->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		hold->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+		hold->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.2f);
+		hold->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		for (int i = 0; i < 8000; i++) {
+			float s = (i < 4000) ? 0.6f : -0.6f;
+			hold->store.write(0, i, s, s);
+		}
+		hold->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		for (int i = 0; i < 5000; i++)
+			hold->process(pargs);
+		double before = hold->voices[0].readPos;
+		hold->params[XFXSamplerModule::PLAY_LENGTH].setValue(0.4f);
+		hold->process(pargs);
+		double after = hold->voices[0].readPos;
+		fails += samplerFail(before > 4000.0 && after > 100.0, "shortening Length past the one-shot playhead does not replay from the start");
+		delete hold;
+	}
+	{
+		XFXSamplerModule* gate = new XFXSamplerModule;
+		gate->params[XFXSamplerModule::PLAY_MODE].setValue(1.f);
+		gate->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		gate->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
+		gate->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+		gate->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		gate->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+		for (int i = 0; i < 8000; i++) {
+			float s = 0.5f * std::sin(2.f * 3.14159265f * 180.f * (float)i / 48000.f);
+			gate->store.write(0, i, s, s);
+		}
+		gate->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		for (int i = 0; i < 800; i++)
+			gate->process(pargs);
+		float prev = gate->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+		float jump = 0.f;
+		for (int i = 0; i < 200; i++) {
+			gate->params[XFXSamplerModule::PLAY_START].setValue(0.02f + 0.001f * (float)i);
+			gate->process(pargs);
+			float y = gate->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+			float d = std::fabs(y - prev);
+			if (d > jump)
+				jump = d;
+			prev = y;
+		}
+		fails += samplerFail(jump < 0.45f, "moving Start during a gated note crossfades without a hard click");
+		delete gate;
+	}
+	{
+		int heard = 1;
+		const int lens[] = {24000, 96000, 192000};
+		for (int n = 0; n < 3; n++) {
+			XFXSamplerModule* rel = new XFXSamplerModule;
+			rel->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+			rel->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+			rel->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(1.f);
+			rel->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+			int frames = lens[n];
+			for (int i = 0; i < frames; i++) {
+				float s = 0.6f * std::sin(2.f * 3.14159265f * 200.f * (float)i / 48000.f);
+				rel->store.write(0, i, s, s);
+			}
+			rel->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+			float peak = 0.f;
+			float tail = 0.f;
+			for (int i = 0; i < frames + 2000; i++) {
+				rel->process(pargs);
+				float y = std::fabs(rel->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+				if (y > peak)
+					peak = y;
+				if (i > frames)
+					tail = y;
+			}
+			if (!(peak > 0.4f && tail < 0.05f))
+				heard = 0;
+			delete rel;
+		}
+		fails += samplerFail(heard, "one-shot with Release at 1 plays and fades instead of staying silent");
+	}
+	{
+		int ok = 1;
+		struct Case { float rel; float len; float atk; };
+		Case cases[] = {{0.5f, 0.05f, 0.f}, {0.6f, 0.10f, 0.f}, {1.f, 0.08f, 1.f}};
+		for (int n = 0; n < 3; n++) {
+			XFXSamplerModule* g = new XFXSamplerModule;
+			g->params[XFXSamplerModule::PLAY_MODE].setValue(1.f);
+			g->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+			g->params[XFXSamplerModule::PLAY_LENGTH].setValue(cases[n].len);
+			g->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(cases[n].rel);
+			g->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(cases[n].atk);
+			g->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+			g->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+			for (int i = 0; i < 48000; i++) {
+				float s = 0.6f * std::sin(2.f * 3.14159265f * 240.f * (float)i / 48000.f);
+				g->store.write(0, i, s, s);
+			}
+			g->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+			float peak = 0.f;
+			int window = (int)(cases[n].len * 48000.f) + 4000;
+			for (int i = 0; i < window; i++) {
+				g->process(pargs);
+				float y = std::fabs(g->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+				if (y > peak)
+					peak = y;
+			}
+			float end = std::fabs(g->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+			if (!(peak > 0.15f && end < peak * 0.5f))
+				ok = 0;
+			delete g;
+		}
+		fails += samplerFail(ok, "short gated one-shots with long release still play and fade");
 	}
 	releaseSamplerWidget(live);
 	delete preview;

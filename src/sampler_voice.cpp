@@ -475,10 +475,19 @@ static void renderTape(SamplerVoice& voice, SamplerStore& store, int buffer, int
 		return;
 	}
 	double len = (double)length;
-	while (voice.phase >= len)
-		voice.phase -= len;
-	while (voice.phase < 0.0)
-		voice.phase += len;
+	// One-shot holds the end. Wrapping here replays the sample from the start.
+	if (render.looping) {
+		while (voice.phase >= len)
+			voice.phase -= len;
+		while (voice.phase < 0.0)
+			voice.phase += len;
+	}
+	else {
+		if (voice.phase < 0.0)
+			voice.phase = 0.0;
+		if (voice.phase > len - 1e-4)
+			voice.phase = len - 1e-4;
+	}
 	voice.readPos = voice.phase;
 	voice.readValid = 1;
 	float l, r;
@@ -488,10 +497,18 @@ static void renderTape(SamplerVoice& voice, SamplerStore& store, int buffer, int
 	readLoop(voice, store, buffer, origin, length, voice.phase, render.interp, forward, l, r);
 	if (!render.holdPhase) {
 		voice.phase += (double)rate;
-		while (voice.phase >= len)
-			voice.phase -= len;
-		while (voice.phase < 0.0)
-			voice.phase += len;
+		if (render.looping) {
+			while (voice.phase >= len)
+				voice.phase -= len;
+			while (voice.phase < 0.0)
+				voice.phase += len;
+		}
+		else {
+			if (voice.phase < 0.0)
+				voice.phase = 0.0;
+			if (voice.phase > len - 1e-4)
+				voice.phase = len - 1e-4;
+		}
 	}
 	out[0] = l * voice.level;
 	out[1] = r * voice.level;
@@ -1136,10 +1153,18 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 		double dir = render.timeRate < 0.f ? -1.0 : 1.0;
 		double speed = render.timeRate < 0.f ? -(double)render.timeRate : (double)render.timeRate;
 		double len = (double)length;
-		while (voice.analysis >= len)
-			voice.analysis -= len;
-		while (voice.analysis < 0.0)
-			voice.analysis += len;
+		if (render.looping) {
+			while (voice.analysis >= len)
+				voice.analysis -= len;
+			while (voice.analysis < 0.0)
+				voice.analysis += len;
+		}
+		else {
+			if (voice.analysis < 0.0)
+				voice.analysis = 0.0;
+			if (voice.analysis > len - 1e-4)
+				voice.analysis = len - 1e-4;
+		}
 		double nominal = voice.analysis;
 		double step = (double)pitch * dir;
 		int frame = stretchFrameFor(pitch);

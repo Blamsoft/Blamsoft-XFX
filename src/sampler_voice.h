@@ -99,6 +99,11 @@ struct SamplerVoice {
 	float lastR;
 	double played;
 	int endTrig;
+	// End-of-window or leave-window release. Gate-off release leaves this 0
+	// and keeps the Release knob's own ramp.
+	int endRelease;
+	int releaseLeft;
+	float releaseStep;
 	// Length of the restart crossfade, in samples. tailLeft counts down from it.
 	int tailN;
 	int ratioNote;
@@ -190,6 +195,9 @@ struct SamplerVoice {
 		lastR = 0.f;
 		played = 0.0;
 		endTrig = 0;
+		endRelease = 0;
+		releaseLeft = 0;
+		releaseStep = 0.f;
 		tailN = 0;
 		ratioNote = -999;
 		ratioPitch = 0.f;
