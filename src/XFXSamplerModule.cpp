@@ -4683,11 +4683,29 @@ struct LcdCell : ParamWidget {
 	}
 };
 
+// Recorded modular audio is stored at volts/5, so a healthy take peaks
+// well under 1. Scale the overview to the buffer peak, with a floor so
+// near-silence stays flat. 0.43 of the height is the peak half-height.
+static float samplerWaveLevel(float columnPeak, float bufferPeak) {
+	float denom = bufferPeak > 0.1f ? bufferPeak : 0.1f;
+	float e = columnPeak / denom;
+	if (e < 0.f)
+		e = 0.f;
+	if (e > 1.f)
+		e = 1.f;
+	return e;
+}
+
 struct WaveDisplay : Widget {
 	XFXSamplerModule* module = NULL;
+	unsigned waveGen = 0;
+	int waveBuf = -1;
+	int waveFrames = 0;
+	float wavePeak = 0.f;
+	float waveCol[129];
 	void draw(const DrawArgs& args) override {
 		float mid = box.size.y * 0.55f;
-		float amp = box.size.y * 0.35f;
+		float amp = box.size.y * 0.43f;
 		int columns = 128;
 		int headBuffer = 0;
 		float headCh[kSamplerVoices];
@@ -4707,22 +4725,41 @@ struct WaveDisplay : Widget {
 		int cols = columns;
 		if (cols < 2)
 			cols = 2;
-		for (int i = 0; i <= cols; i++) {
-			float x = left + (right - left) * (float)i / (float)cols;
-			float e = 0.f;
-			if (frames > 1 && module) {
+		if (cols > 128)
+			cols = 128;
+		unsigned gen = module ? module->store.gen[headBuffer].load() : 0;
+		if (module && frames > 1 && (waveBuf != headBuffer || waveFrames != frames || waveGen != gen)) {
+			waveBuf = headBuffer;
+			waveFrames = frames;
+			waveGen = gen;
+			wavePeak = 0.f;
+			for (int i = 0; i <= cols; i++) {
 				int f0 = (int)((double)i / (double)cols * (double)frames);
 				int f1 = (int)((double)(i + 1) / (double)cols * (double)frames);
 				if (f0 < 0)
 					f0 = 0;
 				if (f1 > frames)
 					f1 = frames;
-				e = module->store.envMax(headBuffer, f0, f1);
-				if (e < 0.f)
-					e = 0.f;
-				if (e > 1.f)
-					e = 1.f;
+				if (f1 <= f0)
+					f1 = f0 + 1;
+				float peak = 0.f;
+				for (int f = f0; f < f1 && f < frames; f++) {
+					float l = 0.f, r = 0.f;
+					module->store.read(headBuffer, f, l, r);
+					float a = std::fabs(l) > std::fabs(r) ? std::fabs(l) : std::fabs(r);
+					if (a > peak)
+						peak = a;
+				}
+				waveCol[i] = peak;
+				if (peak > wavePeak)
+					wavePeak = peak;
 			}
+		}
+		for (int i = 0; i <= cols; i++) {
+			float x = left + (right - left) * (float)i / (float)cols;
+			float e = 0.f;
+			if (frames > 1 && module && waveBuf == headBuffer)
+				e = samplerWaveLevel(waveCol[i], wavePeak);
 			if (i == 0)
 				nvgMoveTo(args.vg, x, mid - amp * e);
 			else
@@ -4731,19 +4768,8 @@ struct WaveDisplay : Widget {
 		for (int i = cols; i >= 0; i--) {
 			float x = left + (right - left) * (float)i / (float)cols;
 			float e = 0.f;
-			if (frames > 1 && module) {
-				int f0 = (int)((double)i / (double)cols * (double)frames);
-				int f1 = (int)((double)(i + 1) / (double)cols * (double)frames);
-				if (f0 < 0)
-					f0 = 0;
-				if (f1 > frames)
-					f1 = frames;
-				e = module->store.envMax(headBuffer, f0, f1);
-				if (e < 0.f)
-					e = 0.f;
-				if (e > 1.f)
-					e = 1.f;
-			}
+			if (frames > 1 && module && waveBuf == headBuffer)
+				e = samplerWaveLevel(waveCol[i], wavePeak);
 			nvgLineTo(args.vg, x, mid + amp * e);
 		}
 		nvgClosePath(args.vg);
@@ -12123,6 +12149,94 @@ int samplerCheckAll(const char* pluginDir) {
 		}
 		fails += samplerFail(loud > 0.05f, "dynamic overdub writes input over the threshold");
 		delete gate;
+	}
+	{
+		// RESAMPLE loop at Kent's speed. A wrap used to miss the prepared
+		// search and run a full alignment inside one sample.
+		XFXSamplerModule* spike = new XFXSamplerModule;
+		spike->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		spike->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+		spike->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		spike->params[XFXSamplerModule::PLAY_SPEED].setValue(0.5413f);
+		spike->params[XFXSamplerModule::PLAY_PITCH].setValue(0.f);
+		spike->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		const int n = 55434;
+		for (int i = 0; i < n; i++) {
+			float s = 0.4f * std::sin(2.f * 3.14159265f * 220.f * (float)i / 48000.f);
+			spike->store.write(0, i, s, s);
+		}
+		spike->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		samplerAlignFullSearchReset();
+		for (int i = 0; i < 2000; i++)
+			spike->process(pargs);
+		double worst = 0.0;
+		double sum = 0.0;
+		int wraps = 0;
+		int worstAt = 0;
+		double prev = spike->voices[0].analysis;
+		const int steps = 48000 * 6;
+		for (int i = 0; i < steps; i++) {
+			struct timespec t0, t1;
+			clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t0);
+			spike->process(pargs);
+			clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t1);
+			double us = (double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e3;
+			sum += us;
+			if (us > worst) {
+				worst = us;
+				worstAt = i;
+			}
+			double now = spike->voices[0].analysis;
+			if (now + 1000.0 < prev)
+				wraps++;
+			prev = now;
+		}
+		double mean = sum / (double)steps;
+		std::printf("resample loop speed 0.5413 wraps %d mean %.1f us worst %.1f us at %d full searches %d\n", wraps, mean, worst, worstAt, samplerAlignFullSearchCount());
+		fails += samplerFail(wraps >= 2, "resample loop crosses several wraps at speed 0.5413");
+		fails += samplerFail(samplerAlignFullSearchCount() == 0, "resample loop wrap does not run a full alignment search");
+		fails += samplerFail(worst < 250.0, "resample loop wrap stays under 250 us");
+		spike->params[XFXSamplerModule::FN_ODUB].setValue(1.f);
+		spike->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+		spike->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(1.f, 0);
+		samplerAlignFullSearchReset();
+		worst = 0.0;
+		for (int i = 0; i < 48000; i++) {
+			struct timespec t0, t1;
+			clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t0);
+			spike->process(pargs);
+			clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t1);
+			double us = (double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e3;
+			if (us > worst)
+				worst = us;
+		}
+		std::printf("resample overdub worst %.1f us full searches %d\n", worst, samplerAlignFullSearchCount());
+		fails += samplerFail(samplerAlignFullSearchCount() == 0, "overdub into the playing slot does not run a full alignment search");
+		fails += samplerFail(worst < 250.0, "overdub into the playing slot stays under 250 us");
+		delete spike;
+	}
+	{
+		float recorded = samplerWaveLevel(0.275f, 0.3585f);
+		float loaded = samplerWaveLevel(0.95f, 0.95f);
+		float quiet = samplerWaveLevel(0.02f, 0.02f);
+		fails += samplerFail(recorded > 0.7f && recorded <= 1.f, "a 1.8 V recorded take draws near full height");
+		fails += samplerFail(loaded > 0.95f && loaded <= 1.f, "a full-scale WAV draws near full height");
+		fails += samplerFail(quiet < 0.25f, "near-silence stays flat on the waveform");
+		XFXSamplerModule* wave = new XFXSamplerModule;
+		for (int i = 0; i < 4800; i++) {
+			float s = 0.3585f * std::sin(2.f * 3.14159265f * 440.f * (float)i / 48000.f);
+			wave->store.write(0, i, s, s);
+		}
+		float peak = 0.f;
+		for (int i = 0; i < 4800; i++) {
+			float l = 0.f, r = 0.f;
+			wave->store.read(0, i, l, r);
+			float a = std::fabs(l);
+			if (a > peak)
+				peak = a;
+		}
+		fails += samplerFail(peak > 0.35f && peak < 0.37f, "recorded overview peak matches the stored take");
+		delete wave;
 	}
 	releaseSamplerWidget(live);
 	delete preview;

@@ -6,6 +6,10 @@
 
 static const float kPi = 3.14159265358979323846f;
 
+#ifdef SAMPLER_SELF_TEST
+static int gAlignFullSearch = 0;
+#endif
+
 // Hann, overlap-add, and FFT twiddles. The twiddles are the same running
 // product the radix loop used to form, stored once.
 struct SamplerTrig {
@@ -133,8 +137,8 @@ static void selectInLoopSeam(SamplerVoice& voice, SamplerStore& store, int buffe
 	(void)sampleRate;
 	float nat = 1e-5f;
 	int scan = length - 1;
-	if (scan > 4096)
-		scan = 4096;
+	if (scan > 1024)
+		scan = 1024;
 	for (int i = 0; i < scan; i++) {
 		float l0, r0, l1, r1;
 		readAt(store, buffer, origin, length, i, l0, r0);
@@ -148,8 +152,13 @@ static void selectInLoopSeam(SamplerVoice& voice, SamplerStore& store, int buffe
 	readAt(store, buffer, origin, length, 1, s1, r1);
 	float pred = 2.f * s0 - s1;
 	float slope = s1 - s0;
+	// A whole-loop scan is about half a millisecond on a long take. The
+	// seam only needs a match near the join, so the window stays fixed.
+	int from = 1;
+	if (length > 1025)
+		from = length - 1024;
 	float minErr = 1e9f;
-	for (int i = 1; i < length; i++) {
+	for (int i = from; i < length; i++) {
 		float a, ar, b, br;
 		readAt(store, buffer, origin, length, i - 1, a, ar);
 		readAt(store, buffer, origin, length, i, b, br);
@@ -162,7 +171,7 @@ static void selectInLoopSeam(SamplerVoice& voice, SamplerStore& store, int buffe
 	float limit = minErr + 0.5f * nat;
 	int bestI = length - 1;
 	int bestAbs = length;
-	for (int i = 1; i < length; i++) {
+	for (int i = from; i < length; i++) {
 		float a, ar, b, br;
 		readAt(store, buffer, origin, length, i - 1, a, ar);
 		readAt(store, buffer, origin, length, i, b, br);
@@ -560,8 +569,12 @@ static double targetEnergy(const float* tgtL, const float* tgtR, int hop) {
 	return e;
 }
 
-// Original search, kept for windows that do not fit the scratch and for the test.
+#ifdef SAMPLER_SELF_TEST
+// Original search, kept for the alignment self-test.
 static void alignScalar(SamplerStore& store, int buffer, int origin, int length, const float* tgtL, const float* tgtR, double nominal, double step, int hop, int radius, int interp, double& best, double& bestD) {
+#ifdef SAMPLER_SELF_TEST
+	gAlignFullSearch++;
+#endif
 	best = -1e300;
 	bestD = 0.0;
 	int stride = radius > 512 ? 4 : 1;
@@ -592,6 +605,7 @@ static void alignScalar(SamplerStore& store, int buffer, int origin, int length,
 		}
 	}
 }
+#endif
 
 static int alignPrepare(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, double nominal, double step, int hop, int radius, int interp) {
 	if (hop < 1 || hop > kAlignHop || radius < 0 || length < 1)
@@ -903,6 +917,12 @@ static void alignZeroRows(SamplerVoice& voice, int radius) {
 }
 
 static int alignSync(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const float* tgtL, const float* tgtR, double nominal, double step, int hop, int radius, int interp, double& bestD) {
+#ifdef SAMPLER_SELF_TEST
+	// The audio fallback searches at most 64 offsets. Anything wider is the
+	// unbounded search the timing test rejects.
+	if (radius > 64)
+		gAlignFullSearch++;
+#endif
 	if (!alignPrepare(voice, store, buffer, origin, length, nominal, step, hop, radius, interp))
 		return 0;
 	voice.alignRadius = radius;
@@ -1012,6 +1032,15 @@ static void alignBegin(SamplerVoice& voice, SamplerAlignMemo* memo, SamplerStore
 	double target = nominal;
 	for (int i = 0; i < hop; i++)
 		target += rate;
+	// The next grain wraps analysis into [0, length). The prediction has to
+	// land on that same sample or the prepared search misses at the join.
+	double len = (double)length;
+	if (len > 0.0) {
+		while (target >= len)
+			target -= len;
+		while (target < 0.0)
+			target += len;
+	}
 	if (!alignSpecClaim(memo, target, step, hop, radius, interp, buffer, origin, length, store.gen[buffer].load()))
 		return;
 	const float* tgtL = voice.stretchL + hop;
@@ -1140,12 +1169,22 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 			else if (alignTake(voice, store, buffer, origin, length, nominal, step, hop, radius, render.interp, bestD))
 				alignMemoSave(memo, store, buffer, origin, length, tgtL, tgtR, nominal, step, hop, radius, render.interp, bestD);
 			else {
-				if (!alignSync(voice, store, buffer, origin, length, tgtL, tgtR, nominal, step, hop, radius, render.interp, bestD)) {
-					double best = -1e300;
-					alignScalar(store, buffer, origin, length, tgtL, tgtR, nominal, step, hop, radius, render.interp, best, bestD);
-				}
-				alignMemoSave(memo, store, buffer, origin, length, tgtL, tgtR, nominal, step, hop, radius, render.interp, bestD);
+				// A full-radius search is about half a millisecond. On a miss,
+				// search a small window around the last offset so the audio
+				// thread stays inside one sample.
+				double center = 0.0;
+				if (voice.alignLastOk && fabs(voice.alignLastD) <= (double)radius)
+					center = voice.alignLastD;
+				int small = radius < 64 ? radius : 64;
+				double localD = 0.0;
+				if (alignSync(voice, store, buffer, origin, length, tgtL, tgtR, nominal + center, step, hop, small, render.interp, localD))
+					bestD = center + localD;
+				else
+					bestD = center;
 			}
+			voice.alignLastOk = 1;
+			voice.alignLastD = bestD;
+			voice.alignLastStep = step;
 			frameStart = nominal + bestD;
 			voice.stretchDry = 0;
 		}
@@ -1593,6 +1632,15 @@ void samplerVoiceRender(SamplerVoice& voice, SamplerStore& store, int buffer, in
 }
 
 #ifdef SAMPLER_SELF_TEST
+
+int samplerAlignFullSearchCount() {
+	return gAlignFullSearch;
+}
+
+void samplerAlignFullSearchReset() {
+	gAlignFullSearch = 0;
+}
+
 int samplerAlignSelfTest() {
 	SamplerStore store;
 	const int N = 8000;

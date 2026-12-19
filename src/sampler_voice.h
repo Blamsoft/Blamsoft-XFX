@@ -123,6 +123,11 @@ struct SamplerVoice {
 	unsigned alignGen;
 	double alignBest;
 	double alignBestD;
+	// Last offset that a finished search accepted. A later miss reuses it
+	// instead of searching on the audio thread.
+	int alignLastOk;
+	double alignLastD;
+	double alignLastStep;
 	double alignETgt;
 	int alignPass;
 	int alignCursor;
@@ -206,6 +211,9 @@ struct SamplerVoice {
 		alignGen = 0;
 		alignBest = -1e300;
 		alignBestD = 0.0;
+		alignLastOk = 0;
+		alignLastD = 0.0;
+		alignLastStep = 0.0;
 		alignETgt = 0.0;
 		alignPass = 0;
 		alignCursor = 0;
@@ -363,4 +371,7 @@ void samplerVoiceRender(SamplerVoice& voice, SamplerStore& store, int buffer, in
 #ifdef SAMPLER_SELF_TEST
 // 300 random RESAMPLE searches. Returns the number of offsets that disagreed.
 int samplerAlignSelfTest();
+// Full searches started from the audio render path. The self-test expects 0.
+int samplerAlignFullSearchCount();
+void samplerAlignFullSearchReset();
 #endif
