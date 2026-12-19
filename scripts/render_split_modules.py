@@ -56,7 +56,9 @@ def lower_xs(labels, outs):
     out_xs = [out_right - (out_n - 1 - i) * out_pitch for i in range(out_n)]
     left = [lab for lab in labels if lab not in outs]
     left_left = 28.0
-    if left == ['IN L', 'IN R']:
+    if left == ['CLR ALL', 'CLK', 'SPEED', 'IN L', 'IN R']:
+        left_xs = [40.0, 40.0 + (185.0 - 40.0) / 3.0, 40.0 + 2.0 * (185.0 - 40.0) / 3.0, 185.0, 221.0]
+    elif left == ['IN L', 'IN R']:
         left_xs = [38.0, 78.0]
     else:
         left_right = out_xs[0] - 42.0

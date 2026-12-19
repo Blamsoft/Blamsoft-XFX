@@ -55,6 +55,10 @@ static void lowerJackXs(const char** labels, int n, const char** outs, int outN,
 	float leftLeft = 28.f;
 	float leftRight = outXs[0] - 42.f;
 	int pair = leftN == 2 && std::strcmp(labels[0], "IN L") == 0;
+	int looper = leftN == 5 && std::strcmp(labels[0], "CLR ALL") == 0;
+	// Looper lower-left jacks. IN L/IN R share the 36 px output pitch, and
+	// CLR ALL starts at 40 so its label clears the left frame.
+	static const float kLooperLeft[] = {40.f, 40.f + (185.f - 40.f) / 3.f, 40.f + 2.f * (185.f - 40.f) / 3.f, 185.f, 221.f};
 	int li = 0;
 	for (int i = 0; i < n; i++) {
 		int outIndex = -1;
@@ -64,6 +68,8 @@ static void lowerJackXs(const char** labels, int n, const char** outs, int outN,
 		}
 		if (outIndex >= 0)
 			xs[i] = outXs[outIndex];
+		else if (looper)
+			xs[i] = kLooperLeft[li++];
 		else if (pair)
 			xs[i] = li++ == 0 ? 38.f : 78.f;
 		else {

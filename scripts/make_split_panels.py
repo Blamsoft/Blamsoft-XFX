@@ -85,7 +85,11 @@ def lower_xs(labels, outs):
     left = [lab for lab in labels if lab not in outs]
     left_left = 28.0
     # Stereo inputs stay a tight pair. Other left-side jacks keep an even pitch.
-    if left == ['IN L', 'IN R']:
+    if left == ['CLR ALL', 'CLK', 'SPEED', 'IN L', 'IN R']:
+        # IN L/IN R use the same 36 px pitch as OUT L/OUT R. The group sits
+        # right of the old 28 px start so CLR ALL clears the left frame.
+        left_xs = [40.0, 40.0 + (185.0 - 40.0) / 3.0, 40.0 + 2.0 * (185.0 - 40.0) / 3.0, 185.0, 221.0]
+    elif left == ['IN L', 'IN R']:
         left_xs = [38.0, 78.0]
     elif len(left) == 1:
         left_xs = [left_left]
