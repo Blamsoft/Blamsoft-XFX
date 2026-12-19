@@ -382,6 +382,8 @@ struct XFXSamplerModule : Module {
 		PLAY_MODE, PLAY_ROOT, SAMPLE_ATTACK, SAMPLE_RELEASE, SAMPLE_VEL,
 		FN_LOAD, FN_CROP,
 		MONITOR_PARAM,
+		FN_CLEAR, FN_SLOT_A, FN_SLOT_B,
+		FN_TAB_PLAY, FN_TAB_LOOP, FN_TAB_GRAIN,
 		NUM_PARAMS
 	};
 	// Ids follow the jacks, left to right. Upper row, then the audio row.
@@ -470,6 +472,14 @@ struct XFXSamplerModule : Module {
 	double swapPrevPos;
 	// UI thread posts 1 for buffer A or 2 for buffer B. Audio consumes it.
 	std::atomic<int> bankPick;
+	// Audio thread sets this on a Load rising edge. The widget opens the dialog.
+	std::atomic<int> loadPulse;
+	// Last seen level of each momentary strip param. A held CV-Map gate fires once.
+	int loadOn;
+	int cropOn;
+	int clearOn;
+	int slotOn[2];
+	int tabOn[3];
 	std::atomic<float> playheadNorm;
 	std::atomic<int> playheadBuffer;
 	// One normalized playhead per voice. Written on the audio thread, read
@@ -808,9 +818,23 @@ struct XFXSamplerModule : Module {
 		configButton(FN_SWAP, "Swap");
 		paramQuantities[FN_SWAP]->description = "Arms a switch to the other slot when the sounding loop wraps. Press SWAP again to cancel. The A and B tabs do the same. The cell stays lit while the switch is waiting.";
 		configButton(FN_LOAD, "Load");
+		paramQuantities[FN_LOAD]->description = "Opens a WAV for the slot that is playing. A rising edge from CV-Map or MIDI-Map does the same. The button is momentary.";
 		configButton(FN_CROP, "Crop");
+		paramQuantities[FN_CROP]->description = "Crops the playing slot to the start and length region. A rising edge fires once, including when CV-Map holds the button.";
 		configSwitch(MONITOR_PARAM, 0.f, 1.f, 0.f, "Listen", {"Off", "On"});
 		paramQuantities[MONITOR_PARAM]->description = "Passes the input through to the output in all modes.";
+		configButton(FN_CLEAR, "Clear");
+		paramQuantities[FN_CLEAR]->description = "Clears the slot that is playing. Shift-click SWAP does the same. A rising edge fires once.";
+		configButton(FN_SLOT_A, "Slot A");
+		paramQuantities[FN_SLOT_A]->description = "Selects slot A. While SWAP is waiting, this switches to A immediately. A rising edge fires once.";
+		configButton(FN_SLOT_B, "Slot B");
+		paramQuantities[FN_SLOT_B]->description = "Selects slot B. While SWAP is waiting, this switches to B immediately. A rising edge fires once.";
+		configButton(FN_TAB_PLAY, "Panel Play");
+		paramQuantities[FN_TAB_PLAY]->description = "Shows the Play knobs. A rising edge selects this panel tab.";
+		configButton(FN_TAB_LOOP, "Panel Loop");
+		paramQuantities[FN_TAB_LOOP]->description = "Shows the Loop knobs. A rising edge selects this panel tab.";
+		configButton(FN_TAB_GRAIN, "Panel Grain");
+		paramQuantities[FN_TAB_GRAIN]->description = "Shows the Grain knobs. A rising edge selects this panel tab.";
 
 		for (int i = 0; i < kCvCount; i++) {
 			configParam(CV_ATTEN1 + i, -1.f, 1.f, 0.f, string::f("CV %d - Trim", i + 1), "%", 0.f, 100.f, 0.f);
@@ -859,6 +883,15 @@ struct XFXSamplerModule : Module {
 		loadedPath[0].clear();
 		loadedPath[1].clear();
 		bankPick.store(0);
+		loadPulse.store(0);
+		loadOn = 0;
+		cropOn = 0;
+		clearOn = 0;
+		slotOn[0] = 0;
+		slotOn[1] = 0;
+		tabOn[0] = 0;
+		tabOn[1] = 0;
+		tabOn[2] = 0;
 		playheadNorm.store(-1.f);
 		playheadBuffer.store(0);
 		for (int c = 0; c < kSamplerVoices; c++)
@@ -1546,7 +1579,22 @@ struct XFXSamplerModule : Module {
 		setLatch(FN_SWAP, 0.f);
 		setLatch(FN_LOAD, 0.f);
 		setLatch(FN_CROP, 0.f);
+		setLatch(FN_CLEAR, 0.f);
+		setLatch(FN_SLOT_A, 0.f);
+		setLatch(FN_SLOT_B, 0.f);
+		setLatch(FN_TAB_PLAY, 0.f);
+		setLatch(FN_TAB_LOOP, 0.f);
+		setLatch(FN_TAB_GRAIN, 0.f);
 		setLatch(FN_UNDO, 0.f);
+		loadPulse.store(0);
+		loadOn = 0;
+		cropOn = 0;
+		clearOn = 0;
+		slotOn[0] = 0;
+		slotOn[1] = 0;
+		tabOn[0] = 0;
+		tabOn[1] = 0;
+		tabOn[2] = 0;
 		setLatch(FN_MULT, 0.f);
 		setLatch(FN_INS, 0.f);
 		historyAbort(recHist);
@@ -2375,6 +2423,58 @@ struct XFXSamplerModule : Module {
 				store.saveRelease.store(snap);
 			}
 		});
+	}
+
+	// Same choice the A/B tabs used to post directly. A waiting swap switches
+	// now. Otherwise the other slot arms SWAP, and the current slot does nothing.
+	void pickBank(int index) {
+		if (index < 0 || index > 1)
+			return;
+		bool pending = swapArmed != 0 || params[FN_SWAP].getValue() > 0.5f;
+		if (pending) {
+			bankPick.store(index + 1, std::memory_order_release);
+			return;
+		}
+		if (store.active == index)
+			return;
+		setLatch(FN_SWAP, 1.f);
+	}
+
+	// Rising edges for the momentary strip buttons. Holding the param high,
+	// as CV-Map does for a gate, fires once. The mouse sets the param and
+	// process is the only place the action runs, so a click cannot fire twice.
+	void pollStripEdges() {
+		bool loadHigh = params[FN_LOAD].getValue() > 0.5f;
+		if (loadHigh && !loadOn)
+			loadPulse.store(1, std::memory_order_release);
+		loadOn = loadHigh ? 1 : 0;
+		bool cropHigh = params[FN_CROP].getValue() > 0.5f;
+		if (cropHigh && !cropOn) {
+			requestCrop = 1;
+			cropFlash = 12000;
+		}
+		cropOn = cropHigh ? 1 : 0;
+		bool clearHigh = params[FN_CLEAR].getValue() > 0.5f;
+		if (clearHigh && !clearOn)
+			requestClear = 1;
+		clearOn = clearHigh ? 1 : 0;
+		for (int i = 0; i < 2; i++) {
+			bool high = params[FN_SLOT_A + i].getValue() > 0.5f;
+			if (high && !slotOn[i])
+				pickBank(i);
+			slotOn[i] = high ? 1 : 0;
+		}
+	}
+
+	// Panel tabs are UI state. The widget calls this from step(), and the
+	// harness calls it after driving the tab params.
+	void syncStripUi() {
+		for (int i = 0; i < 3; i++) {
+			bool high = params[FN_TAB_PLAY + i].getValue() > 0.5f;
+			if (high && !tabOn[i])
+				tab = i;
+			tabOn[i] = high ? 1 : 0;
+		}
 	}
 
 	void requestLoad(int buffer, const std::string& path, bool user = true) {
@@ -3218,6 +3318,7 @@ struct XFXSamplerModule : Module {
 		int fadeFrames = (int)(fadeMs * 0.001f * args.sampleRate);
 		if (fadeFrames < 1)
 			fadeFrames = 1;
+		pollStripEdges();
 		int picked = bankPick.exchange(0, std::memory_order_acq_rel);
 		if (picked == 1 || picked == 2) {
 			int want = picked - 1;
@@ -4575,8 +4676,7 @@ static const char* kTabTips[] = {
 	"Grain tab. Shows the Grain knobs of this sampler. The same module, not a separate mode."
 };
 
-struct SamplerTabButton : Widget {
-	XFXSamplerModule* module = NULL;
+struct SamplerTabButton : ParamWidget {
 	int index = 0;
 	ui::Tooltip* tooltip = NULL;
 	void destroyTooltip() {
@@ -4588,6 +4688,9 @@ struct SamplerTabButton : Widget {
 		tooltip = NULL;
 	}
 	~SamplerTabButton() { destroyTooltip(); }
+	void draw(const DrawArgs& args) override {
+		(void)args;
+	}
 	void onEnter(const event::Enter& e) override {
 		Widget::onEnter(e);
 		if (!settings::tooltips || !APP || !APP->scene)
@@ -4608,18 +4711,32 @@ struct SamplerTabButton : Widget {
 		if (e.action != GLFW_PRESS && e.action != GLFW_RELEASE)
 			return;
 		e.consume(this);
-		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS && module)
-			module->tab = index;
+		if (e.button != GLFW_MOUSE_BUTTON_LEFT || !module)
+			return;
+		int id = XFXSamplerModule::FN_TAB_PLAY + index;
+		float next = e.action == GLFW_PRESS ? 1.f : 0.f;
+		if (APP && APP->engine && getParamQuantity())
+			getParamQuantity()->setValue(next);
+		else
+			module->params[id].setValue(next);
+		if (e.action == GLFW_PRESS) {
+			XFXSamplerModule* sampler = dynamic_cast<XFXSamplerModule*>(module);
+			if (sampler)
+				sampler->tab = index;
+		}
+	}
+	void onDoubleClick(const event::DoubleClick& e) override {
+		(void)e;
 	}
 };
 
-struct BankTab : Widget {
-	XFXSamplerModule* module = NULL;
+struct BankTab : ParamWidget {
 	int index = 0;
 	void draw(const DrawArgs& args) override {
-		bool on = module && module->store.active == index;
-		bool recording = module && module->recLatched && module->recBuffer == index;
-		bool playing = module && module->playOn && on;
+		XFXSamplerModule* sampler = dynamic_cast<XFXSamplerModule*>(module);
+		bool on = sampler && sampler->store.active == index;
+		bool recording = sampler && sampler->recLatched && sampler->recBuffer == index;
+		bool playing = sampler && sampler->playOn && on;
 		NVGcolor fill = nvgRGB(0x35, 0x35, 0x35);
 		NVGcolor ink = nvgRGB(0xf4, 0xf4, 0xe6);
 		if (recording) {
@@ -4657,24 +4774,21 @@ struct BankTab : Widget {
 		if (e.action != GLFW_PRESS && e.action != GLFW_RELEASE)
 			return;
 		e.consume(this);
-		if (e.button != GLFW_MOUSE_BUTTON_LEFT || e.action != GLFW_PRESS || !module)
+		if (e.button != GLFW_MOUSE_BUTTON_LEFT || !module || paramId < 0)
 			return;
-		bool pending = module->params[XFXSamplerModule::FN_SWAP].getValue() > 0.5f;
-		if (pending) {
-			// Audio thread performs the switch. The widget only posts the buffer.
-			module->bankPick.store(index + 1, std::memory_order_release);
-			return;
-		}
-		if (module->store.active == index)
-			return;
+		// Momentary. process() sees the rising edge and picks the slot once.
+		float next = e.action == GLFW_PRESS ? 1.f : 0.f;
 		if (APP && APP->engine) {
-			ParamQuantity* q = module->paramQuantities[XFXSamplerModule::FN_SWAP];
+			ParamQuantity* q = getParamQuantity();
 			if (q)
-				q->setValue(1.f);
+				q->setValue(next);
 		}
 		else {
-			module->params[XFXSamplerModule::FN_SWAP].setValue(1.f);
+			module->params[paramId].setValue(next);
 		}
+	}
+	void onDoubleClick(const event::DoubleClick& e) override {
+		(void)e;
 	}
 };
 
@@ -4691,6 +4805,7 @@ static void samplerSpeedText(float speed, char* buf, int n) {
 
 struct LcdCell : ParamWidget {
 	int index = 0;
+	int clearPress = 0;
 	void draw(const DrawArgs& args) override {
 		bool on = false;
 		if (module && paramId >= 0)
@@ -4740,27 +4855,20 @@ struct LcdCell : ParamWidget {
 			return;
 		if (!sampler)
 			return;
-		if (index == 3) {
-			if (!(APP && APP->window))
-				return;
-			osdialog_filters* filters = osdialog_filters_parse("WAV:wav");
-			char* path = osdialog_file(OSDIALOG_OPEN, NULL, NULL, filters);
-			if (path) {
-				sampler->requestLoad(sampler->store.active, path);
-				std::free(path);
+		// Load, Crop, and Clear are momentary params. The click only raises the
+		// param. process() fires the action on the rising edge, the same path
+		// CV-Map uses when it writes the param.
+		if (index == 3 || index == 4 || (index == 6 && (mods & GLFW_MOD_SHIFT))) {
+			clearPress = index == 6 ? 1 : 0;
+			int id = index == 3 ? XFXSamplerModule::FN_LOAD : (index == 4 ? XFXSamplerModule::FN_CROP : XFXSamplerModule::FN_CLEAR);
+			if (APP && APP->engine) {
+				ParamQuantity* q = sampler->paramQuantities[id];
+				if (q)
+					q->setValue(1.f);
 			}
-			osdialog_filters_free(filters);
-			return;
-		}
-		if (index == 4) {
-			sampler->requestCrop = 1;
-			sampler->cropFlash = 12000;
-			return;
-		}
-		// Shift-click SWAP clears the slot that is playing. A plain click still
-		// arms or cancels the swap.
-		if (index == 6 && (mods & GLFW_MOD_SHIFT)) {
-			sampler->requestClear = 1;
+			else {
+				sampler->params[id].setValue(1.f);
+			}
 			return;
 		}
 		if (paramId < 0 || !module)
@@ -4788,6 +4896,25 @@ struct LcdCell : ParamWidget {
 		e.consume(this);
 		if (e.action == GLFW_PRESS && module)
 			activate(e.button, e.mods);
+		if (e.action == GLFW_RELEASE && e.button == GLFW_MOUSE_BUTTON_LEFT && module) {
+			XFXSamplerModule* sampler = dynamic_cast<XFXSamplerModule*>(module);
+			if (!sampler)
+				return;
+			int ids[3] = {XFXSamplerModule::FN_LOAD, XFXSamplerModule::FN_CROP, XFXSamplerModule::FN_CLEAR};
+			int which = index == 3 ? 0 : (index == 4 ? 1 : (index == 6 && clearPress ? 2 : -1));
+			clearPress = 0;
+			if (which < 0)
+				return;
+			int id = ids[which];
+			if (APP && APP->engine) {
+				ParamQuantity* q = sampler->paramQuantities[id];
+				if (q)
+					q->setValue(0.f);
+			}
+			else {
+				sampler->params[id].setValue(0.f);
+			}
+		}
 	}
 	void onDragDrop(const event::DragDrop& e) override {
 		// ui::Button fires here. The press already did the work; don't toggle twice.
@@ -4824,6 +4951,31 @@ static void samplerWaveBand(float height, float& cy, float& amp) {
 	amp = (bottom - topMargin) * 0.5f - 0.7f;
 	if (amp < 1.f)
 		amp = 1.f;
+}
+
+// Slice marks sit on the start/length region, before the slice window is
+// applied. Slices of 1 draws nothing. Interior lines are the boundaries.
+// hi0/hi1 are the selected slice, including Slice CV, as 0..1 of the buffer.
+static int samplerSliceMarks(int slices, int sliceIndex, float region0, float region1, float* marks, int cap, float& hi0, float& hi1) {
+	hi0 = region0;
+	hi1 = region1;
+	if (slices <= 1 || !marks || cap < 1)
+		return 0;
+	if (slices > 64)
+		slices = 64;
+	if (sliceIndex < 0)
+		sliceIndex = 0;
+	if (sliceIndex >= slices)
+		sliceIndex = slices - 1;
+	float span = region1 - region0;
+	if (span < 0.f)
+		span = 0.f;
+	int n = 0;
+	for (int i = 1; i < slices && n < cap; i++)
+		marks[n++] = region0 + span * (float)i / (float)slices;
+	hi0 = region0 + span * (float)sliceIndex / (float)slices;
+	hi1 = region0 + span * (float)(sliceIndex + 1) / (float)slices;
+	return n;
 }
 
 struct WaveDisplay : Widget {
@@ -4922,6 +5074,29 @@ struct WaveDisplay : Widget {
 			nvgMoveTo(args.vg, x1, 8.f);
 			nvgLineTo(args.vg, x1, box.size.y - 4.f);
 			nvgStroke(args.vg);
+			int slices = (int)(module->params[XFXSamplerModule::PLAY_SLICES].getValue() + 0.5f);
+			int sliceIndex = (int)(module->params[XFXSamplerModule::PLAY_SLICE].getValue() + module->cvOffset(XFXSamplerModule::PLAY_SLICE, 63.f) + 0.5f);
+			float marks[63];
+			float hi0 = start;
+			float hi1 = end;
+			int markN = samplerSliceMarks(slices, sliceIndex, start, end, marks, 63, hi0, hi1);
+			if (markN > 0) {
+				float hx0 = left + (right - left) * hi0;
+				float hx1 = left + (right - left) * hi1;
+				nvgBeginPath(args.vg);
+				nvgRect(args.vg, hx0, 12.f, hx1 - hx0, box.size.y - 16.f);
+				nvgFillColor(args.vg, nvgRGBA(0xff, 0xce, 0x3a, 0x28));
+				nvgFill(args.vg);
+				nvgStrokeColor(args.vg, nvgRGBA(0xf4, 0xf4, 0xe6, 0x90));
+				nvgStrokeWidth(args.vg, 1.f);
+				nvgBeginPath(args.vg);
+				for (int i = 0; i < markN; i++) {
+					float x = left + (right - left) * marks[i];
+					nvgMoveTo(args.vg, x, 12.f);
+					nvgLineTo(args.vg, x, box.size.y - 4.f);
+				}
+				nvgStroke(args.vg);
+			}
 			// Channel 1 keeps the original cream playhead. The rest are distinct.
 			static const unsigned kHeadRgb[kSamplerVoices] = {
 				0xf4f4e6, 0xff5a5a, 0x5ad0ff, 0xffd15a,
@@ -5066,7 +5241,9 @@ struct XFXSamplerWidget : ModuleWidget {
 			b->index = i;
 			b->box.pos = Vec(14.f, tabY[i]);
 			b->box.size = Vec(42.18f, 17.f);
-			addChild(b);
+			b->paramId = XFXSamplerModule::FN_TAB_PLAY + i;
+			b->initParamQuantity();
+			addParam(b);
 		}
 
 		const int nKnobs = (int)(sizeof(kSamplerKnobs) / sizeof(kSamplerKnobs[0]));
@@ -5094,7 +5271,9 @@ struct XFXSamplerWidget : ModuleWidget {
 			bank->index = i;
 			bank->box.pos = Vec(294.33f + i * 26.f, 35.f);
 			bank->box.size = Vec(22.f, 15.f);
-			addChild(bank);
+			bank->paramId = XFXSamplerModule::FN_SLOT_A + i;
+			bank->initParamQuantity();
+			addParam(bank);
 		}
 
 		auto addIn = [&](float cx, float cy, int id) {
@@ -5160,6 +5339,16 @@ struct XFXSamplerWidget : ModuleWidget {
 			mod->refreshCvPorts();
 			mod->applyPathClears();
 			mod->drainHistory();
+			mod->syncStripUi();
+			if (mod->loadPulse.exchange(0, std::memory_order_acq_rel) && APP && APP->window) {
+				osdialog_filters* filters = osdialog_filters_parse("WAV:wav");
+				char* path = osdialog_file(OSDIALOG_OPEN, NULL, NULL, filters);
+				if (path) {
+					mod->requestLoad(mod->store.active, path);
+					std::free(path);
+				}
+				osdialog_filters_free(filters);
+			}
 		}
 		applyTab(mod ? mod->tab : 0);
 	}
@@ -5445,7 +5634,7 @@ int samplerCheckAll(const char* pluginDir) {
 	m->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
 	fails += samplerFail(modelXFXSampler->slug == "Sampler", "module slug is Sampler");
 	fails += samplerFail(std::string(m->outputInfos[XFXSamplerModule::TRIG_OUTPUT]->name) == "End of cycle (loop wrap / one-shot end)", "EOC output name");
-	fails += samplerFail(XFXSamplerModule::NUM_PARAMS == 45, "param count");
+	fails += samplerFail(XFXSamplerModule::NUM_PARAMS == 51, "param count");
 	auto* mix = m->paramQuantities[XFXSamplerModule::LOOP_MIX];
 	mix->setDisplayValue(25.f);
 	fails += samplerFail(XFXSamplerModule::NUM_INPUTS == 10, "input id count");
@@ -6699,18 +6888,21 @@ int samplerCheckAll(const char* pluginDir) {
 		BankTab* other = new BankTab;
 		other->module = sw;
 		other->index = 1;
+		other->paramId = XFXSamplerModule::FN_SLOT_B;
 		widget::EventContext ev;
 		event::Button click;
 		click.context = &ev;
 		click.button = GLFW_MOUSE_BUTTON_LEFT;
 		click.action = GLFW_PRESS;
 		other->onButton(click);
-		fails += samplerFail(sw->bankPick.load() == 2, "other tab posts buffer B");
+		fails += samplerFail(sw->params[XFXSamplerModule::FN_SLOT_B].getValue() > 0.5f, "other tab raises Slot B");
 		sw->process(pargs);
 		fails += samplerFail(sw->store.active == 1, "armed swap switches on the other tab now");
 		fails += samplerFail(sw->params[XFXSamplerModule::FN_SWAP].getValue() < 0.5f, "other tab clears SWAP");
 		fails += samplerFail(sw->swapArmed == 0, "other tab clears the armed swap");
 		fails += samplerFail(sw->swapLeft > 0, "immediate switch crossfades");
+		click.action = GLFW_RELEASE;
+		other->onButton(click);
 		for (int i = 0; i < 1200; i++)
 			sw->process(pargs);
 		sw->params[XFXSamplerModule::FN_SWAP].setValue(1.f);
@@ -6718,6 +6910,7 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(sw->swapArmed == 1 && sw->store.active == 1, "swap can arm again on B");
 		other->index = 1;
 		click.context = &ev;
+		click.action = GLFW_PRESS;
 		other->onButton(click);
 		sw->process(pargs);
 		fails += samplerFail(sw->store.active == 1, "current tab does not switch buffers");
@@ -12730,6 +12923,102 @@ int samplerCheckAll(const char* pluginDir) {
 		float b = frozen->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
 		fails += samplerFail(std::fabs(b - a) > 0.05f, "granular Position scrubs while Scan is frozen");
 		delete frozen;
+	}
+	{
+		XFXSamplerModule* strip = new XFXSamplerModule;
+		const int ids[] = {
+			XFXSamplerModule::FN_REC, XFXSamplerModule::FN_PLAY, XFXSamplerModule::FN_ODUB,
+			XFXSamplerModule::FN_LOAD, XFXSamplerModule::FN_CROP, XFXSamplerModule::FN_REV,
+			XFXSamplerModule::FN_SWAP, XFXSamplerModule::FN_CLEAR,
+			XFXSamplerModule::FN_SLOT_A, XFXSamplerModule::FN_SLOT_B,
+			XFXSamplerModule::FN_TAB_PLAY, XFXSamplerModule::FN_TAB_LOOP, XFXSamplerModule::FN_TAB_GRAIN
+		};
+		const char* names[] = {
+			"Record", "Play", "Overdub", "Load", "Crop", "Reverse", "Swap", "Clear",
+			"Slot A", "Slot B", "Panel Play", "Panel Loop", "Panel Grain"
+		};
+		for (int i = 0; i < 13; i++) {
+			ParamQuantity* q = strip->paramQuantities[ids[i]];
+			fails += samplerFail(q && q->name == names[i], names[i]);
+		}
+		strip->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		strip->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		strip->store.setLength(0, 2000);
+		strip->store.setLength(1, 2000);
+		for (int i = 0; i < 2000; i++) {
+			strip->store.write(0, i, 0.4f, 0.4f);
+			strip->store.write(1, i, -0.4f, -0.4f);
+		}
+		// CV-Map writes the param. A held gate must start playback and not retrigger.
+		strip->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		for (int i = 0; i < 40; i++)
+			strip->process(pargs);
+		fails += samplerFail(strip->playOn == 1, "Play param starts playback");
+		strip->params[XFXSamplerModule::FN_REC].setValue(1.f);
+		strip->process(pargs);
+		fails += samplerFail(strip->recLatched == 1 || strip->recArm == 1, "Record param arms recording");
+		strip->params[XFXSamplerModule::FN_REC].setValue(0.f);
+		strip->process(pargs);
+		strip->params[XFXSamplerModule::FN_REV].setValue(1.f);
+		strip->process(pargs);
+		fails += samplerFail(strip->params[XFXSamplerModule::FN_REV].getValue() > 0.5f, "Reverse param stays a switch");
+		strip->params[XFXSamplerModule::FN_SWAP].setValue(1.f);
+		strip->process(pargs);
+		fails += samplerFail(strip->swapArmed == 1, "Swap param arms a swap");
+		strip->params[XFXSamplerModule::FN_SWAP].setValue(1.f);
+		strip->process(pargs);
+		fails += samplerFail(strip->swapArmed == 1, "held Swap does not cancel itself");
+		strip->params[XFXSamplerModule::FN_SLOT_B].setValue(1.f);
+		strip->process(pargs);
+		fails += samplerFail(strip->store.active == 1, "Slot B param switches while swap is waiting");
+		strip->params[XFXSamplerModule::FN_SLOT_B].setValue(1.f);
+		strip->process(pargs);
+		fails += samplerFail(strip->store.active == 1, "held Slot B does not switch again");
+		strip->params[XFXSamplerModule::FN_SLOT_B].setValue(0.f);
+		strip->process(pargs);
+		strip->params[XFXSamplerModule::FN_LOAD].setValue(1.f);
+		strip->process(pargs);
+		fails += samplerFail(strip->loadPulse.load() == 1, "Load param raises one load pulse");
+		strip->loadPulse.store(0);
+		strip->process(pargs);
+		fails += samplerFail(strip->loadPulse.load() == 0, "held Load does not pulse again");
+		strip->params[XFXSamplerModule::FN_LOAD].setValue(0.f);
+		strip->params[XFXSamplerModule::PLAY_START].setValue(0.25f);
+		strip->params[XFXSamplerModule::PLAY_LENGTH].setValue(0.5f);
+		strip->params[XFXSamplerModule::FN_CROP].setValue(1.f);
+		strip->process(pargs);
+		fails += samplerFail(strip->store.length(1) < 2000, "Crop param shortens the playing slot");
+		int cropped = strip->store.length(1);
+		strip->process(pargs);
+		fails += samplerFail(strip->store.length(1) == cropped, "held Crop does not crop again");
+		strip->params[XFXSamplerModule::FN_CROP].setValue(0.f);
+		strip->params[XFXSamplerModule::FN_CLEAR].setValue(1.f);
+		strip->process(pargs);
+		fails += samplerFail(strip->store.length(1) == 0, "Clear param empties the playing slot");
+		strip->params[XFXSamplerModule::FN_CLEAR].setValue(1.f);
+		strip->process(pargs);
+		fails += samplerFail(strip->store.length(0) == 2000, "held Clear does not clear the other slot");
+		strip->params[XFXSamplerModule::FN_TAB_GRAIN].setValue(1.f);
+		strip->syncStripUi();
+		fails += samplerFail(strip->tab == 2, "Panel Grain param selects the grain tab");
+		strip->syncStripUi();
+		fails += samplerFail(strip->tab == 2, "held Panel Grain stays on that tab");
+		delete strip;
+	}
+	{
+		float marks[8];
+		float hi0 = 0.f;
+		float hi1 = 0.f;
+		int n = samplerSliceMarks(1, 0, 0.2f, 0.8f, marks, 8, hi0, hi1);
+		fails += samplerFail(n == 0, "one slice draws no markers");
+		fails += samplerFail(std::fabs(hi0 - 0.2f) < 1e-5f && std::fabs(hi1 - 0.8f) < 1e-5f, "one slice leaves the region unsplit");
+		n = samplerSliceMarks(4, 2, 0.f, 1.f, marks, 8, hi0, hi1);
+		fails += samplerFail(n == 3, "four slices draw three boundaries");
+		fails += samplerFail(std::fabs(marks[0] - 0.25f) < 1e-5f && std::fabs(marks[2] - 0.75f) < 1e-5f, "slice boundaries divide the region evenly");
+		fails += samplerFail(std::fabs(hi0 - 0.5f) < 1e-5f && std::fabs(hi1 - 0.75f) < 1e-5f, "selected slice highlight covers slice 2");
+		n = samplerSliceMarks(4, 1, 0.2f, 0.6f, marks, 8, hi0, hi1);
+		fails += samplerFail(n == 3 && std::fabs(marks[0] - 0.3f) < 1e-5f, "slice boundaries stay inside the start and length region");
+		fails += samplerFail(std::fabs(hi0 - 0.3f) < 1e-5f && std::fabs(hi1 - 0.4f) < 1e-5f, "slice highlight follows the region");
 	}
 	releaseSamplerWidget(live);
 	delete preview;
