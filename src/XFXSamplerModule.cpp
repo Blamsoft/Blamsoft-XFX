@@ -12541,6 +12541,97 @@ int samplerCheckAll(const char* pluginDir) {
 		}
 		fails += samplerFail(ok, "short gated one-shots with long release still play and fade");
 	}
+	{
+		// Pitch, V/Oct, and Speed must not drop the granular engine onto the
+		// stretch reader. Each grain knob has to change the sound.
+		const int knobId[] = {
+			XFXSamplerModule::GRAIN_SIZE, XFXSamplerModule::GRAIN_DENSITY, XFXSamplerModule::GRAIN_POSITION,
+			XFXSamplerModule::GRAIN_SPRAY, XFXSamplerModule::GRAIN_SHAPE, XFXSamplerModule::GRAIN_DETUNE,
+			XFXSamplerModule::GRAIN_SPREAD
+		};
+		const float knobLo[] = {0.15f, 0.1f, 0.f, 0.f, 0.f, 0.f, 0.f};
+		const float knobHi[] = {0.85f, 0.95f, 0.7f, 0.9f, 1.f, 1.f, 1.f};
+		const char* knobName[] = {"Size", "Density", "Position", "Spray", "Shape", "Detune", "Spread"};
+		int changed = 1;
+		for (int mode = 0; mode < 2 && changed; mode++) {
+			for (int k = 0; k < 7 && changed; k++) {
+				float energy[2] = {0.f, 0.f};
+				std::vector<float> take[2];
+				for (int side = 0; side < 2; side++) {
+					XFXSamplerModule* gr = new XFXSamplerModule;
+					gr->params[XFXSamplerModule::PLAY_ENGINE].setValue(2.f);
+					gr->params[XFXSamplerModule::PLAY_MODE].setValue(mode == 0 ? 2.f : 0.f);
+					gr->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+					gr->params[XFXSamplerModule::PLAY_PITCH].setValue(5.f);
+					gr->params[XFXSamplerModule::PLAY_SPEED].setValue(mode == 0 ? 0.5f : 2.f);
+					gr->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+					gr->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+					gr->params[XFXSamplerModule::GRAIN_SCAN].setValue(1.f);
+					gr->params[XFXSamplerModule::GRAIN_SPRAY].setValue(0.f);
+					gr->params[XFXSamplerModule::GRAIN_DETUNE].setValue(0.f);
+					gr->params[XFXSamplerModule::GRAIN_SPREAD].setValue(0.f);
+					gr->params[knobId[k]].setValue(side ? knobHi[k] : knobLo[k]);
+					gr->inputs[XFXSamplerModule::VOCT_INPUT].channels = 1;
+					gr->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(1.f, 0);
+					gr->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+					gr->outputs[XFXSamplerModule::OUT_R_OUTPUT].channels = 1;
+					for (int i = 0; i < 12000; i++) {
+						float s = 0.45f * std::sin(2.f * 3.14159265f * (180.f + 0.02f * (float)i) * (float)i / 48000.f);
+						gr->store.write(0, i, s, 0.5f * s);
+					}
+					gr->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+					for (int i = 0; i < 3500; i++) {
+						gr->process(pargs);
+						float y = gr->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+						float r = gr->outputs[XFXSamplerModule::OUT_R_OUTPUT].getVoltage(0);
+						take[side].push_back(y);
+						take[side].push_back(r);
+						energy[side] += std::fabs(y) + std::fabs(r);
+					}
+					delete gr;
+				}
+				float diff = 0.f;
+				for (size_t i = 0; i < take[0].size(); i++)
+					diff += std::fabs(take[0][i] - take[1][i]);
+				if (!(diff > 1.f && energy[0] > 1.f && energy[1] > 1.f)) {
+					std::printf("granular %s %s diff %.3f energy %.3f %.3f\n", mode == 0 ? "loop" : "one-shot", knobName[k], diff, energy[0], energy[1]);
+					changed = 0;
+				}
+			}
+		}
+		fails += samplerFail(changed, "granular knobs change the sound when pitch, V/Oct, and speed differ");
+	}
+	{
+		XFXSamplerModule* once = new XFXSamplerModule;
+		once->params[XFXSamplerModule::PLAY_ENGINE].setValue(2.f);
+		once->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+		once->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		once->params[XFXSamplerModule::PLAY_PITCH].setValue(5.f);
+		once->params[XFXSamplerModule::PLAY_SPEED].setValue(0.5f);
+		once->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+		once->params[XFXSamplerModule::GRAIN_SCAN].setValue(1.f);
+		once->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		const int frames = 4000;
+		for (int i = 0; i < frames; i++) {
+			float s = 0.5f * std::sin(2.f * 3.14159265f * 220.f * (float)i / 48000.f);
+			once->store.write(0, i, s, s);
+		}
+		once->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		// Speed 0.5 crosses 4000 frames in 8000 samples. A loop would still be loud after that.
+		float late = 0.f;
+		for (int i = 0; i < 14000; i++) {
+			once->process(pargs);
+			if (i > 11000) {
+				float y = std::fabs(once->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+				if (y > late)
+					late = y;
+			}
+		}
+		double scan = once->voices[0].grainScanPos;
+		fails += samplerFail(late < 0.05f, "granular one-shot with pitch and speed apart stops at the end");
+		fails += samplerFail(scan > (double)frames - 2.0 && scan < (double)frames, "granular one-shot scan stays at the end instead of wrapping");
+		delete once;
+	}
 	releaseSamplerWidget(live);
 	delete preview;
 	delete m2;
