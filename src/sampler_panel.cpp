@@ -867,9 +867,9 @@ XFXGranularModule::XFXGranularModule() {
 	scanHeld = 1.f;
 }
 
-Model* modelXFXSampler = createModel<XFXSamplerPanelModule, XFXSamplerPanelWidget>("XFXSampler");
-Model* modelXFXLooper = createModel<XFXLooperModule, XFXLooperWidget>("XFXLooper");
-Model* modelXFXGranular = createModel<XFXGranularModule, XFXGranularWidget>("XFXGranular");
+Model* modelXFXSampler = createModel<XFXSamplerPanelModule, XFXSamplerPanelWidget>("Sampler");
+Model* modelXFXLooper = createModel<XFXLooperModule, XFXLooperWidget>("Looper");
+Model* modelXFXGranular = createModel<XFXGranularModule, XFXGranularWidget>("Granular");
 
 #ifdef SAMPLER_SELF_TEST
 int samplerCheckLeaks();

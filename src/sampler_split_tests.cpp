@@ -72,9 +72,9 @@ int samplerCheckLeaks() {
 int samplerCheckAll(const char* pluginDir) {
 	(void)pluginDir;
 	gSplitFails = 0;
-	splitFail(modelXFXSampler && modelXFXSampler->slug == "XFXSampler", "sampler slug");
-	splitFail(modelXFXLooper && modelXFXLooper->slug == "XFXLooper", "looper slug");
-	splitFail(modelXFXGranular && modelXFXGranular->slug == "XFXGranular", "granular slug");
+	splitFail(modelXFXSampler && modelXFXSampler->slug == "Sampler", "sampler slug");
+	splitFail(modelXFXLooper && modelXFXLooper->slug == "Looper", "looper slug");
+	splitFail(modelXFXGranular && modelXFXGranular->slug == "Granular", "granular slug");
 
 	// Sampler: record, slice CV, 16-voice poly, JSON.
 	{

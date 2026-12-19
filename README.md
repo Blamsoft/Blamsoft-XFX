@@ -14,9 +14,9 @@ Poly cables on IN L, IN R, SIDE, and the CV inputs are summed to one channel; th
 
 The former all-in-one sampler is now three 24 HP modules. They share the Alpha 34 recorder, WAV, and 16-voice engine.
 
-- **XFX Sampler** (`XFXSampler`) plays slices, one-shots, gated notes, and loops from V/OCT and GATE.
-- **XFX Looper** (`XFXLooper`) records, overdubs, swaps, and syncs two loop slots.
-- **XFX Granular** (`XFXGranular`) plays a polyphonic grain cloud, with freeze and window shapes.
+- **XFX Sampler** (`Sampler`) plays slices, one-shots, gated notes, and loops from V/OCT and GATE.
+- **XFX Looper** (`Looper`) records, overdubs, swaps, and syncs two loop slots.
+- **XFX Granular** (`Granular`) plays a polyphonic grain cloud, with freeze and window shapes.
 
 XFX Sampler is a 24 HP sampler. MODE is One-shot, One-shot gated, Loop, and Loop gated. A new module opens in One-shot. The alpha does not keep cables or play mode from an older Sampler patch. One-shot, One-shot gated, and Loop gated play one voice per GATE and V/OCT channel, up to 16, pitched from ROOT. VEL is a dedicated velocity jack. ATTACK, RELEASE, and the VEL trim shape the note. LISTEN, in the audio row between IN II and SYNC, passes the input through to the output in every play mode. It records into paged stereo buffers A and B, up to 120 seconds. A and B tabs select the buffer. LOAD, drag and drop, and CROP put a sample in the buffer. CROP trims silence. The Engine switch is OFF, RESAMPLE, or GRANULAR, and those names are on the display. Blur is per voice. Overdub, multiply, divide, insert, reverse, replace, dynamic record, and sync remain. Buffer edits are undone from Rack's Edit menu. Opening a patch does not add an undo step. Multiply, Divide, Slices, Slice, Direction, Fit length, and Fit mode are on the right-click menu. Load and save are WAV files. With SYNC patched, Loop and Loop gated play locked to that clock, including a mono gate held high or rising once, and the PLAY transport, so the Start-to-End region lasts the chosen number of beats. A loaded sample can be fitted to 1, 2, 4, 8, 16, 32, or 64 beats. SYNC unpatched leaves playback as it was. One-shot notes are not tempo-fitted.
 

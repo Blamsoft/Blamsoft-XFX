@@ -19,20 +19,20 @@
 			"tags": ["Effect", "Compressor", "Equalizer", "Chorus", "Phaser", "Distortion", "Delay", "Reverb"]
 		},
 		{
-			"slug": "XFXSampler",
+			"slug": "Sampler",
 			"name": "XFX Sampler",
 			"description": "A 24 HP polyphonic sampler with slices, one-shot, gated, and loop playback, live recording, and WAV load.",
 			"manualUrl": "https://blamsoft.com/vcv-rack/xfx-sampler/manual/",
 			"tags": ["Sampler", "Recording"]
 		},
 		{
-			"slug": "XFXLooper",
+			"slug": "Looper",
 			"name": "XFX Looper",
 			"description": "A 24 HP dual-slot looper with overdub, quantized A/B swap, undo, reverse, 2X and /2, and clock sync.",
 			"tags": ["Sampler", "Recording", "Delay"]
 		},
 		{
-			"slug": "XFXGranular",
+			"slug": "Granular",
 			"name": "XFX Granular",
 			"description": "A 24 HP polyphonic granular processor with freeze, spray, window shapes, live recording, and WAV load.",
 			"tags": ["Granular", "Sampler", "Effect"]
