@@ -4685,7 +4685,7 @@ struct LcdCell : ParamWidget {
 
 // Recorded modular audio is stored at volts/5, so a healthy take peaks
 // well under 1. Scale the overview to the buffer peak, with a floor so
-// near-silence stays flat. 0.43 of the height is the peak half-height.
+// near-silence stays flat. The peak fills the clear band under the caption.
 static float samplerWaveLevel(float columnPeak, float bufferPeak) {
 	float denom = bufferPeak > 0.1f ? bufferPeak : 0.1f;
 	float e = columnPeak / denom;
@@ -4696,6 +4696,19 @@ static float samplerWaveLevel(float columnPeak, float bufferPeak) {
 	return e;
 }
 
+// Caption sits at y=1 in a 9 px face. Playheads start at y=12. The bottom
+// margin stays inside the frame. A 1.0 peak, including the 1.2 px stroke,
+// stays between those edges.
+static void samplerWaveBand(float height, float& cy, float& amp) {
+	float topMargin = 13.f;
+	float bottomMargin = 4.f;
+	float bottom = height - bottomMargin;
+	cy = (topMargin + bottom) * 0.5f;
+	amp = (bottom - topMargin) * 0.5f - 0.7f;
+	if (amp < 1.f)
+		amp = 1.f;
+}
+
 struct WaveDisplay : Widget {
 	XFXSamplerModule* module = NULL;
 	unsigned waveGen = 0;
@@ -4704,8 +4717,9 @@ struct WaveDisplay : Widget {
 	float wavePeak = 0.f;
 	float waveCol[129];
 	void draw(const DrawArgs& args) override {
-		float mid = box.size.y * 0.55f;
-		float amp = box.size.y * 0.43f;
+		float mid = 0.f;
+		float amp = 0.f;
+		samplerWaveBand(box.size.y, mid, amp);
 		int columns = 128;
 		int headBuffer = 0;
 		float headCh[kSamplerVoices];
@@ -12236,6 +12250,9 @@ int samplerCheckAll(const char* pluginDir) {
 				peak = a;
 		}
 		fails += samplerFail(peak > 0.35f && peak < 0.37f, "recorded overview peak matches the stored take");
+		float cy = 0.f, amp = 0.f;
+		samplerWaveBand(55.f, cy, amp);
+		fails += samplerFail(cy - amp >= 13.f && cy + amp <= 51.f, "a full peak stays below the caption and above the frame");
 		delete wave;
 	}
 	releaseSamplerWidget(live);
