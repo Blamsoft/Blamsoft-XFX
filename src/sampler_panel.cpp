@@ -228,20 +228,25 @@ struct LcdStrip : Widget {
 			nvgText(args.vg, x + w * 0.5f, y + h * 0.5f, label(i), NULL);
 		}
 	}
+	void setParam(int id, float value) {
+		if (!core || id < 0)
+			return;
+		if (APP && APP->engine && core->paramQuantities[id])
+			core->paramQuantities[id]->setValue(value);
+		else
+			core->params[id].setValue(value);
+	}
 	void activate(int i) {
 		if (!core || i < 0)
 			return;
 		int kind = kinds[i];
 		if (kind == 4) {
-			if (!(APP && APP->window))
-				return;
-			osdialog_filters* filters = osdialog_filters_parse("WAV:wav");
-			char* path = osdialog_file(OSDIALOG_OPEN, NULL, NULL, filters);
-			if (path) {
-				core->requestLoad(core->store.active, path);
-				std::free(path);
-			}
-			osdialog_filters_free(filters);
+			// Momentary. process() raises one load pulse on the rising edge.
+			setParam(XFXSampleCore::FN_LOAD, 1.f);
+			return;
+		}
+		if (kind == 1 && paramIds[i] == XFXSampleCore::FN_CLEAR) {
+			setParam(XFXSampleCore::FN_CLEAR, 1.f);
 			return;
 		}
 		if (kind == 2) {
@@ -257,7 +262,8 @@ struct LcdStrip : Widget {
 			return;
 		}
 		if (kind == 3) {
-			core->params[XFXSampleCore::FN_SWAP].setValue(core->params[XFXSampleCore::FN_SWAP].getValue() > 0.5f ? 0.f : 1.f);
+			int other = core->store.active ? XFXSampleCore::FN_SLOT_A : XFXSampleCore::FN_SLOT_B;
+			setParam(other, 1.f);
 			return;
 		}
 		if (kind == 5) {
@@ -298,6 +304,12 @@ struct LcdStrip : Widget {
 		e.consume(this);
 		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS)
 			activate(hit(e.pos.x));
+		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_RELEASE && core) {
+			setParam(XFXSampleCore::FN_LOAD, 0.f);
+			setParam(XFXSampleCore::FN_CLEAR, 0.f);
+			setParam(XFXSampleCore::FN_SLOT_A, 0.f);
+			setParam(XFXSampleCore::FN_SLOT_B, 0.f);
+		}
 	}
 	void onDragDrop(const event::DragDrop& e) override {
 		if (e.origin != this)
@@ -383,7 +395,11 @@ struct SamplerDisplay : Widget {
 		nvgLineTo(args.vg, left + (right - left) * end, box.size.y - 3.f);
 		nvgStroke(args.vg);
 		int slices = (int)(core->params[XFXSampleCore::PLAY_SLICES].getValue() + 0.5f);
-		int slice = (int)(core->params[XFXSampleCore::PLAY_SLICE].getValue() + 0.5f);
+		int slice = (int)(core->params[XFXSampleCore::PLAY_SLICE].getValue() + core->cvOffset(XFXSampleCore::PLAY_SLICE, 63.f) + 0.5f);
+		if (slice < 0)
+			slice = 0;
+		if (slices > 0 && slice >= slices)
+			slice = slices - 1;
 		if (slices > 1) {
 			std::shared_ptr<Font> font;
 			if (APP && APP->window)
@@ -669,6 +685,15 @@ struct XFXSamplerPanelWidget : ModuleWidget {
 		if (m) {
 			m->applyPathClears();
 			m->drainHistory();
+			if (m->loadPulse.exchange(0, std::memory_order_acq_rel) && APP && APP->window) {
+				osdialog_filters* filters = osdialog_filters_parse("WAV:wav");
+				char* path = osdialog_file(OSDIALOG_OPEN, NULL, NULL, filters);
+				if (path) {
+					m->requestLoad(m->store.active, path);
+					std::free(path);
+				}
+				osdialog_filters_free(filters);
+			}
 		}
 	}
 	void appendContextMenu(Menu* menu) override {
@@ -742,6 +767,7 @@ struct XFXLooperWidget : ModuleWidget {
 		if (m) {
 			m->applyPathClears();
 			m->drainHistory();
+			m->loadPulse.store(0, std::memory_order_release);
 		}
 	}
 	void appendContextMenu(Menu* menu) override {
@@ -821,6 +847,15 @@ struct XFXGranularWidget : ModuleWidget {
 		if (m) {
 			m->applyPathClears();
 			m->drainHistory();
+			if (m->loadPulse.exchange(0, std::memory_order_acq_rel) && APP && APP->window) {
+				osdialog_filters* filters = osdialog_filters_parse("WAV:wav");
+				char* path = osdialog_file(OSDIALOG_OPEN, NULL, NULL, filters);
+				if (path) {
+					m->requestLoad(m->store.active, path);
+					std::free(path);
+				}
+				osdialog_filters_free(filters);
+			}
 		}
 	}
 	void appendContextMenu(Menu* menu) override {

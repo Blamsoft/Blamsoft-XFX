@@ -268,6 +268,46 @@ int samplerCheckAll(const char* pluginDir) {
 		delete m;
 	}
 
+	{
+		XFXSamplerPanelModule* strip = new XFXSamplerPanelModule;
+		Module::ProcessArgs args;
+		args.sampleRate = 48000.f;
+		args.sampleTime = 1.f / 48000.f;
+		strip->store.setLength(0, 2000);
+		strip->store.setLength(1, 2000);
+		strip->params[XFXSampleCore::FN_LOAD].setValue(1.f);
+		strip->process(args);
+		splitFail(strip->loadPulse.load() == 1, "Load param raises one load pulse");
+		strip->loadPulse.store(0);
+		strip->process(args);
+		splitFail(strip->loadPulse.load() == 0, "held Load does not pulse again");
+		strip->params[XFXSampleCore::FN_LOAD].setValue(0.f);
+		strip->params[XFXSampleCore::FN_CLEAR].setValue(1.f);
+		strip->process(args);
+		splitFail(strip->store.length(0) == 0, "Clear param empties the playing slot");
+		strip->process(args);
+		splitFail(strip->store.length(1) == 2000, "held Clear does not clear the other slot");
+		strip->params[XFXSampleCore::FN_SWAP].setValue(1.f);
+		strip->process(args);
+		strip->params[XFXSampleCore::FN_SLOT_B].setValue(1.f);
+		strip->process(args);
+		splitFail(strip->store.active == 1, "Slot B param switches while swap is waiting");
+		strip->params[XFXSampleCore::FN_SLOT_B].setValue(1.f);
+		strip->process(args);
+		splitFail(strip->store.active == 1, "held Slot B does not switch again");
+		delete strip;
+	}
+	{
+		float marks[8];
+		float hi0 = 0.f;
+		float hi1 = 0.f;
+		int n = samplerSliceMarks(1, 0, 0.2f, 0.8f, marks, 8, hi0, hi1);
+		splitFail(n == 0, "one slice draws no markers");
+		n = samplerSliceMarks(4, 2, 0.f, 1.f, marks, 8, hi0, hi1);
+		splitFail(n == 3, "four slices draw three boundaries");
+		splitFail(std::fabs(hi0 - 0.5f) < 1e-5f && std::fabs(hi1 - 0.75f) < 1e-5f, "selected slice highlight covers slice 2");
+	}
+
 	if (!gSplitFails)
 		std::printf("sampler, looper, and granular checks ok\n");
 	return gSplitFails;

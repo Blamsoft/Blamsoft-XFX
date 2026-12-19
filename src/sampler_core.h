@@ -82,6 +82,29 @@ struct SamplerEditAction : history::ModuleAction {
 
 void samplerEncodeSpan(SamplerStore& store, const SamplerTable& table, int origin, const SamplerInsert& map, int frame0, int frame1, SamplerPcm& out);
 void samplerDecodePcm(const SamplerPcm& pcm, std::vector<float>& left, std::vector<float>& right);
+
+// Slice marks sit on the start/length region. Slices of 1 draws nothing.
+inline int samplerSliceMarks(int slices, int sliceIndex, float region0, float region1, float* marks, int cap, float& hi0, float& hi1) {
+	hi0 = region0;
+	hi1 = region1;
+	if (slices <= 1 || !marks || cap < 1)
+		return 0;
+	if (slices > 64)
+		slices = 64;
+	if (sliceIndex < 0)
+		sliceIndex = 0;
+	if (sliceIndex >= slices)
+		sliceIndex = slices - 1;
+	float span = region1 - region0;
+	if (span < 0.f)
+		span = 0.f;
+	int n = 0;
+	for (int i = 1; i < slices && n < cap; i++)
+		marks[n++] = region0 + span * (float)i / (float)slices;
+	hi0 = region0 + span * (float)sliceIndex / (float)slices;
+	hi1 = region0 + span * (float)(sliceIndex + 1) / (float)slices;
+	return n;
+}
 void samplerReleaseTake(SamplerTake* take);
 json_t* samplerBufferToJson(SamplerStore& store, int buffer, int rate);
 bool samplerBufferFromJson(json_t* o, std::vector<float>& left, std::vector<float>& right);
@@ -100,6 +123,7 @@ struct XFXSampleCore : Module {
 		FN_LOAD, FN_CROP,
 		MONITOR_PARAM,
 		LEVEL_A, LEVEL_B, FN_FREEZE, FN_CLEAR, FN_CLRALL, FN_2X, FN_HALF, FN_SYNC, GRAIN_WINDOW,
+		FN_SLOT_A, FN_SLOT_B,
 		NUM_PARAMS
 	};
 	// Ids follow the jacks, left to right. Upper row, then the audio row.
@@ -205,6 +229,12 @@ struct XFXSampleCore : Module {
 	double swapPrevPos;
 	// UI thread posts 1 for buffer A or 2 for buffer B. Audio consumes it.
 	std::atomic<int> bankPick;
+	// Audio thread sets this on a Load rising edge. The widget opens the dialog.
+	std::atomic<int> loadPulse;
+	int loadOn;
+	int cropOn;
+	int clearOn;
+	int slotOn[2];
 	std::atomic<float> playheadNorm;
 	std::atomic<int> playheadBuffer;
 	// One normalized playhead per voice. Written on the audio thread, read
@@ -543,12 +573,19 @@ struct XFXSampleCore : Module {
 		configButton(FN_SWAP, "Swap");
 		paramQuantities[FN_SWAP]->description = "Arms a switch to the other slot when the sounding loop wraps. Press SWAP again to cancel. The A and B tabs do the same. The cell stays lit while the switch is waiting.";
 		configButton(FN_LOAD, "Load");
+		paramQuantities[FN_LOAD]->description = "Opens a WAV for the slot that is playing. A rising edge from CV-Map or MIDI-Map does the same. The button is momentary.";
 		configButton(FN_CROP, "Crop");
+		paramQuantities[FN_CROP]->description = "Crops the playing slot to the start and length region. A rising edge fires once, including when CV-Map holds the button.";
 		configSwitch(MONITOR_PARAM, 0.f, 1.f, 0.f, "Listen", {"Off", "On"});
 		lin(LEVEL_A, 1.f, "Level A", "%", 0.f, 100.f);
 		lin(LEVEL_B, 1.f, "Level B", "%", 0.f, 100.f);
 		configSwitch(FN_FREEZE, 0.f, 1.f, 0.f, "Freeze", {"Off", "On"});
 		configButton(FN_CLEAR, "Clear");
+		paramQuantities[FN_CLEAR]->description = "Clears the slot that is playing. A rising edge fires once.";
+		configButton(FN_SLOT_A, "Slot A");
+		paramQuantities[FN_SLOT_A]->description = "Selects slot A. While SWAP is waiting, this switches to A immediately. A rising edge fires once.";
+		configButton(FN_SLOT_B, "Slot B");
+		paramQuantities[FN_SLOT_B]->description = "Selects slot B. While SWAP is waiting, this switches to B immediately. A rising edge fires once.";
 		configButton(FN_CLRALL, "Clear all");
 		configButton(FN_2X, "2X");
 		configButton(FN_HALF, "/2");
@@ -624,6 +661,12 @@ struct XFXSampleCore : Module {
 		loadedPath[0].clear();
 		loadedPath[1].clear();
 		bankPick.store(0);
+		loadPulse.store(0);
+		loadOn = 0;
+		cropOn = 0;
+		clearOn = 0;
+		slotOn[0] = 0;
+		slotOn[1] = 0;
 		playheadNorm.store(-1.f);
 		playheadBuffer.store(0);
 		for (int c = 0; c < kSamplerVoices; c++)
@@ -1311,6 +1354,15 @@ struct XFXSampleCore : Module {
 		setLatch(FN_SWAP, 0.f);
 		setLatch(FN_LOAD, 0.f);
 		setLatch(FN_CROP, 0.f);
+		setLatch(FN_CLEAR, 0.f);
+		setLatch(FN_SLOT_A, 0.f);
+		setLatch(FN_SLOT_B, 0.f);
+		loadPulse.store(0);
+		loadOn = 0;
+		cropOn = 0;
+		clearOn = 0;
+		slotOn[0] = 0;
+		slotOn[1] = 0;
 		setLatch(FN_UNDO, 0.f);
 		setLatch(FN_MULT, 0.f);
 		setLatch(FN_INS, 0.f);
@@ -1646,6 +1698,44 @@ struct XFXSampleCore : Module {
 		return add;
 	}
 
+	// A waiting swap switches now. Otherwise the other slot arms SWAP, and the current slot does nothing.
+	void pickBank(int index) {
+		if (index < 0 || index > 1)
+			return;
+		bool pending = swapArmed != 0 || params[FN_SWAP].getValue() > 0.5f;
+		if (pending) {
+			bankPick.store(index + 1, std::memory_order_release);
+			return;
+		}
+		if (store.active == index)
+			return;
+		setLatch(FN_SWAP, 1.f);
+	}
+
+	// Holding a momentary strip param, as CV-Map does for a gate, fires once.
+	void pollStripEdges() {
+		bool loadHigh = params[FN_LOAD].getValue() > 0.5f;
+		if (loadHigh && !loadOn)
+			loadPulse.store(1, std::memory_order_release);
+		loadOn = loadHigh ? 1 : 0;
+		bool cropHigh = params[FN_CROP].getValue() > 0.5f;
+		if (cropHigh && !cropOn) {
+			requestCrop = 1;
+			cropFlash = 12000;
+		}
+		cropOn = cropHigh ? 1 : 0;
+		bool clearHigh = params[FN_CLEAR].getValue() > 0.5f;
+		if (clearHigh && !clearOn)
+			requestClear = 1;
+		clearOn = clearHigh ? 1 : 0;
+		for (int i = 0; i < 2; i++) {
+			bool high = params[FN_SLOT_A + i].getValue() > 0.5f;
+			if (high && !slotOn[i])
+				pickBank(i);
+			slotOn[i] = high ? 1 : 0;
+		}
+	}
+
 	void toggleLatch(int paramId) {
 		setLatch(paramId, params[paramId].getValue() > 0.5f ? 0.f : 1.f);
 	}
@@ -1693,10 +1783,7 @@ struct XFXSampleCore : Module {
 			requestDivide = 2;
 		if (inputs[FREEZE_GATE_INPUT].isConnected() && freezeGate.process(inputs[FREEZE_GATE_INPUT].getVoltage(), 0.1f, 2.f))
 			toggleLatch(FN_FREEZE);
-		if (params[FN_CLEAR].getValue() > 0.5f) {
-			requestClear = 1;
-			setLatch(FN_CLEAR, 0.f);
-		}
+		pollStripEdges();
 		if (params[FN_CLRALL].getValue() > 0.5f) {
 			requestClear = 2;
 			setLatch(FN_CLRALL, 0.f);
