@@ -497,6 +497,13 @@ struct XFXSamplerModule : Module {
 	// What a normal take does when REC ends. 0 stop, 1 play, 2 overdub.
 	// Background recording onto the other slot does not use this.
 	int afterRecord;
+	// 0 opposite slot, manual swap. 1 opposite slot, swap when the take ends.
+	// 2 same slot, even while the loop is playing.
+	int bgRecord;
+	// Dynamic gate stays open this many milliseconds after the input drops.
+	int dynReleaseMs;
+	int requestClear;
+	int autoSwapQuant;
 	// Instant divide or multiply rewrites this buffer itself. The generation
 	// bump must not restart the playhead; the loop clock stays where it was.
 	int bufferEdit;
@@ -832,6 +839,10 @@ struct XFXSamplerModule : Module {
 		gateStopsAtEnd = false;
 		multiplyRatio = 2;
 		afterRecord = 0;
+		bgRecord = 0;
+		dynReleaseMs = 400;
+		requestClear = 0;
+		autoSwapQuant = 0;
 		requestCrop = 0;
 		clearZones();
 		cvAssign[0] = PLAY_SPEED;
@@ -1307,6 +1318,10 @@ struct XFXSamplerModule : Module {
 		sumMono = false;
 		multiplyRatio = 2;
 		afterRecord = 0;
+		bgRecord = 0;
+		dynReleaseMs = 400;
+		requestClear = 0;
+		autoSwapQuant = 0;
 		zoneCount = 0;
 		gateStopsAtEnd = false;
 		clearZones();
@@ -1377,6 +1392,8 @@ struct XFXSamplerModule : Module {
 		json_object_set_new(root, "fitMode", json_integer(fitMode.load()));
 		json_object_set_new(root, "multiplyRatio", json_integer(multiplyRatio));
 		json_object_set_new(root, "afterRecord", json_integer(afterRecord));
+		json_object_set_new(root, "bgRecord", json_integer(bgRecord));
+		json_object_set_new(root, "dynReleaseMs", json_integer(dynReleaseMs));
 		if (tempoLive && tempoSpb > 1.0)
 			json_object_set_new(root, "syncSpb", json_real(tempoSpb));
 		return root;
@@ -1709,6 +1726,26 @@ struct XFXSamplerModule : Module {
 		}
 		else
 			afterRecord = 0;
+		json_t* bgJ = json_object_get(root, "bgRecord");
+		if (bgJ) {
+			int r = (int)json_integer_value(bgJ);
+			if (r < 0)
+				r = 0;
+			if (r > 2)
+				r = 2;
+			bgRecord = r;
+		}
+		else
+			bgRecord = 0;
+		json_t* dynJ = json_object_get(root, "dynReleaseMs");
+		if (dynJ) {
+			int r = (int)json_integer_value(dynJ);
+			if (r != 50 && r != 100 && r != 200 && r != 400)
+				r = 400;
+			dynReleaseMs = r;
+		}
+		else
+			dynReleaseMs = 400;
 		json_t* spbJ = json_object_get(root, "syncSpb");
 		if (spbJ) {
 			double spb = json_number_value(spbJ);
@@ -2030,6 +2067,71 @@ struct XFXSamplerModule : Module {
 			recHist = -1;
 		}
 		followRecord();
+		armBackgroundSwap();
+	}
+
+	void armBackgroundSwap() {
+		if (bgRecord != 1 || !recAway)
+			return;
+		swapArmed = 1;
+		swapOn = 1;
+		autoSwapQuant = (params[LOOP_QUANTIZE].getValue() > 0.5f && clockPeriod > 0) ? 1 : 0;
+		setLatch(FN_SWAP, 1.f);
+	}
+
+	void clearBuffers(int which) {
+		// which 1 clears the active slot, 2 clears A and B. Preferences stay.
+		int first = which == 2 ? 0 : store.active;
+		int last = which == 2 ? 1 : store.active;
+		for (int b = first; b <= last; b++) {
+			if (store.length(b) < 1)
+				continue;
+			int slot = historyOpen(b, kHistRecord, b == 0 ? "XFX Sampler clear A" : "XFX Sampler clear B");
+			if (slot >= 0)
+				hist[slot].cleared = 1;
+			store.clear(b);
+			beatLen[b].store(0);
+			if (slot >= 0)
+				historyClose(slot);
+		}
+		if (which == 2 || first == store.active) {
+			loopClock = 0.0;
+			armSeek = 1;
+			bufferEdit = 1;
+		}
+	}
+
+	void rebaseAfterCrop(int cut, int newLen, int oldOrigin, int oldWin) {
+		if (newLen < 2)
+			return;
+		double span = (double)(oldWin > 1 ? oldWin : newLen);
+		auto shift = [&](double pos) {
+			while (pos >= span)
+				pos -= span;
+			while (pos < 0.0)
+				pos += span;
+			pos = (double)oldOrigin + pos - (double)cut;
+			if (pos < 0.0)
+				pos = 0.0;
+			while (pos >= (double)newLen)
+				pos -= (double)newLen;
+			return pos;
+		};
+		for (int c = 0; c < kSamplerVoices; c++) {
+			voices[c].phase = shift(voices[c].phase);
+			voices[c].analysis = shift(voices[c].analysis);
+			voices[c].stretchOrigin = shift(voices[c].stretchOrigin);
+			voices[c].stretchPrevOrigin = shift(voices[c].stretchPrevOrigin);
+			voices[c].readPos = shift(voices[c].readPos);
+			voices[c].grainScanPos = shift(voices[c].grainScanPos);
+			for (int g = 0; g < kSamplerGrains; g++)
+				voices[c].grainPos[g] = shift(voices[c].grainPos[g]);
+		}
+		loopClock = shift(loopClock);
+		bufferEdit = 1;
+		lastWinOrigin = 0;
+		lastWinLen = newLen;
+		armSeam(32);
 	}
 
 	// A take that was not recorded onto the other slot can start the new
@@ -2579,7 +2681,10 @@ struct XFXSamplerModule : Module {
 			silenceRun = 0;
 			punchIn = 0;
 			bool playingLoop = playOn && store.length(store.active) >= 2;
-			if (playingLoop) {
+			// Same-slot mode records into the buffer that is playing. The
+			// default, and auto-swap, record onto the other slot.
+			bool background = playingLoop && bgRecord != 2;
+			if (background) {
 				recBuffer = store.active ? 0 : 1;
 				recAway = 1;
 				if (recHist >= 0)
@@ -2597,7 +2702,10 @@ struct XFXSamplerModule : Module {
 				if (recHist >= 0)
 					historyAbort(recHist);
 				recHist = historyOpen(recBuffer, kHistRecord, "XFX Sampler record");
-				if (store.length(recBuffer) < 2 || mode == 0) {
+				// A stopped Dynamic take replaces the buffer. Appending onto
+				// the old audio is what Fit length then played back as a
+				// longer loop. New take already cleared. Punch-in keeps it.
+				if (store.length(recBuffer) < 2 || mode == 0 || mode == 2) {
 					if (recHist >= 0)
 						hist[recHist].cleared = 1;
 					store.clearInsert(recBuffer);
@@ -2634,6 +2742,7 @@ struct XFXSamplerModule : Module {
 					punchOutLeft = 32;
 				commitRecordedBeats(false);
 				followRecord();
+				armBackgroundSwap();
 			}
 		}
 		if (recClosing && boundary) {
@@ -2644,6 +2753,7 @@ struct XFXSamplerModule : Module {
 				punchOutLeft = 32;
 			commitRecordedBeats(clockEdge != 0);
 			followRecord();
+			armBackgroundSwap();
 		}
 		if (!recButton && !recClosing)
 			recArm = recLatched ? recArm : 0;
@@ -2685,7 +2795,9 @@ struct XFXSamplerModule : Module {
 			else {
 				if (level < thr) {
 					silenceRun++;
-					int silenceCap = (int)(0.4f * args.sampleRate);
+					int silenceCap = (int)((float)dynReleaseMs * 0.001f * args.sampleRate);
+					if (silenceCap < 1)
+						silenceCap = 1;
 					if (silenceRun > silenceCap)
 						dynamicLive = 0;
 				}
@@ -2799,10 +2911,31 @@ struct XFXSamplerModule : Module {
 				at = 0;
 			if (at >= len)
 				at = 0;
-			float ol, orr;
-			store.read(store.active, at, ol, orr);
-			store.write(store.active, at, ol * feedback + L, orr * feedback + R);
-			noteEditFrame(odubHist, at);
+			bool writeOdub = true;
+			if (mode == 2) {
+				float level = std::fabs(L) > std::fabs(R) ? std::fabs(L) : std::fabs(R);
+				float db = -60.f + 60.f * params[LOOP_THRESHOLD].getValue();
+				float thr = std::pow(10.f, db / 20.f);
+				if (level >= thr) {
+					dynamicLive = 1;
+					silenceRun = 0;
+				}
+				else if (dynamicLive) {
+					silenceRun++;
+					int silenceCap = (int)((float)dynReleaseMs * 0.001f * args.sampleRate);
+					if (silenceCap < 1)
+						silenceCap = 1;
+					if (silenceRun > silenceCap)
+						dynamicLive = 0;
+				}
+				writeOdub = dynamicLive != 0;
+			}
+			if (writeOdub) {
+				float ol, orr;
+				store.read(store.active, at, ol, orr);
+				store.write(store.active, at, ol * feedback + L, orr * feedback + R);
+				noteEditFrame(odubHist, at);
+			}
 		}
 
 		bool mult = params[FN_MULT].getValue() > 0.5f;
@@ -3091,7 +3224,9 @@ struct XFXSamplerModule : Module {
 		int useWrap = heardWrap;
 		heardWrap = 0;
 		bool didSwap = false;
-		if (swapArmed && (useWrap || !sounding || len < 2)) {
+		bool quantHold = autoSwapQuant && quantize > 0 && clockPeriod > 0 && !boundary;
+		if (swapArmed && !quantHold && (useWrap || !sounding || len < 2)) {
+			autoSwapQuant = 0;
 			swapEngine = (int)(params[PLAY_ENGINE].getValue() + 0.5f);
 			beginSwap(fadeFrames);
 			swapArmed = 0;
@@ -3224,11 +3359,19 @@ struct XFXSamplerModule : Module {
 			}
 		}
 
+		if (requestClear) {
+			int which = requestClear;
+			requestClear = 0;
+			clearBuffers(which);
+			len = store.length(store.active);
+		}
 		if (requestCrop) {
 			requestCrop = 0;
 			bool region = startKnob > 0.001f || lenKnob < 0.999f;
 			if (region && len >= 2 && win >= 2 && (origin > 0 || win < len)) {
 				int base = store.origin[store.active];
+				int keptOrigin = origin;
+				int keptWin = win;
 				int slot = historyOpen(store.active, kHistCrop, "XFX Sampler crop");
 				if (slot >= 0) {
 					hist[slot].cropStart = origin;
@@ -3247,6 +3390,7 @@ struct XFXSamplerModule : Module {
 				len = win;
 				origin = 0;
 				historyClose(slot);
+				rebaseAfterCrop(keptOrigin, keptWin, keptOrigin, keptWin);
 			}
 			else if (!region && len >= 2) {
 				float thr = std::pow(10.f, cropThresholdDb / 20.f);
@@ -3313,6 +3457,7 @@ struct XFXSamplerModule : Module {
 						origin = 0;
 						win = span;
 						historyClose(slot);
+						rebaseAfterCrop(start, span, lastWinOrigin >= 0 ? lastWinOrigin : 0, lastWinLen);
 					}
 				}
 			}
@@ -4356,9 +4501,25 @@ struct BankTab : Widget {
 	int index = 0;
 	void draw(const DrawArgs& args) override {
 		bool on = module && module->store.active == index;
+		bool recording = module && module->recLatched && module->recBuffer == index;
+		bool playing = module && module->playOn && on;
+		NVGcolor fill = nvgRGB(0x35, 0x35, 0x35);
+		NVGcolor ink = nvgRGB(0xf4, 0xf4, 0xe6);
+		if (recording) {
+			fill = nvgRGB(0xe0, 0x3c, 0x3c);
+			ink = nvgRGB(0xf4, 0xf4, 0xe6);
+		}
+		else if (playing) {
+			fill = nvgRGB(0x3c, 0xc8, 0x6a);
+			ink = nvgRGB(0x20, 0x20, 0x20);
+		}
+		else if (on) {
+			fill = nvgRGB(0xa7, 0x8b, 0xfa);
+			ink = nvgRGB(0x20, 0x20, 0x20);
+		}
 		nvgBeginPath(args.vg);
 		nvgRoundedRect(args.vg, 0, 0, box.size.x, box.size.y, 3.f);
-		nvgFillColor(args.vg, on ? nvgRGB(0xa7, 0x8b, 0xfa) : nvgRGB(0x35, 0x35, 0x35));
+		nvgFillColor(args.vg, fill);
 		nvgFill(args.vg);
 		nvgStrokeColor(args.vg, nvgRGB(0xf4, 0xf4, 0xe6));
 		nvgStrokeWidth(args.vg, 1.f);
@@ -4369,7 +4530,7 @@ struct BankTab : Widget {
 		nvgFontSize(args.vg, 10.f);
 		if (font)
 			nvgFontFaceId(args.vg, font->handle);
-		nvgFillColor(args.vg, on ? nvgRGB(0x20, 0x20, 0x20) : nvgRGB(0xf4, 0xf4, 0xe6));
+		nvgFillColor(args.vg, ink);
 		nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
 		nvgText(args.vg, box.size.x * 0.5f, box.size.y * 0.5f + 0.5f, index ? "B" : "A", NULL);
 	}
@@ -4421,6 +4582,14 @@ struct LcdCell : ParamWidget {
 		if (index == 4 && shown && shown->cropFlash > 0)
 			on = true;
 		NVGcolor col = on ? nvgRGB(0xff, 0xce, 0x3a) : nvgRGB(0xc6, 0xc6, 0xc6);
+		if (shown && index == 0 && (shown->recLatched || shown->recOn))
+			col = nvgRGB(0xe0, 0x3c, 0x3c);
+		else if (shown && index == 0 && shown->odubLive)
+			col = nvgRGB(0xff, 0x8a, 0x2a);
+		else if (shown && index == 1 && shown->playOn)
+			col = nvgRGB(0x3c, 0xc8, 0x6a);
+		else if (shown && index == 2 && shown->odubLive)
+			col = nvgRGB(0xff, 0x8a, 0x2a);
 		// Painted cell is 18 px tall inside the 26 px strip. Width fills the box
 		// with a 2 px pad and a 3 px gap, same rules as the eight-cell strip.
 		float x = 0.f;
@@ -4469,6 +4638,12 @@ struct LcdCell : ParamWidget {
 		if (index == 4) {
 			sampler->requestCrop = 1;
 			sampler->cropFlash = 12000;
+			return;
+		}
+		// Shift-click SWAP clears the slot that is playing. A plain click still
+		// arms or cancels the swap.
+		if (index == 6 && (mods & GLFW_MOD_SHIFT)) {
+			sampler->requestClear = 1;
 			return;
 		}
 		if (paramId < 0 || !module)
@@ -5013,6 +5188,31 @@ struct XFXSamplerWidget : ModuleWidget {
 				int db = levels[i];
 				sub->addChild(createMenuItem(string::f("%d dBFS", db), (int)m->cropThresholdDb == db ? "✓" : "", [=]() {
 					m->cropThresholdDb = (float)db;
+				}));
+			}
+		}));
+		menu->addChild(createMenuItem("Clear current slot", "Shift-click SWAP", [=]() {
+			m->requestClear = 1;
+		}));
+		menu->addChild(createMenuItem("Clear all buffers (A & B)", "", [=]() {
+			m->requestClear = 2;
+		}));
+		const char* bgName = "Opposite slot (manual swap)";
+		if (m->bgRecord == 1)
+			bgName = "Opposite slot (auto-swap on stop)";
+		else if (m->bgRecord == 2)
+			bgName = "Same slot (no background swap)";
+		menu->addChild(createSubmenuItem("Background recording", bgName, [=](Menu* sub) {
+			sub->addChild(createMenuItem("Opposite slot (manual swap)", m->bgRecord == 0 ? "✓" : "", [=]() { m->bgRecord = 0; }));
+			sub->addChild(createMenuItem("Opposite slot (auto-swap on stop)", m->bgRecord == 1 ? "✓" : "", [=]() { m->bgRecord = 1; }));
+			sub->addChild(createMenuItem("Same slot (no background swap)", m->bgRecord == 2 ? "✓" : "", [=]() { m->bgRecord = 2; }));
+		}));
+		menu->addChild(createSubmenuItem("Dynamic silence release", string::f("%d ms", m->dynReleaseMs), [=](Menu* sub) {
+			static const int times[] = {50, 100, 200, 400};
+			for (int i = 0; i < 4; i++) {
+				int ms = times[i];
+				sub->addChild(createMenuItem(ms == 400 ? "400 ms (default)" : string::f("%d ms", ms), m->dynReleaseMs == ms ? "✓" : "", [=]() {
+					m->dynReleaseMs = ms;
 				}));
 			}
 		}));
@@ -11767,6 +11967,162 @@ int samplerCheckAll(const char* pluginDir) {
 		}
 		fails += samplerFail(maxStep < 0.35f, "the overlapping release does not click");
 		delete note;
+	}
+	{
+		// Crop on a loaded sample must not jump the playhead or restart it.
+		XFXSamplerModule* crop = new XFXSamplerModule;
+		crop->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		crop->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		crop->params[XFXSamplerModule::PLAY_START].setValue(0.f);
+		crop->params[XFXSamplerModule::PLAY_LENGTH].setValue(1.f);
+		crop->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		for (int i = 0; i < 8000; i++) {
+			float s = (i >= 1500 && i < 6500) ? 0.4f : 0.f;
+			crop->store.write(0, i, s, s);
+		}
+		crop->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		for (int i = 0; i < 3000; i++)
+			crop->process(pargs);
+		double before = crop->voices[0].phase;
+		float heard = crop->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+		crop->requestCrop = 1;
+		crop->process(pargs);
+		float after = crop->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+		fails += samplerFail(crop->store.length(0) < 7000, "crop shortens a loaded sample");
+		fails += samplerFail(std::fabs(after - heard) < 0.25f, "crop does not jump the sounding sample");
+		fails += samplerFail(crop->voices[0].phase > 200.0 && crop->voices[0].phase < before, "crop keeps the playhead on the same audio");
+		delete crop;
+	}
+	{
+		// Dynamic record while stopped replaces the buffer instead of appending.
+		XFXSamplerModule* dyn = new XFXSamplerModule;
+		dyn->params[XFXSamplerModule::LOOP_REC_MODE].setValue(2.f);
+		dyn->params[XFXSamplerModule::LOOP_THRESHOLD].setValue(0.f);
+		dyn->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
+		dyn->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+		for (int i = 0; i < 4000; i++)
+			dyn->store.write(0, i, 0.3f, 0.3f);
+		dyn->params[XFXSamplerModule::FN_REC].setValue(1.f);
+		for (int i = 0; i < 800; i++) {
+			dyn->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(2.f, 0);
+			dyn->process(pargs);
+		}
+		dyn->params[XFXSamplerModule::FN_REC].setValue(0.f);
+		for (int i = 0; i < 8; i++)
+			dyn->process(pargs);
+		int taken = dyn->store.length(0);
+		fails += samplerFail(taken > 400 && taken < 2000, "stopped dynamic record replaces the buffer");
+		delete dyn;
+	}
+	{
+		XFXSamplerModule* clear = new XFXSamplerModule;
+		clear->params[XFXSamplerModule::PLAY_PITCH].setValue(7.f);
+		clear->cvAssign[0] = XFXSamplerModule::PLAY_SPEED;
+		for (int i = 0; i < 200; i++)
+			clear->store.write(0, i, 0.2f, 0.2f);
+		clear->requestClear = 1;
+		clear->process(pargs);
+		fails += samplerFail(clear->store.length(0) < 2, "clear current slot empties the buffer");
+		fails += samplerFail(std::fabs(clear->params[XFXSamplerModule::PLAY_PITCH].getValue() - 7.f) < 1e-4f, "clear keeps parameters");
+		fails += samplerFail(clear->cvAssign[0] == XFXSamplerModule::PLAY_SPEED, "clear keeps CV mapping");
+		clear->store.write(1, 0, 0.2f, 0.2f);
+		clear->store.write(1, 1, 0.2f, 0.2f);
+		clear->requestClear = 2;
+		clear->process(pargs);
+		fails += samplerFail(clear->store.length(1) < 2, "clear all buffers empties B");
+		delete clear;
+	}
+	{
+		XFXSamplerModule* bg = new XFXSamplerModule;
+		bg->bgRecord = 2;
+		bg->dynReleaseMs = 100;
+		json_t* saved = bg->dataToJson();
+		bg->bgRecord = 0;
+		bg->dynReleaseMs = 400;
+		bg->dataFromJson(saved);
+		json_decref(saved);
+		fails += samplerFail(bg->bgRecord == 2 && bg->dynReleaseMs == 100, "background record and silence release survive a save");
+		bg->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		bg->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		bg->params[XFXSamplerModule::LOOP_REC_MODE].setValue(0.f);
+		bg->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		bg->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+		for (int i = 0; i < 2000; i++)
+			bg->store.write(0, i, 0.2f, 0.2f);
+		bg->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		for (int i = 0; i < 40; i++)
+			bg->process(pargs);
+		bg->params[XFXSamplerModule::FN_REC].setValue(1.f);
+		for (int i = 0; i < 80; i++) {
+			bg->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(1.f, 0);
+			bg->process(pargs);
+		}
+		fails += samplerFail(bg->recBuffer == 0, "same-slot record stays on the playing buffer");
+		bg->params[XFXSamplerModule::FN_REC].setValue(0.f);
+		delete bg;
+	}
+	{
+		XFXSamplerModule* swap = new XFXSamplerModule;
+		swap->bgRecord = 1;
+		swap->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		swap->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		swap->params[XFXSamplerModule::LOOP_REC_MODE].setValue(0.f);
+		swap->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		swap->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+		for (int i = 0; i < 2000; i++)
+			swap->store.write(0, i, 0.2f, 0.2f);
+		swap->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		for (int i = 0; i < 40; i++)
+			swap->process(pargs);
+		swap->params[XFXSamplerModule::FN_REC].setValue(1.f);
+		for (int i = 0; i < 120; i++) {
+			swap->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(1.f, 0);
+			swap->process(pargs);
+		}
+		fails += samplerFail(swap->recBuffer == 1 && swap->store.active == 0, "background record writes the other slot");
+		swap->params[XFXSamplerModule::FN_REC].setValue(0.f);
+		int swapped = 0;
+		for (int i = 0; i < 4000 && !swapped; i++) {
+			swap->process(pargs);
+			if (swap->store.active == 1)
+				swapped = 1;
+		}
+		fails += samplerFail(swapped, "auto-swap brings the new take forward");
+		delete swap;
+	}
+	{
+		XFXSamplerModule* gate = new XFXSamplerModule;
+		gate->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		gate->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		gate->params[XFXSamplerModule::LOOP_REC_MODE].setValue(2.f);
+		gate->params[XFXSamplerModule::LOOP_THRESHOLD].setValue(0.8f);
+		gate->params[XFXSamplerModule::LOOP_FEEDBACK].setValue(1.f);
+		gate->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		gate->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+		for (int i = 0; i < 2000; i++)
+			gate->store.write(0, i, 0.f, 0.f);
+		gate->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		gate->params[XFXSamplerModule::FN_ODUB].setValue(1.f);
+		for (int i = 0; i < 80; i++) {
+			gate->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(0.f, 0);
+			gate->process(pargs);
+		}
+		float quiet = 0.f, quietR = 0.f;
+		gate->store.read(0, 10, quiet, quietR);
+		fails += samplerFail(std::fabs(quiet) < 0.01f, "dynamic overdub ignores input under the threshold");
+		for (int i = 0; i < 80; i++) {
+			gate->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(5.f, 0);
+			gate->process(pargs);
+		}
+		float loud = 0.f;
+		for (int i = 0; i < 2000; i++) {
+			float l = 0.f, r = 0.f;
+			gate->store.read(0, i, l, r);
+			if (std::fabs(l) > loud)
+				loud = std::fabs(l);
+		}
+		fails += samplerFail(loud > 0.05f, "dynamic overdub writes input over the threshold");
+		delete gate;
 	}
 	releaseSamplerWidget(live);
 	delete preview;
