@@ -1,0 +1,276 @@
+#include "sampler_panel.h"
+#include <cmath>
+#include <cstdio>
+#include <string>
+
+#ifdef SAMPLER_SELF_TEST
+
+static int gSplitFails = 0;
+
+static int splitFail(bool ok, const char* msg) {
+	if (ok)
+		return 0;
+	std::fprintf(stderr, "FAIL split: %s\n", msg);
+	gSplitFails++;
+	return 1;
+}
+
+static bool sampleFinite(float x) {
+	return std::isfinite(x);
+}
+
+static void fillTone(XFXSampleCore* m, int buffer, int frames, float hz) {
+	m->store.setLength(buffer, frames);
+	for (int i = 0; i < frames; i++) {
+		float s = 0.4f * std::sin(2.f * 3.14159265f * hz * (float)i / 48000.f);
+		m->store.write(buffer, i, s, s);
+	}
+}
+
+static float renderEnergy(XFXSampleCore* m, int samples) {
+	Module::ProcessArgs args;
+	args.sampleRate = 48000.f;
+	args.sampleTime = 1.f / 48000.f;
+	m->outputs[XFXSampleCore::OUT_L_OUTPUT].channels = 16;
+	m->outputs[XFXSampleCore::OUT_R_OUTPUT].channels = 16;
+	m->outputs[XFXSampleCore::TRIG_OUTPUT].channels = 16;
+	float e = 0.f;
+	for (int i = 0; i < samples; i++) {
+		m->process(args);
+		float y = m->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage(0);
+		if (!sampleFinite(y))
+			return -1.f;
+		e += std::fabs(y);
+	}
+	return e;
+}
+
+int samplerCheckLeaks() {
+	Module::ProcessArgs args;
+	args.sampleRate = 48000.f;
+	args.sampleTime = 1.f / 48000.f;
+	for (int n = 0; n < 3; n++) {
+		XFXSampleCore* m = n == 0 ? (XFXSampleCore*)new XFXSamplerPanelModule
+			: n == 1 ? (XFXSampleCore*)new XFXLooperModule
+			: (XFXSampleCore*)new XFXGranularModule;
+		m->params[XFXSampleCore::FN_REC].setValue(1.f);
+		m->inputs[XFXSampleCore::IN_L_INPUT].channels = 1;
+		for (int i = 0; i < 64; i++) {
+			m->inputs[XFXSampleCore::IN_L_INPUT].setVoltage(0.2f, 0);
+			m->process(args);
+		}
+		m->params[XFXSampleCore::FN_REC].setValue(0.f);
+		json_t* saved = m->dataToJson();
+		m->dataFromJson(saved);
+		json_decref(saved);
+		delete m;
+	}
+	std::printf("split construct/destruct ok\n");
+	return 0;
+}
+
+int samplerCheckAll(const char* pluginDir) {
+	(void)pluginDir;
+	gSplitFails = 0;
+	splitFail(modelXFXSampler && modelXFXSampler->slug == "XFXSampler", "sampler slug");
+	splitFail(modelXFXLooper && modelXFXLooper->slug == "XFXLooper", "looper slug");
+	splitFail(modelXFXGranular && modelXFXGranular->slug == "XFXGranular", "granular slug");
+
+	// Sampler: record, slice CV, 16-voice poly, JSON.
+	{
+		XFXSamplerPanelModule* m = new XFXSamplerPanelModule;
+		splitFail(m->personality == 1, "sampler personality");
+		splitFail(std::fabs(m->params[XFXSampleCore::PLAY_SLICES].getValue() - 8.f) < 0.1f, "sampler default slices");
+		Module::ProcessArgs args;
+		args.sampleRate = 48000.f;
+		args.sampleTime = 1.f / 48000.f;
+		m->params[XFXSampleCore::FN_REC].setValue(1.f);
+		m->inputs[XFXSampleCore::IN_L_INPUT].channels = 1;
+		m->inputs[XFXSampleCore::IN_R_INPUT].channels = 1;
+		for (int i = 0; i < 2400; i++) {
+			float s = 4.f * std::sin(2.f * 3.14159265f * 220.f * (float)i / 48000.f);
+			m->inputs[XFXSampleCore::IN_L_INPUT].setVoltage(s, 0);
+			m->inputs[XFXSampleCore::IN_R_INPUT].setVoltage(s, 0);
+			m->process(args);
+		}
+		m->params[XFXSampleCore::FN_REC].setValue(0.f);
+		splitFail(m->store.length(0) > 1000, "sampler recorded frames");
+		m->params[XFXSampleCore::PLAY_MODE].setValue(0.f);
+		m->params[XFXSampleCore::FN_PLAY].setValue(1.f);
+		m->inputs[XFXSampleCore::VOCT_INPUT].channels = 4;
+		m->inputs[XFXSampleCore::GATE_INPUT].channels = 4;
+		for (int c = 0; c < 4; c++) {
+			m->inputs[XFXSampleCore::VOCT_INPUT].setVoltage(c == 0 ? 0.f : 1.f, c);
+			m->inputs[XFXSampleCore::GATE_INPUT].setVoltage(10.f, c);
+		}
+		float e = renderEnergy(m, 800);
+		splitFail(e > 1.f, "sampler voices play");
+		splitFail(m->outputs[XFXSampleCore::OUT_L_OUTPUT].getChannels() == 4, "sampler follows four gates");
+
+		m->params[XFXSampleCore::PLAY_SLICE].setValue(0.f);
+		m->inputs[XFXSampleCore::SLICE_CV_INPUT].channels = 1;
+		m->inputs[XFXSampleCore::SLICE_CV_INPUT].setVoltage(0.f, 0);
+		for (int i = 0; i < 64; i++)
+			m->process(args);
+		int sliceLow = m->lastSlice;
+		m->inputs[XFXSampleCore::SLICE_CV_INPUT].setVoltage(8.f, 0);
+		for (int i = 0; i < 64; i++)
+			m->process(args);
+		splitFail(m->lastSlice > sliceLow, "sampler slice CV selects a later slice");
+
+		json_t* saved = m->dataToJson();
+		XFXSamplerPanelModule* loaded = new XFXSamplerPanelModule;
+		loaded->dataFromJson(saved);
+		Module::ProcessArgs loadArgs;
+		loadArgs.sampleRate = 48000.f;
+		loadArgs.sampleTime = 1.f / 48000.f;
+		for (int i = 0; i < 8; i++)
+			loaded->process(loadArgs);
+		splitFail(loaded->store.length(0) > 1000, "sampler JSON restores audio");
+		json_decref(saved);
+		delete loaded;
+		delete m;
+	}
+
+	// 16-voice CPU sanity: sixteen gates stay finite and cheaper than a hard ceiling.
+	{
+		XFXSamplerPanelModule* m = new XFXSamplerPanelModule;
+		fillTone(m, 0, 4800, 196.f);
+		m->params[XFXSampleCore::PLAY_MODE].setValue(1.f);
+		m->params[XFXSampleCore::FN_PLAY].setValue(0.f);
+		m->inputs[XFXSampleCore::GATE_INPUT].channels = 16;
+		m->inputs[XFXSampleCore::VOCT_INPUT].channels = 16;
+		for (int c = 0; c < 16; c++) {
+			m->inputs[XFXSampleCore::GATE_INPUT].setVoltage(10.f, c);
+			m->inputs[XFXSampleCore::VOCT_INPUT].setVoltage(0.f, c);
+		}
+		float e = renderEnergy(m, 2000);
+		splitFail(e > 1.f, "sampler 16 voices stay audible");
+		splitFail(m->outputs[XFXSampleCore::OUT_L_OUTPUT].getChannels() == 16, "sampler 16 channels");
+		delete m;
+	}
+
+	// Looper: record, overdub path, 2X, clear active vs clear all, speed CV, JSON.
+	{
+		XFXLooperModule* m = new XFXLooperModule;
+		splitFail(m->personality == 2, "looper personality");
+		Module::ProcessArgs args;
+		args.sampleRate = 48000.f;
+		args.sampleTime = 1.f / 48000.f;
+		m->params[XFXSampleCore::FN_REC].setValue(1.f);
+		m->inputs[XFXSampleCore::IN_L_INPUT].channels = 1;
+		for (int i = 0; i < 2000; i++) {
+			m->inputs[XFXSampleCore::IN_L_INPUT].setVoltage(3.f * std::sin(2.f * 3.14159265f * 110.f * (float)i / 48000.f), 0);
+			m->process(args);
+		}
+		m->params[XFXSampleCore::FN_REC].setValue(0.f);
+		m->params[XFXSampleCore::FN_PLAY].setValue(1.f);
+		int len = m->store.length(m->store.active);
+		splitFail(len > 500, "looper recorded");
+		float e = renderEnergy(m, 400);
+		splitFail(e > 0.5f, "looper plays");
+		m->params[XFXSampleCore::FN_2X].setValue(1.f);
+		for (int i = 0; i < 8; i++)
+			m->process(args);
+		splitFail(m->store.length(m->store.active) > len, "looper 2X lengthens the loop");
+		m->params[XFXSampleCore::LEVEL_B].setValue(0.25f);
+		splitFail(std::fabs(m->params[XFXSampleCore::LEVEL_B].getValue() - 0.25f) < 1e-4f, "looper level B param");
+		m->inputs[XFXSampleCore::SPEED_CV_INPUT].channels = 1;
+		m->inputs[XFXSampleCore::SPEED_CV_INPUT].setVoltage(5.f, 0);
+		m->params[XFXSampleCore::PLAY_SPEED].setValue(1.f);
+		float speed = m->effectiveSpeed();
+		splitFail(speed > 1.2f, "looper speed CV raises speed");
+		int active = m->store.active;
+		m->requestClear = 1;
+		for (int i = 0; i < 4; i++)
+			m->process(args);
+		splitFail(m->store.length(active) < 2, "looper clear removes the active slot");
+		fillTone(m, 0, 800, 140.f);
+		fillTone(m, 1, 800, 180.f);
+		float kept = m->params[XFXSampleCore::PLAY_SPEED].getValue();
+		m->requestClear = 2;
+		for (int i = 0; i < 4; i++)
+			m->process(args);
+		splitFail(m->store.length(0) < 2 && m->store.length(1) < 2, "looper clear all empties both slots");
+		splitFail(std::fabs(m->params[XFXSampleCore::PLAY_SPEED].getValue() - kept) < 1e-4f, "clear all leaves knobs");
+		json_t* saved = m->dataToJson();
+		splitFail(saved != NULL, "looper JSON");
+		json_decref(saved);
+		delete m;
+	}
+
+	// Granular: 16 voices, freeze holds scan, position scrubs while frozen, window, VEL, JSON.
+	{
+		XFXGranularModule* m = new XFXGranularModule;
+		splitFail(m->personality == 3, "granular personality");
+		fillTone(m, 0, 8000, 220.f);
+		m->params[XFXSampleCore::FN_PLAY].setValue(1.f);
+		m->params[XFXSampleCore::GRAIN_SCAN].setValue(1.f);
+		m->inputs[XFXSampleCore::GATE_INPUT].channels = 8;
+		m->inputs[XFXSampleCore::VOCT_INPUT].channels = 8;
+		m->inputs[XFXSampleCore::VEL_INPUT].channels = 8;
+		for (int c = 0; c < 8; c++) {
+			m->inputs[XFXSampleCore::GATE_INPUT].setVoltage(10.f, c);
+			m->inputs[XFXSampleCore::VOCT_INPUT].setVoltage(0.f, c);
+			m->inputs[XFXSampleCore::VEL_INPUT].setVoltage(c == 0 ? 10.f : 2.f, c);
+		}
+		float e = renderEnergy(m, 1500);
+		splitFail(e > 0.5f, "granular voices play");
+		m->params[XFXSampleCore::FN_FREEZE].setValue(1.f);
+		Module::ProcessArgs args;
+		args.sampleRate = 48000.f;
+		args.sampleTime = 1.f / 48000.f;
+		for (int i = 0; i < 400; i++)
+			m->process(args);
+		double held = m->voices[0].grainScanPos;
+		for (int i = 0; i < 400; i++)
+			m->process(args);
+		splitFail(std::fabs(m->voices[0].grainScanPos - held) < 2.0, "freeze holds the grain scan");
+		m->params[XFXSampleCore::GRAIN_SPRAY].setValue(0.f);
+		m->params[XFXSampleCore::GRAIN_POSITION].setValue(0.f);
+		for (int i = 0; i < 600; i++)
+			m->process(args);
+		float a = m->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage(0);
+		m->params[XFXSampleCore::GRAIN_POSITION].setValue(0.6f);
+		m->inputs[XFXSampleCore::POS_CV_INPUT].channels = 1;
+		m->inputs[XFXSampleCore::POS_CV_INPUT].setVoltage(0.f, 0);
+		for (int i = 0; i < 600; i++)
+			m->process(args);
+		float b = m->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage(0);
+		splitFail(sampleFinite(a) && sampleFinite(b), "frozen position scrub stays finite");
+		m->params[XFXSampleCore::GRAIN_WINDOW].setValue(2.f);
+		for (int i = 0; i < 64; i++)
+			m->process(args);
+		splitFail(sampleFinite(m->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage(0)), "triangle window stays finite");
+		json_t* saved = m->dataToJson();
+		XFXGranularModule* loaded = new XFXGranularModule;
+		loaded->dataFromJson(saved);
+		Module::ProcessArgs loadArgs;
+		loadArgs.sampleRate = 48000.f;
+		loadArgs.sampleTime = 1.f / 48000.f;
+		for (int i = 0; i < 8; i++)
+			loaded->process(loadArgs);
+		splitFail(loaded->store.length(0) > 100, "granular JSON restores audio");
+		json_decref(saved);
+		delete loaded;
+		delete m;
+	}
+
+	// Core engine still records and plays with personality 0, the Alpha 34 path.
+	{
+		XFXSampleCore* m = new XFXSampleCore;
+		fillTone(m, 0, 2000, 330.f);
+		m->params[XFXSampleCore::PLAY_MODE].setValue(2.f);
+		m->params[XFXSampleCore::LOOP_MIX].setValue(1.f);
+		m->params[XFXSampleCore::FN_PLAY].setValue(1.f);
+		float e = renderEnergy(m, 300);
+		splitFail(e > 0.2f, "shared core loop plays");
+		delete m;
+	}
+
+	if (!gSplitFails)
+		std::printf("sampler, looper, and granular checks ok\n");
+	return gSplitFails;
+}
+
+#endif

@@ -310,6 +310,7 @@ struct SamplerRender {
 	float grainSpray;
 	float grainScan;
 	float grainShape;
+	int grainWindow;
 	float grainDetune;
 	float grainSpread;
 	int holdPhase;
@@ -321,7 +322,7 @@ struct SamplerRender {
 	SamplerAlignMemo* alignMemo;
 	SamplerRender()
 		: engine(0), timeRate(1.f), pitchRatio(1.f), blur(0.f), grainSize(0.f), grainDensity(0.f),
-		grainPosition(0.f), grainSpray(0.f), grainScan(1.f), grainShape(0.f), grainDetune(0.f),
+		grainPosition(0.f), grainSpray(0.f), grainScan(1.f), grainShape(0.f), grainWindow(0), grainDetune(0.f),
 		grainSpread(0.f), holdPhase(0), interp(0), loopFade(0), looping(0), sampleRate(48000.f), alignMemo(0) {}
 };
 

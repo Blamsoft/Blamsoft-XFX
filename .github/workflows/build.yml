@@ -49,7 +49,7 @@ jobs:
             lipo -info "dist/${slug}/plugin.dylib"
             lipo -info "dist/${slug}/plugin.dylib" | grep -q "$cpu"
             list() { zstd -dc dist/*.vcvplugin | tar -t; }
-            for f in res/XFXSamplerPanel0.svg res/XFXSamplerPanel1.svg res/XFXSamplerPanel2.svg plugin.json res/XFXChainPanel0.svg; do
+            for f in res/XFXSamplerPanel.svg res/XFXLooperPanel.svg res/XFXGranularPanel.svg plugin.json res/XFXChainPanel0.svg; do
               list | grep -q "$f"
             done
             mkdir -p "$RUNNER_TEMP/pkgs"
@@ -121,7 +121,7 @@ jobs:
         run: |
           set -eu
           list() { zstd -dc dist/*.vcvplugin | tar -t; }
-          for f in res/XFXSamplerPanel0.svg res/XFXSamplerPanel1.svg res/XFXSamplerPanel2.svg plugin.json res/XFXChainPanel0.svg; do
+          for f in res/XFXSamplerPanel.svg res/XFXLooperPanel.svg res/XFXGranularPanel.svg plugin.json res/XFXChainPanel0.svg; do
             list | grep -q "$f"
           done
 
