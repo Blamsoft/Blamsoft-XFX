@@ -81,20 +81,60 @@ def wave(draw, x, y, w, h, seed, color):
         pts_bot.append((px, mid + env * h * 0.38))
     draw.polygon(pts_top + pts_bot[::-1], fill=color)
 
-def lcd(draw, names, lit):
-    x0, y0, bw, bh = 14, 218, 332, 26
-    pad, gap = 2, 3
+def lcd_glyph_width(ch, font_px):
+    w = 5.4
+    if ch == ' ':
+        w = 3.4
+    elif ch in '/-I1.':
+        w = 3.8
+    elif ch == '2':
+        w = 5.2
+    return w * (font_px / 9.0)
+
+def lcd_label_width(text, font_px):
+    return sum(lcd_glyph_width(ch, font_px) for ch in text) * 1.15
+
+def lcd_layout(names):
+    # Same proportional layout as LcdStrip: widest label, 4 px text pad, font shrinks only if needed.
+    x0, bw = 14.0, 332.0
+    strip_pad, gap, text_pad = 2.0, 3.0, 4.0
     n = len(names)
-    cw = (bw - 2 * pad - (n - 1) * gap) / n
-    f = seg_font(int(9 * SCALE))
+    avail = bw - 2 * strip_pad - (n - 1) * gap
+    font_px = 9.0
+    widths = []
+    for _ in range(6):
+        widths = [lcd_label_width(name, font_px) + 2 * text_pad for name in names]
+        if sum(widths) <= avail or font_px <= 7.0:
+            break
+        font_px -= 0.5
+    need = sum(widths)
+    extra = max(0.0, avail - need)
+    xs, ws = [], []
+    x = x0 + strip_pad
+    for w in widths:
+        grown = w + (extra * (w / need) if need > 1 else 0.0)
+        xs.append(x)
+        ws.append(grown)
+        x += grown + gap
+    return xs, ws, font_px
+
+def lcd(draw, names, lit):
+    y0 = 218
+    xs, ws, font_px = lcd_layout(names)
+    f = seg_font(max(1, int(round(font_px * SCALE))))
     for i, name in enumerate(names):
-        x = x0 + pad + i * (cw + gap)
+        x, cw = xs[i], ws[i]
         col = (255, 206, 58) if i in lit else (198, 198, 198)
         if name == 'PLAY' and i in lit:
             col = (60, 200, 106)
         box = [x * SCALE, (y0 + 4) * SCALE, (x + cw) * SCALE, (y0 + 22) * SCALE]
         draw.rounded_rectangle(box, radius=4 * SCALE, outline=col, width=max(1, SCALE))
         draw.text(((x + cw / 2) * SCALE, (y0 + 13) * SCALE), name, fill=col, font=f, anchor='mm')
+        # Fail the render if the drawn label meets the cell border.
+        tb = draw.textbbox(((x + cw / 2) * SCALE, (y0 + 13) * SCALE), name, font=f, anchor='mm')
+        if tb[0] < box[0] + 3 * SCALE or tb[2] > box[2] - 3 * SCALE:
+            raise SystemExit('LCD label %r overflows its cell (text %.1f..%.1f cell %.1f..%.1f)' % (
+                name, tb[0], tb[2], box[0], box[2]))
 
 def screws(draw):
     for cx, cy in ((15, 15), (W - 15, 15), (15, H - 15), (W - 15, H - 15)):

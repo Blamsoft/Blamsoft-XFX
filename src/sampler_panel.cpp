@@ -76,6 +76,28 @@ static void lowerJackXs(const char** labels, int n, const char** outs, int outN,
 	}
 }
 
+// Segment14 advances measured at 9 px. Layout uses these so hit-testing does
+// not need a NanoVG context, and a 15% margin covers the wider Rack raster.
+static float lcdGlyphWidth(char c, float fontPx) {
+	float w = 5.4f;
+	if (c == ' ')
+		w = 3.4f;
+	else if (c == '/' || c == '-' || c == 'I' || c == '1' || c == '.')
+		w = 3.8f;
+	else if (c == '2')
+		w = 5.2f;
+	return w * (fontPx / 9.f);
+}
+
+static float lcdLabelWidth(const char* text, float fontPx) {
+	float w = 0.f;
+	if (!text)
+		return 0.f;
+	for (const char* p = text; *p; p++)
+		w += lcdGlyphWidth(*p, fontPx);
+	return w * 1.15f;
+}
+
 struct LcdStrip : Widget {
 	XFXSampleCore* core = NULL;
 	int count = 0;
@@ -83,18 +105,53 @@ struct LcdStrip : Widget {
 	int* paramIds = NULL;
 	int* kinds = NULL; // 0 toggle, 1 button, 2 cycle mode, 3 slot, 4 load, 5 window, 6 recdub, 7 undo
 
-	float cellW() const {
-		float pad = 2.f;
-		float gap = 3.f;
-		return (box.size.x - 2.f * pad - (float)(count - 1) * gap) / (float)count;
+	// Widest text this cell can show, so a mode or window change does not resize the strip.
+	const char* widestLabel(int i) const {
+		if (kinds && kinds[i] == 2)
+			return "ONE-SHOT";
+		if (kinds && kinds[i] == 3)
+			return "SLOT A";
+		if (kinds && kinds[i] == 5)
+			return "GAUSS";
+		return names[i];
 	}
-	float cellX(int i) const {
-		return 2.f + (float)i * (cellW() + 3.f);
-	}
-	int hit(float x) const {
+
+	void layout(float* xs, float* ws, float& fontPx) const {
+		const float stripPad = 2.f;
+		const float gap = 3.f;
+		const float textPad = 4.f;
+		float avail = box.size.x - 2.f * stripPad - (float)(count - 1) * gap;
+		fontPx = 9.f;
+		float need = 0.f;
+		for (int step = 0; step < 6; step++) {
+			need = 0.f;
+			for (int i = 0; i < count; i++) {
+				ws[i] = lcdLabelWidth(widestLabel(i), fontPx) + 2.f * textPad;
+				need += ws[i];
+			}
+			if (need <= avail || fontPx <= 7.f)
+				break;
+			fontPx -= 0.5f;
+		}
+		float extra = avail - need;
+		if (extra < 0.f)
+			extra = 0.f;
+		float x = stripPad;
 		for (int i = 0; i < count; i++) {
-			float x0 = cellX(i);
-			if (x >= x0 && x <= x0 + cellW())
+			if (need > 1.f)
+				ws[i] += extra * (ws[i] / need);
+			xs[i] = x;
+			x += ws[i] + gap;
+		}
+	}
+
+	int hit(float x) const {
+		float xs[12];
+		float ws[12];
+		float fontPx = 9.f;
+		layout(xs, ws, fontPx);
+		for (int i = 0; i < count; i++) {
+			if (x >= xs[i] && x <= xs[i] + ws[i])
 				return i;
 		}
 		return -1;
@@ -125,7 +182,11 @@ struct LcdStrip : Widget {
 		std::shared_ptr<Font> font;
 		if (APP && APP->window)
 			font = APP->window->loadFont(asset::plugin(pluginInstance, "res/Segment14.ttf"));
-		nvgFontSize(args.vg, 9.f);
+		float xs[12];
+		float ws[12];
+		float fontPx = 9.f;
+		layout(xs, ws, fontPx);
+		nvgFontSize(args.vg, fontPx);
 		if (font)
 			nvgFontFaceId(args.vg, font->handle);
 		nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
@@ -148,9 +209,9 @@ struct LcdStrip : Widget {
 				col = nvgRGB(0xe0, 0x3c, 0x3c);
 			if (core && kinds[i] == 0 && paramIds[i] == XFXSampleCore::FN_FREEZE && core->freezeOn)
 				col = nvgRGB(0xff, 0xce, 0x3a);
-			float x = cellX(i);
+			float x = xs[i];
 			float y = 4.f;
-			float w = cellW();
+			float w = ws[i];
 			float h = 18.f;
 			nvgBeginPath(args.vg);
 			nvgRoundedRect(args.vg, x, y, w, h, h * 0.25f);
