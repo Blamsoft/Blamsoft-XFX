@@ -384,6 +384,7 @@ struct XFXSamplerModule : Module {
 		MONITOR_PARAM,
 		FN_CLEAR, FN_SLOT_A, FN_SLOT_B,
 		FN_TAB_PLAY, FN_TAB_LOOP, FN_TAB_GRAIN,
+		SLICE_MODE,
 		NUM_PARAMS
 	};
 	// Ids follow the jacks, left to right. Upper row, then the audio row.
@@ -423,6 +424,12 @@ struct XFXSamplerModule : Module {
 	int transportSign;
 	int punchIn;
 	int punchOutLeft;
+	// 3 ms record and overdub ramps. recGain is the splice gain, 0 to 1.
+	float recGain;
+	int recFadeOut;
+	int recStepped;
+	float odubGain;
+	int odubFadeOut;
 	int seamLeft;
 	int seamTotal;
 	int seamLen;
@@ -454,6 +461,41 @@ struct XFXSamplerModule : Module {
 	std::atomic<int> quietLoadBits;
 	std::thread loadThread;
 	std::thread saveThread;
+	std::thread onsetThread;
+	// Ranked onset snapshot. seq is odd while the worker writes. Readers retry.
+	struct OnsetSnap {
+		std::atomic<unsigned> seq;
+		unsigned gen;
+		int count;
+		int frame[63];
+		float strength[63];
+		OnsetSnap() : seq(0), gen(0), count(0) {
+			for (int i = 0; i < 63; i++) {
+				frame[i] = 0;
+				strength[i] = 0.f;
+			}
+		}
+	};
+	OnsetSnap onsetSnap[2];
+	std::atomic<int> onsetDirty[2];
+	// Manual slice adds and removals. seq is odd while the UI writes.
+	struct SliceEditSnap {
+		std::atomic<unsigned> seq;
+		int addN;
+		int remN;
+		int add[63];
+		int rem[63];
+		SliceEditSnap() : seq(0), addN(0), remN(0) {
+			for (int i = 0; i < 63; i++) {
+				add[i] = 0;
+				rem[i] = 0;
+			}
+		}
+	};
+	SliceEditSnap sliceEdit[2];
+	int lastSliceParam;
+	int sliceParamGuard;
+	int sliceBase[2];
 	std::atomic<int> ioStop;
 	std::atomic<int> loadBusy;
 	std::atomic<int> saveArmed;
@@ -713,6 +755,12 @@ struct XFXSamplerModule : Module {
 
 	XFXSamplerModule() {
 		ioStop.store(0);
+		onsetDirty[0].store(0);
+		onsetDirty[1].store(0);
+		lastSliceParam = -1;
+		sliceParamGuard = 0;
+		sliceBase[0] = 1;
+		sliceBase[1] = 1;
 		loadBusy.store(0);
 		saveArmed.store(0);
 		histSuppress.store(0);
@@ -835,6 +883,8 @@ struct XFXSamplerModule : Module {
 		paramQuantities[FN_TAB_LOOP]->description = "Shows the Loop knobs. A rising edge selects this panel tab.";
 		configButton(FN_TAB_GRAIN, "Panel Grain");
 		paramQuantities[FN_TAB_GRAIN]->description = "Shows the Grain knobs. A rising edge selects this panel tab.";
+		configSwitch(SLICE_MODE, 0.f, 1.f, 1.f, "Slice mode", {"Equal", "Transient"});
+		paramQuantities[SLICE_MODE]->description = "Transient is the default. It places slice boundaries on the strongest hits inside the start and length region, and raising Slices adds the next strongest hit. A steady tone with no hits falls back to equal slices. Equal always divides the region evenly.";
 
 		for (int i = 0; i < kCvCount; i++) {
 			configParam(CV_ATTEN1 + i, -1.f, 1.f, 0.f, string::f("CV %d - Trim", i + 1), "%", 0.f, 100.f, 0.f);
@@ -903,6 +953,7 @@ struct XFXSamplerModule : Module {
 			if (voices[c].rng == 0)
 				voices[c].rng = 1;
 		}
+		onsetThread = std::thread([this]() { onsetMain(); });
 	}
 
 	void resetTransport() {
@@ -918,6 +969,11 @@ struct XFXSamplerModule : Module {
 		transportSign = 1;
 		punchIn = 0;
 		punchOutLeft = 0;
+		recGain = 0.f;
+		recFadeOut = 0;
+		recStepped = 0;
+		odubGain = 0.f;
+		odubFadeOut = 0;
 		seamLeft = 0;
 		seamTotal = 32;
 		seamLen = 0;
@@ -1429,6 +1485,25 @@ struct XFXSamplerModule : Module {
 		json_object_set_new(root, "dynReleaseMs", json_integer(dynReleaseMs));
 		if (tempoLive && tempoSpb > 1.0)
 			json_object_set_new(root, "syncSpb", json_real(tempoSpb));
+		json_t* edits = json_array();
+		for (int b = 0; b < 2; b++) {
+			int add[63];
+			int rem[63];
+			int remN = 0;
+			int addN = readSliceEdit(b, add, rem, remN);
+			json_t* one = json_object();
+			json_t* ja = json_array();
+			json_t* jr = json_array();
+			for (int i = 0; i < addN; i++)
+				json_array_append_new(ja, json_integer(add[i]));
+			for (int i = 0; i < remN; i++)
+				json_array_append_new(jr, json_integer(rem[i]));
+			json_object_set_new(one, "add", ja);
+			json_object_set_new(one, "remove", jr);
+			json_object_set_new(one, "base", json_integer(sliceBase[b]));
+			json_array_append_new(edits, one);
+		}
+		json_object_set_new(root, "sliceEdit", edits);
 		return root;
 	}
 
@@ -1508,20 +1583,448 @@ struct XFXSamplerModule : Module {
 			origin = 0;
 			win = len;
 		}
-		int sliceCount = (int)(params[PLAY_SLICES].getValue() + 0.5f);
-		if (sliceCount < 1)
-			sliceCount = 1;
-		if (sliceCount > 1 && win >= sliceCount) {
+		int sliceCount = autoSliceCount(store.active);
+		if ((sliceCount > 1 || hasSliceEdits(store.active)) && win >= 2) {
 			int sliceIndex = (int)(params[PLAY_SLICE].getValue() + cvOffset(PLAY_SLICE, 63.f) + 0.5f);
 			if (sliceIndex < 0)
 				sliceIndex = 0;
-			if (sliceIndex >= sliceCount)
-				sliceIndex = sliceCount - 1;
+			int bounds[65];
+			int n = sliceBounds(store.active, origin, win, sliceCount, bounds, 65);
+			if (n < 1)
+				n = 1;
+			if (sliceIndex >= n)
+				sliceIndex = n - 1;
+			origin = bounds[sliceIndex];
+			win = bounds[sliceIndex + 1] - bounds[sliceIndex];
+			if (win < 2)
+				win = 2;
+		}
+	}
+
+	// bounds[0..n] are slice edges in buffer frames. Equal mode splits the
+	// window evenly. Transient mode uses the strongest stored onsets inside it.
+	int sliceBounds(int buffer, int origin, int win, int sliceCount, int* bounds, int cap) {
+		if (!bounds || cap < 2)
+			return 0;
+		if (sliceCount < 1)
+			sliceCount = 1;
+		if (sliceCount > 64)
+			sliceCount = 64;
+		bounds[0] = origin;
+		bounds[1] = origin + win;
+		if (win < 2)
+			return 1;
+		if (sliceCount <= 1 && !hasSliceEdits(buffer))
+			return 1;
+		int transient = params[SLICE_MODE].getValue() > 0.5f ? 1 : 0;
+		if (sliceCount <= 1)
+			transient = 0;
+		if (!transient) {
+			if (win < sliceCount)
+				return 1;
 			int sliceLen = win / sliceCount;
 			if (sliceLen < 2)
 				sliceLen = 2;
-			origin += sliceIndex * sliceLen;
-			win = sliceLen;
+			for (int i = 0; i <= sliceCount && i < cap; i++)
+				bounds[i] = origin + i * sliceLen;
+			return applySliceEdits(buffer, origin, win, bounds, sliceCount, cap);
+		}
+		int picked[63];
+		int n = 0;
+		int frames[63];
+		int count = readOnsets(buffer, frames, 63);
+		int want = sliceCount - 1;
+		if (want > 63)
+			want = 63;
+		for (int i = 0; i < count && n < want; i++) {
+			int f = frames[i];
+			if (f > origin && f < origin + win)
+				picked[n++] = f;
+		}
+		for (int i = 1; i < n; i++) {
+			int v = picked[i];
+			int j = i;
+			while (j > 0 && picked[j - 1] > v) {
+				picked[j] = picked[j - 1];
+				j--;
+			}
+			picked[j] = v;
+		}
+		if (n < 1) {
+			// No onset landed in the window. Keep Slices working with equal divisions.
+			if (win < sliceCount)
+				return 1;
+			int sliceLen = win / sliceCount;
+			if (sliceLen < 2)
+				sliceLen = 2;
+			for (int i = 0; i <= sliceCount && i < cap; i++)
+				bounds[i] = origin + i * sliceLen;
+			if (sliceCount < cap)
+				bounds[sliceCount] = origin + win;
+			return applySliceEdits(buffer, origin, win, bounds, sliceCount, cap);
+		}
+		for (int i = 0; i < n && i + 2 < cap; i++)
+			bounds[i + 1] = picked[i];
+		bounds[n + 1] = origin + win;
+		return applySliceEdits(buffer, origin, win, bounds, n + 1, cap);
+	}
+
+	bool hasSliceEdits(int buffer) {
+		if (buffer < 0 || buffer > 1)
+			return false;
+		SliceEditSnap& snap = sliceEdit[buffer];
+		unsigned a = snap.seq.load(std::memory_order_acquire);
+		if (a & 1u)
+			return snap.addN > 0 || snap.remN > 0;
+		return snap.addN > 0 || snap.remN > 0;
+	}
+
+	void publishSliceEdit(int buffer, const int* add, int addN, const int* rem, int remN) {
+		if (buffer < 0 || buffer > 1)
+			return;
+		if (addN < 0)
+			addN = 0;
+		if (addN > 63)
+			addN = 63;
+		if (remN < 0)
+			remN = 0;
+		if (remN > 63)
+			remN = 63;
+		SliceEditSnap& snap = sliceEdit[buffer];
+		snap.seq.fetch_add(1, std::memory_order_acq_rel);
+		snap.addN = addN;
+		snap.remN = remN;
+		for (int i = 0; i < addN; i++)
+			snap.add[i] = add[i];
+		for (int i = 0; i < remN; i++)
+			snap.rem[i] = rem[i];
+		snap.seq.fetch_add(1, std::memory_order_release);
+	}
+
+	void clearSliceEdits(int buffer) {
+		publishSliceEdit(buffer, NULL, 0, NULL, 0);
+	}
+
+	int readSliceEdit(int buffer, int* add, int* rem, int& remN) {
+		remN = 0;
+		if (buffer < 0 || buffer > 1)
+			return 0;
+		SliceEditSnap& snap = sliceEdit[buffer];
+		for (int attempt = 0; attempt < 4; attempt++) {
+			unsigned a = snap.seq.load(std::memory_order_acquire);
+			if (a & 1u)
+				continue;
+			int addN = snap.addN;
+			int nrem = snap.remN;
+			if (addN > 63)
+				addN = 63;
+			if (nrem > 63)
+				nrem = 63;
+			for (int i = 0; i < addN; i++)
+				add[i] = snap.add[i];
+			for (int i = 0; i < nrem; i++)
+				rem[i] = snap.rem[i];
+			unsigned b = snap.seq.load(std::memory_order_acquire);
+			if (a == b) {
+				remN = nrem;
+				return addN;
+			}
+		}
+		return 0;
+	}
+
+	int applySliceEdits(int buffer, int origin, int win, int* bounds, int count, int cap) {
+		int add[63];
+		int rem[63];
+		int remN = 0;
+		int addN = readSliceEdit(buffer, add, rem, remN);
+		if (addN < 1 && remN < 1)
+			return count;
+		int edge[65];
+		int n = 0;
+		int near = win / 100;
+		if (near < 8)
+			near = 8;
+		for (int i = 0; i <= count && i < 65; i++)
+			edge[n++] = bounds[i];
+		for (int i = 1; i < n - 1; ) {
+			bool drop = false;
+			for (int r = 0; r < remN; r++) {
+				if (std::abs(edge[i] - rem[r]) <= near)
+					drop = true;
+			}
+			if (!drop) {
+				i++;
+				continue;
+			}
+			for (int k = i; k < n - 1; k++)
+				edge[k] = edge[k + 1];
+			n--;
+		}
+		for (int a = 0; a < addN; a++) {
+			int f = add[a];
+			if (f <= origin || f >= origin + win)
+				continue;
+			bool have = false;
+			for (int i = 0; i < n; i++) {
+				if (std::abs(edge[i] - f) <= 1)
+					have = true;
+			}
+			if (have || n >= 65)
+				continue;
+			edge[n++] = f;
+		}
+		for (int i = 1; i < n; i++) {
+			int v = edge[i];
+			int j = i;
+			while (j > 0 && edge[j - 1] > v) {
+				edge[j] = edge[j - 1];
+				j--;
+			}
+			edge[j] = v;
+		}
+		if (n > cap)
+			n = cap;
+		for (int i = 0; i < n; i++)
+			bounds[i] = edge[i];
+		return n - 1;
+	}
+
+	void addSliceAt(int buffer, int frame) {
+		int add[63];
+		int rem[63];
+		int remN = 0;
+		int addN = readSliceEdit(buffer, add, rem, remN);
+		if (addN >= 63)
+			return;
+		if (buffer < 0 || buffer > 1)
+			return;
+		if (addN == 0 && remN == 0)
+			sliceBase[buffer] = autoSliceCount(buffer);
+		add[addN++] = frame;
+		publishSliceEdit(buffer, add, addN, rem, remN);
+		syncSliceCountParam(buffer);
+	}
+
+	// Keep SLICES equal to the effective slice count after a manual edit.
+	// The guard stops that param write from clearing the custom slices.
+	void syncSliceCountParam(int buffer) {
+		if (buffer != store.active)
+			return;
+		int len = store.length(buffer);
+		if (len < 2)
+			return;
+		float start = 0.f;
+		float end = 1.f;
+		regionNorms(start, end);
+		int origin = (int)std::floor((double)start * (double)len + 0.5);
+		int endFrame = (int)std::floor((double)end * (double)len + 0.5);
+		int win = endFrame - origin;
+		if (win < 2) {
+			origin = 0;
+			win = len;
+		}
+		int sliceCount = sliceBase[buffer] < 1 ? 1 : sliceBase[buffer];
+		int n = sliceCount;
+		if (hasSliceEdits(buffer)) {
+			int bounds[65];
+			n = sliceBounds(buffer, origin, win, sliceCount, bounds, 65);
+		}
+		if (n < 1)
+			n = 1;
+		if (n > 63)
+			n = 63;
+		params[PLAY_SLICES].setValue((float)n);
+		lastSliceParam = n;
+	}
+
+	int autoSliceCount(int buffer) {
+		int param = (int)(params[PLAY_SLICES].getValue() + 0.5f);
+		if (param < 1)
+			param = 1;
+		if (buffer >= 0 && buffer <= 1 && hasSliceEdits(buffer) && sliceBase[buffer] >= 1)
+			return sliceBase[buffer];
+		return param;
+	}
+
+	void watchSliceParam() {
+		int now = (int)(params[PLAY_SLICES].getValue() + 0.5f);
+		if (lastSliceParam < 0) {
+			lastSliceParam = now;
+			if (!hasSliceEdits(store.active))
+				sliceBase[store.active] = now < 1 ? 1 : now;
+			return;
+		}
+		if (now != lastSliceParam) {
+			clearSliceEdits(store.active);
+			sliceBase[store.active] = now < 1 ? 1 : now;
+			lastSliceParam = now;
+		}
+	}
+
+	void removeNearestSlice(int buffer, int frame, int origin, int win, int sliceCount) {
+		int add0[63];
+		int rem0[63];
+		int remN0 = 0;
+		int addN0 = readSliceEdit(buffer, add0, rem0, remN0);
+		if (buffer < 0 || buffer > 1)
+			return;
+		if (addN0 == 0 && remN0 == 0)
+			sliceBase[buffer] = autoSliceCount(buffer);
+		int bounds[65];
+		int n = sliceBounds(buffer, origin, win, autoSliceCount(buffer), bounds, 65);
+		if (n < 2)
+			return;
+		(void)sliceCount;
+		int best = 1;
+		int bestD = std::abs(bounds[1] - frame);
+		for (int i = 2; i < n; i++) {
+			int d = std::abs(bounds[i] - frame);
+			if (d < bestD) {
+				bestD = d;
+				best = i;
+			}
+		}
+		int target = bounds[best];
+		int add[63];
+		int rem[63];
+		int remN = 0;
+		int addN = readSliceEdit(buffer, add, rem, remN);
+		for (int i = 0; i < addN; i++) {
+			if (add[i] == target) {
+				for (int k = i; k < addN - 1; k++)
+					add[k] = add[k + 1];
+				addN--;
+				publishSliceEdit(buffer, add, addN, rem, remN);
+				syncSliceCountParam(buffer);
+				return;
+			}
+		}
+		if (remN < 63)
+			rem[remN++] = target;
+		publishSliceEdit(buffer, add, addN, rem, remN);
+		syncSliceCountParam(buffer);
+	}
+
+	int readOnsets(int buffer, int* frames, int cap) {
+		if (buffer < 0 || buffer > 1 || !frames || cap < 1)
+			return 0;
+		OnsetSnap& snap = onsetSnap[buffer];
+		for (int attempt = 0; attempt < 4; attempt++) {
+			unsigned a = snap.seq.load(std::memory_order_acquire);
+			if (a & 1u)
+				continue;
+			int count = snap.count;
+			if (count > cap)
+				count = cap;
+			if (count > 63)
+				count = 63;
+			for (int i = 0; i < count; i++)
+				frames[i] = snap.frame[i];
+			unsigned b = snap.seq.load(std::memory_order_acquire);
+			if (a == b)
+				return count;
+		}
+		return 0;
+	}
+
+	void markOnsetsDirty(int buffer) {
+		if (buffer >= 0 && buffer <= 1)
+			onsetDirty[buffer].store(1, std::memory_order_release);
+	}
+
+	// Worker only. Scans the slot and publishes the strongest onsets.
+	void rebuildOnsets(int buffer) {
+		if (buffer < 0 || buffer > 1)
+			return;
+		int len = store.length(buffer);
+		unsigned gen = store.gen[buffer].load();
+		int rate = sampleRateHeld > 0 ? sampleRateHeld : 48000;
+		int hop = rate / 200;
+		if (hop < 16)
+			hop = 16;
+		int gap = (int)(0.040f * (float)rate + 0.5f);
+		if (gap < hop)
+			gap = hop;
+		int candN = 0;
+		int candFrame[512];
+		float candStr[512];
+		float prev = 0.f;
+		int last = -gap;
+		for (int at = 0; at < len; at += hop) {
+			int end = at + hop;
+			if (end > len)
+				end = len;
+			float energy = 0.f;
+			for (int i = at; i < end; i++) {
+				float l = 0.f, r = 0.f;
+				store.read(buffer, i, l, r);
+				float a = std::fabs(l) > std::fabs(r) ? std::fabs(l) : std::fabs(r);
+				energy += a;
+			}
+			energy /= (float)(end - at);
+			float flux = energy - prev;
+			prev = energy;
+			if (flux > 0.02f && at - last >= gap) {
+				if (candN < 512) {
+					candFrame[candN] = at;
+					candStr[candN] = flux;
+					candN++;
+				}
+				else {
+					int weakest = 0;
+					for (int i = 1; i < candN; i++) {
+						if (candStr[i] < candStr[weakest])
+							weakest = i;
+					}
+					if (flux > candStr[weakest]) {
+						candFrame[weakest] = at;
+						candStr[weakest] = flux;
+					}
+				}
+				last = at;
+			}
+		}
+		for (int i = 1; i < candN; i++) {
+			int f = candFrame[i];
+			float s = candStr[i];
+			int j = i;
+			while (j > 0 && candStr[j - 1] < s) {
+				candFrame[j] = candFrame[j - 1];
+				candStr[j] = candStr[j - 1];
+				j--;
+			}
+			candFrame[j] = f;
+			candStr[j] = s;
+		}
+		if (candN > 63)
+			candN = 63;
+		if (store.gen[buffer].load() != gen) {
+			markOnsetsDirty(buffer);
+			return;
+		}
+		OnsetSnap& snap = onsetSnap[buffer];
+		snap.seq.fetch_add(1, std::memory_order_acq_rel);
+		snap.gen = gen;
+		snap.count = candN;
+		for (int i = 0; i < candN; i++) {
+			snap.frame[i] = candFrame[i];
+			snap.strength[i] = candStr[i];
+		}
+		snap.seq.fetch_add(1, std::memory_order_release);
+	}
+
+	void onsetMain() {
+		while (!ioStop.load()) {
+			int did = 0;
+			for (int b = 0; b < 2; b++) {
+				if (onsetDirty[b].exchange(0, std::memory_order_acq_rel)) {
+					rebuildOnsets(b);
+					did = 1;
+				}
+			}
+			if (!did)
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
 		}
 	}
 
@@ -1824,6 +2327,40 @@ struct XFXSamplerModule : Module {
 		monitorMix = 0.f;
 		recOn = 0;
 		playOn = 0;
+		json_t* edits = json_object_get(root, "sliceEdit");
+		for (int b = 0; b < 2; b++) {
+			clearSliceEdits(b);
+			json_t* one = edits ? json_array_get(edits, b) : NULL;
+			if (!one)
+				continue;
+			int add[63];
+			int rem[63];
+			int addN = 0;
+			int remN = 0;
+			json_t* ja = json_object_get(one, "add");
+			json_t* jr = json_object_get(one, "remove");
+			if (ja) {
+				int n = (int)json_array_size(ja);
+				if (n > 63)
+					n = 63;
+				for (int i = 0; i < n; i++)
+					add[addN++] = (int)json_integer_value(json_array_get(ja, i));
+			}
+			if (jr) {
+				int n = (int)json_array_size(jr);
+				if (n > 63)
+					n = 63;
+				for (int i = 0; i < n; i++)
+					rem[remN++] = (int)json_integer_value(json_array_get(jr, i));
+			}
+			publishSliceEdit(b, add, addN, rem, remN);
+			json_t* base = json_object_get(one, "base");
+			if (base)
+				sliceBase[b] = (int)json_integer_value(base);
+			if (sliceBase[b] < 1)
+				sliceBase[b] = 1;
+		}
+		lastSliceParam = -1;
 	}
 
 	int getCvTarget(int which) const {
@@ -2013,6 +2550,8 @@ struct XFXSamplerModule : Module {
 			loadThread.join();
 		if (saveThread.joinable())
 			saveThread.join();
+		if (onsetThread.joinable())
+			onsetThread.join();
 	}
 
 	void divideLoop(int denom) {
@@ -2117,10 +2656,94 @@ struct XFXSamplerModule : Module {
 			historyClose(slot);
 	}
 
+	int recordFadeFrames(float sampleRate) {
+		int n = (int)(0.003f * sampleRate + 0.5f);
+		if (n < 2)
+			n = 2;
+		return n;
+	}
+
+	// Advance the splice gain by one written frame. Fade-in rises to 1.
+	// Fade-out falls to 0, and the caller ends the take on that frame.
+	float stepRecordGain(float sampleRate) {
+		float step = 1.f / (float)recordFadeFrames(sampleRate);
+		if (recFadeOut) {
+			recGain -= step;
+			if (recGain < 0.f)
+				recGain = 0.f;
+		}
+		else {
+			recGain += step;
+			if (recGain > 1.f)
+				recGain = 1.f;
+		}
+		recStepped = 1;
+		return recGain;
+	}
+
+	float stepOdubGain(float sampleRate) {
+		float step = 1.f / (float)recordFadeFrames(sampleRate);
+		if (odubFadeOut) {
+			odubGain -= step;
+			if (odubGain < 0.f)
+				odubGain = 0.f;
+		}
+		else {
+			odubGain += step;
+			if (odubGain > 1.f)
+				odubGain = 1.f;
+		}
+		return odubGain;
+	}
+
+	// Fade the last few milliseconds of a finished take so the stop splice
+	// does not jump. Punch-in fades the written input back toward the loop
+	// by rewriting only the tail gain of the samples just recorded.
+	void fadeRecordTail(int buffer, float sampleRate, int mode) {
+		if (buffer < 0 || buffer > 1)
+			return;
+		int len = store.length(buffer);
+		int n = recordFadeFrames(sampleRate);
+		if (mode == 1 || len < 4)
+			return;
+		// A take shorter than the ramp never reached full level. Undo that
+		// rise, then fade only the ends so a short loop stays audible.
+		if (len < 4 * n) {
+			for (int i = 0; i < len; i++) {
+				float gIn = (float)(i + 1) / (float)n;
+				if (gIn > 1.f)
+					gIn = 1.f;
+				if (gIn < 0.001f)
+					continue;
+				float l = 0.f, r = 0.f;
+				store.read(buffer, i, l, r);
+				store.write(buffer, i, l / gIn, r / gIn);
+			}
+			n = len / 4;
+			if (n < 2)
+				n = 2;
+		}
+		if (n > len / 2)
+			n = len / 2;
+		for (int i = 0; i < n; i++) {
+			float g = (float)(i + 1) / (float)n;
+			float l = 0.f, r = 0.f;
+			store.read(buffer, i, l, r);
+			store.write(buffer, i, l * g, r * g);
+			int at = len - n + i;
+			g = 1.f - (float)(i + 1) / (float)n;
+			store.read(buffer, at, l, r);
+			store.write(buffer, at, l * g, r * g);
+		}
+		recGain = 0.f;
+	}
+
 	void finishRecording() {
 		recLatched = 0;
 		recArm = 0;
 		recClosing = 0;
+		recFadeOut = 0;
+		recGain = 0.f;
 		recOn = 0;
 		setLatch(FN_REC, 0.f);
 		commitRecordedBeats(false);
@@ -2130,6 +2753,7 @@ struct XFXSamplerModule : Module {
 		}
 		followRecord();
 		armBackgroundSwap();
+		markOnsetsDirty(recBuffer);
 	}
 
 	void armBackgroundSwap() {
@@ -2153,6 +2777,7 @@ struct XFXSamplerModule : Module {
 				hist[slot].cleared = 1;
 			store.clear(b);
 			beatLen[b].store(0);
+			clearSliceEdits(b);
 			if (slot >= 0)
 				historyClose(slot);
 		}
@@ -2636,6 +3261,7 @@ struct XFXSamplerModule : Module {
 	}
 
 	void process(const ProcessArgs& args) override {
+		watchSliceParam();
 		struct AudioScope {
 			SamplerStore* store;
 		explicit AudioScope(SamplerStore* s) : store(s) {
@@ -2669,6 +3295,11 @@ struct XFXSamplerModule : Module {
 				historyClose(loadHist[b]);
 			if (quietInstalled[b])
 				store.dirty[b].store(0);
+			if (loadHist[b] >= 0 || quietInstalled[b]) {
+				markOnsetsDirty(b);
+				if (loadHist[b] >= 0)
+					clearSliceEdits(b);
+			}
 		}
 		if (histSuppress.load())
 			histSuppress.store(0);
@@ -2812,6 +3443,8 @@ struct XFXSamplerModule : Module {
 			dynamicLive = 0;
 			silenceRun = 0;
 			punchIn = 0;
+			recGain = 0.f;
+			recFadeOut = 0;
 			bool playingLoop = playOn && store.length(store.active) >= 2;
 			// Same-slot mode records into the buffer that is playing. The
 			// default, and auto-swap, record onto the other slot.
@@ -2870,22 +3503,22 @@ struct XFXSamplerModule : Module {
 			else {
 				recLatched = 0;
 				recArm = 0;
-				if (mode == 1)
-					punchOutLeft = 32;
+				fadeRecordTail(recBuffer, args.sampleRate, mode);
 				commitRecordedBeats(false);
 				followRecord();
 				armBackgroundSwap();
+				markOnsetsDirty(recBuffer);
 			}
 		}
 		if (recClosing && boundary) {
 			recLatched = 0;
 			recClosing = 0;
 			recArm = 0;
-			if (mode == 1)
-				punchOutLeft = 32;
+			fadeRecordTail(recBuffer, args.sampleRate, mode);
 			commitRecordedBeats(clockEdge != 0);
 			followRecord();
 			armBackgroundSwap();
+			markOnsetsDirty(recBuffer);
 		}
 		if (!recButton && !recClosing)
 			recArm = recLatched ? recArm : 0;
@@ -2895,6 +3528,7 @@ struct XFXSamplerModule : Module {
 		int len = store.length(store.active);
 		int recLen = store.length(recBuffer);
 		bool wantRec = recLatched != 0;
+		recStepped = 0;
 		if (wantRec && recBuffer >= 0 && recBuffer <= 1)
 			pathClearBits.fetch_or(1 << recBuffer);
 		if (mode == 2 && wantRec && !recAway) {
@@ -2916,7 +3550,8 @@ struct XFXSamplerModule : Module {
 						int idx = prePos - i;
 						if (idx < 0)
 							idx += 960;
-						if (recLen < cap && store.write(recBuffer, recLen, preL[idx], preR[idx])) {
+						float g = stepRecordGain(args.sampleRate);
+						if (recLen < cap && store.write(recBuffer, recLen, preL[idx] * g, preR[idx] * g)) {
 							if (recHist >= 0 && !hist[recHist].cleared)
 								noteEditFrame(recHist, recLen);
 							recLen++;
@@ -2936,15 +3571,19 @@ struct XFXSamplerModule : Module {
 				else {
 					silenceRun = 0;
 				}
-				if (dynamicLive && recLen < cap && store.write(recBuffer, recLen, L, R)) {
-					if (recHist >= 0 && !hist[recHist].cleared)
-						noteEditFrame(recHist, recLen);
-					recLen++;
+				if (dynamicLive && recLen < cap) {
+					float g = stepRecordGain(args.sampleRate);
+					if (store.write(recBuffer, recLen, L * g, R * g)) {
+						if (recHist >= 0 && !hist[recHist].cleared)
+							noteEditFrame(recHist, recLen);
+						recLen++;
+					}
 				}
 			}
 		}
 		else if (wantRec && (recAway || recLen < 2 || mode == 0)) {
-			if (recLen < cap && store.write(recBuffer, recLen, L, R)) {
+			float g = stepRecordGain(args.sampleRate);
+			if (recLen < cap && store.write(recBuffer, recLen, L * g, R * g)) {
 				if (recHist >= 0 && !hist[recHist].cleared)
 					noteEditFrame(recHist, recLen);
 				recLen++;
@@ -2958,33 +3597,10 @@ struct XFXSamplerModule : Module {
 				at = len - 1;
 			float ol, orr;
 			store.read(store.active, at, ol, orr);
-			float gain = 1.f;
-			if (punchIn < 32)
-				gain = (float)punchIn / 32.f;
-			if (punchOutLeft > 0) {
-				gain = (float)punchOutLeft / 32.f;
-				punchOutLeft--;
-			}
+			float gain = stepRecordGain(args.sampleRate);
 			store.write(store.active, at, ol * (1.f - gain) + L * gain, orr * (1.f - gain) + R * gain);
 			if (recHist >= 0 && !hist[recHist].cleared)
 				noteEditFrame(recHist, at);
-			if (punchIn < 32)
-				punchIn++;
-		}
-		else if (punchOutLeft > 0 && len >= 2) {
-			int at = (int)loopClock;
-			if (at < 0)
-				at = 0;
-			if (at >= len)
-				at = 0;
-			float ol, orr;
-			store.read(store.active, at, ol, orr);
-			float gain = (float)punchOutLeft / 32.f;
-			store.write(store.active, at, ol, orr);
-			if (recHist >= 0 && !hist[recHist].cleared)
-				noteEditFrame(recHist, at);
-			(void)gain;
-			punchOutLeft--;
 		}
 
 		// A new take, a dynamic take, and a take recorded onto the other slot
@@ -3000,7 +3616,13 @@ struct XFXSamplerModule : Module {
 			odubArm = 1;
 		if (!odub) {
 			odubArm = 0;
-			odubLive = 0;
+			if (odubLive)
+				odubFadeOut = 1;
+			else
+				odubGain = 0.f;
+		}
+		else {
+			odubFadeOut = 0;
 		}
 		// A take that just raised PLAY still has the old read position. Wait
 		// one sample so the seek lands on Start before the first overdub write.
@@ -3011,6 +3633,8 @@ struct XFXSamplerModule : Module {
 			odubHist = historyOpen(store.active, kHistOverdub, "XFX Sampler overdub");
 			odubLive = 1;
 			odubArm = 0;
+			odubGain = 0.f;
+			odubFadeOut = 0;
 			armSeam(32);
 		}
 		if (odubHist >= 0 && !odubLive) {
@@ -3065,8 +3689,13 @@ struct XFXSamplerModule : Module {
 			if (writeOdub) {
 				float ol, orr;
 				store.read(store.active, at, ol, orr);
-				store.write(store.active, at, ol * feedback + L, orr * feedback + R);
+				float g = stepOdubGain(args.sampleRate);
+				store.write(store.active, at, ol * feedback + L * g, orr * feedback + R * g);
 				noteEditFrame(odubHist, at);
+			}
+			if (odubFadeOut && odubGain <= 0.f) {
+				odubLive = 0;
+				odubFadeOut = 0;
 			}
 		}
 
@@ -3546,6 +4175,7 @@ struct XFXSamplerModule : Module {
 				origin = 0;
 				historyClose(slot);
 				rebaseAfterCrop(keptOrigin, keptWin, keptOrigin, keptWin);
+				markOnsetsDirty(store.active);
 			}
 			else if (!region && len >= 2) {
 				float thr = std::pow(10.f, cropThresholdDb / 20.f);
@@ -3613,6 +4243,7 @@ struct XFXSamplerModule : Module {
 						win = span;
 						historyClose(slot);
 						rebaseAfterCrop(start, span, lastWinOrigin >= 0 ? lastWinOrigin : 0, lastWinLen);
+						markOnsetsDirty(store.active);
 					}
 				}
 			}
@@ -3738,9 +4369,7 @@ struct XFXSamplerModule : Module {
 					else if (voices[c].envStage != 0) {
 						// No free voice for the release. A short ramp is the
 						// fallback so the restart does not click.
-						int fade = declickN;
-						if (fade < 2)
-							fade = 2;
+						int fade = recordFadeFrames(args.sampleRate);
 						voices[c].tailN = fade;
 						voices[c].tailLeft = fade;
 						voices[c].tailL = voices[c].lastL;
@@ -3938,9 +4567,7 @@ struct XFXSamplerModule : Module {
 				// A gate edge already stored the tail. Any other restart of a
 				// voice that is still sounding, such as a new window, ramps too.
 				if (voices[c].envStage != 0 && voices[c].tailLeft <= 0) {
-					int fade = declickN;
-					if (fade < 2)
-						fade = 2;
+					int fade = recordFadeFrames(args.sampleRate);
 					voices[c].tailN = fade;
 					voices[c].tailLeft = fade;
 					voices[c].tailL = voices[c].lastL;
@@ -4985,6 +5612,48 @@ struct WaveDisplay : Widget {
 	int waveFrames = 0;
 	float wavePeak = 0.f;
 	float waveCol[129];
+	void onButton(const event::Button& e) override {
+		if (e.button != GLFW_MOUSE_BUTTON_RIGHT || e.action != GLFW_PRESS || !module) {
+			Widget::onButton(e);
+			return;
+		}
+		e.consume(this);
+		if (!(APP && APP->scene && APP->scene->rack))
+			return;
+		int frames = module->store.length(module->store.active);
+		if (frames < 2)
+			return;
+		float left = 4.f;
+		float right = box.size.x - 4.f;
+		float norm = (e.pos.x - left) / (right - left);
+		if (norm < 0.f)
+			norm = 0.f;
+		if (norm > 1.f)
+			norm = 1.f;
+		int frame = (int)std::floor((double)norm * (double)frames + 0.5);
+		float start = 0.f;
+		float end = 1.f;
+		module->regionNorms(start, end);
+		int origin = (int)std::floor((double)start * (double)frames + 0.5);
+		int endFrame = (int)std::floor((double)end * (double)frames + 0.5);
+		int win = endFrame - origin;
+		int slices = module->autoSliceCount(module->store.active);
+		int bounds[65];
+		int n = module->sliceBounds(module->store.active, origin, win, slices, bounds, 65);
+		bool canRemove = n > 1;
+		bool canReset = module->hasSliceEdits(module->store.active);
+		XFXSamplerModule* sampler = module;
+		ui::Menu* menu = createMenu();
+		menu->addChild(createMenuItem("Add slice here", "", [=]() {
+			sampler->addSliceAt(sampler->store.active, frame);
+		}));
+		menu->addChild(createMenuItem("Remove nearest slice", "", [=]() {
+			sampler->removeNearestSlice(sampler->store.active, frame, origin, win, slices);
+		}, !canRemove));
+		menu->addChild(createMenuItem("Reset custom slices", "", [=]() {
+			sampler->clearSliceEdits(sampler->store.active);
+		}, !canReset));
+	}
 	void draw(const DrawArgs& args) override {
 		float mid = 0.f;
 		float amp = 0.f;
@@ -5074,12 +5743,33 @@ struct WaveDisplay : Widget {
 			nvgMoveTo(args.vg, x1, 8.f);
 			nvgLineTo(args.vg, x1, box.size.y - 4.f);
 			nvgStroke(args.vg);
-			int slices = (int)(module->params[XFXSamplerModule::PLAY_SLICES].getValue() + 0.5f);
+			int slices = module->autoSliceCount(headBuffer);
 			int sliceIndex = (int)(module->params[XFXSamplerModule::PLAY_SLICE].getValue() + module->cvOffset(XFXSamplerModule::PLAY_SLICE, 63.f) + 0.5f);
 			float marks[63];
 			float hi0 = start;
 			float hi1 = end;
-			int markN = samplerSliceMarks(slices, sliceIndex, start, end, marks, 63, hi0, hi1);
+			int markN = 0;
+			bool custom = module->hasSliceEdits(headBuffer);
+			if ((slices > 1 || custom) && frames > 1 && (custom || module->params[XFXSamplerModule::SLICE_MODE].getValue() > 0.5f)) {
+				int origin = (int)std::floor((double)start * (double)frames + 0.5);
+				int endFrame = (int)std::floor((double)end * (double)frames + 0.5);
+				int win = endFrame - origin;
+				int bounds[65];
+				int n = module->sliceBounds(headBuffer, origin, win, slices, bounds, 65);
+				if (sliceIndex >= n)
+					sliceIndex = n - 1;
+				if (sliceIndex < 0)
+					sliceIndex = 0;
+				for (int i = 1; i < n && markN < 63; i++)
+					marks[markN++] = (float)bounds[i] / (float)frames;
+				if (n > 0) {
+					hi0 = (float)bounds[sliceIndex] / (float)frames;
+					hi1 = (float)bounds[sliceIndex + 1] / (float)frames;
+				}
+			}
+			else {
+				markN = samplerSliceMarks(slices, sliceIndex, start, end, marks, 63, hi0, hi1);
+			}
 			if (markN > 0) {
 				float hx0 = left + (right - left) * hi0;
 				float hx1 = left + (right - left) * hi1;
@@ -5195,11 +5885,11 @@ static const KnobSpot kSamplerKnobs[] = {
 	{XFXSamplerModule::LOOP_FADE, 1, 180.f, 131.06f},
 	{XFXSamplerModule::LOOP_THRESHOLD, 1, 244.f, 131.06f},
 	{XFXSamplerModule::LOOP_MIX, 1, 308.f, 131.06f},
-	{XFXSamplerModule::LOOP_QUANTIZE, 1, 116.f, 175.26f},
-	{XFXSamplerModule::LOOP_BARS, 1, 180.f, 175.26f},
-	{XFXSamplerModule::LOOP_REC_MODE, 1, 244.f, 175.26f},
-	{XFXSamplerModule::PLAY_SLICES, -1, 0.f, 0.f},
-	{XFXSamplerModule::PLAY_SLICE, -1, 0.f, 0.f},
+	{XFXSamplerModule::LOOP_QUANTIZE, 1, 52.f, 175.26f},
+	{XFXSamplerModule::LOOP_BARS, 1, 116.f, 175.26f},
+	{XFXSamplerModule::LOOP_REC_MODE, 1, 180.f, 175.26f},
+	{XFXSamplerModule::PLAY_SLICES, 1, 244.f, 175.26f},
+	{XFXSamplerModule::PLAY_SLICE, 1, 308.f, 175.26f},
 	{XFXSamplerModule::PLAY_DIRECTION, -1, 0.f, 0.f},
 	{XFXSamplerModule::GRAIN_SIZE, 2, 52.f, 175.26f},
 	{XFXSamplerModule::GRAIN_DENSITY, 2, 84.f, 131.06f},
@@ -5495,6 +6185,14 @@ struct XFXSamplerWidget : ModuleWidget {
 			sub->addChild(createMenuItem("Slices +", "", [=]() { nudge(XFXSamplerModule::PLAY_SLICES, 1, 0, 63); }));
 			sub->addChild(createMenuItem("Slice -", "", [=]() { nudge(XFXSamplerModule::PLAY_SLICE, -1, 0, 63); }));
 			sub->addChild(createMenuItem("Slice +", "", [=]() { nudge(XFXSamplerModule::PLAY_SLICE, 1, 0, 63); }));
+			sub->addChild(createSubmenuItem("Slice mode", m->params[XFXSamplerModule::SLICE_MODE].getValue() > 0.5f ? "Transient" : "Equal", [=](Menu* mode) {
+				mode->addChild(createMenuItem("Equal", m->params[XFXSamplerModule::SLICE_MODE].getValue() < 0.5f ? "✓" : "", [=]() {
+					m->params[XFXSamplerModule::SLICE_MODE].setValue(0.f);
+				}));
+				mode->addChild(createMenuItem("Transient", m->params[XFXSamplerModule::SLICE_MODE].getValue() > 0.5f ? "✓" : "", [=]() {
+					m->params[XFXSamplerModule::SLICE_MODE].setValue(1.f);
+				}));
+			}));
 			sub->addChild(createMenuItem("Direction forward", "", [=]() { m->params[XFXSamplerModule::PLAY_DIRECTION].setValue(0.f); }));
 			sub->addChild(createMenuItem("Direction reverse", "", [=]() { m->params[XFXSamplerModule::PLAY_DIRECTION].setValue(1.f); }));
 			sub->addChild(createMenuItem("Direction ping-pong", "", [=]() { m->params[XFXSamplerModule::PLAY_DIRECTION].setValue(2.f); }));
@@ -5634,7 +6332,7 @@ int samplerCheckAll(const char* pluginDir) {
 	m->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
 	fails += samplerFail(modelXFXSampler->slug == "Sampler", "module slug is Sampler");
 	fails += samplerFail(std::string(m->outputInfos[XFXSamplerModule::TRIG_OUTPUT]->name) == "End of cycle (loop wrap / one-shot end)", "EOC output name");
-	fails += samplerFail(XFXSamplerModule::NUM_PARAMS == 51, "param count");
+	fails += samplerFail(XFXSamplerModule::NUM_PARAMS == 52, "param count");
 	auto* mix = m->paramQuantities[XFXSamplerModule::LOOP_MIX];
 	mix->setDisplayValue(25.f);
 	fails += samplerFail(XFXSamplerModule::NUM_INPUTS == 10, "input id count");
@@ -5925,21 +6623,22 @@ int samplerCheckAll(const char* pluginDir) {
 	loop->outputs[XFXSamplerModule::OUT_R_OUTPUT].channels = 16;
 	loop->outputs[XFXSamplerModule::TRIG_OUTPUT].channels = 16;
 	loop->params[XFXSamplerModule::FN_REC].setValue(1.f);
-	for (int i = 0; i < 64; i++) {
+	for (int i = 0; i < 400; i++) {
 		loop->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(2.5f, 0);
 		loop->process(pargs);
 	}
 	loop->params[XFXSamplerModule::FN_REC].setValue(0.f);
-	fails += samplerFail(loop->store.length(0) == 64, "first loop is 64 frames");
+	loop->process(pargs);
+	fails += samplerFail(loop->store.length(0) == 400, "first loop is 400 frames");
 	float stored = 0.f, storedR = 0.f;
-	loop->store.read(0, 0, stored, storedR);
+	loop->store.read(0, 200, stored, storedR);
 	fails += samplerFail(std::fabs(stored - 0.5f) < 2e-3f, "recorded level is the internal sample");
 
 	loop->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
 	loop->params[XFXSamplerModule::FN_ODUB].setValue(1.f);
 	loop->params[XFXSamplerModule::LOOP_FEEDBACK].setValue(0.f);
 	loop->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(0.f, 0);
-	for (int i = 0; i < 64; i++)
+	for (int i = 0; i < 220; i++)
 		loop->process(pargs);
 	loop->store.read(0, 3, stored, storedR);
 	fails += samplerFail(std::fabs(stored) < 1e-3f, "overdub with zero feedback replaces the loop");
@@ -5947,16 +6646,17 @@ int samplerCheckAll(const char* pluginDir) {
 	loop->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
 	loop->process(pargs);
 	loop->params[XFXSamplerModule::FN_REC].setValue(1.f);
-	for (int i = 0; i < 32; i++) {
+	for (int i = 0; i < 400; i++) {
 		loop->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(2.5f, 0);
 		loop->process(pargs);
 	}
 	loop->params[XFXSamplerModule::FN_REC].setValue(0.f);
+	loop->process(pargs);
 	loop->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
 	loop->params[XFXSamplerModule::FN_ODUB].setValue(1.f);
 	loop->params[XFXSamplerModule::LOOP_FEEDBACK].setValue(1.f);
 	loop->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(2.5f, 0);
-	for (int i = 0; i < 32; i++)
+	for (int i = 0; i < 400; i++)
 		loop->process(pargs);
 	float mixMax = 0.f;
 	int mixN = loop->store.length(0);
@@ -5971,7 +6671,8 @@ int samplerCheckAll(const char* pluginDir) {
 	}
 	fails += samplerFail(mixMax > 0.7f && mixMax < 2.f && mixed > mixN / 2, "overdub with full feedback keeps the old loop and adds the input");
 	loop->params[XFXSamplerModule::FN_ODUB].setValue(0.f);
-	loop->process(pargs);
+	for (int i = 0; i < 200; i++)
+		loop->process(pargs);
 	loop->drainHistory();
 	SamplerEditAction* odubHist = 0;
 	for (;;) {
@@ -5991,7 +6692,7 @@ int samplerCheckAll(const char* pluginDir) {
 		loop->process(pargs);
 		delete odubHist;
 	}
-	loop->store.read(0, 3, stored, storedR);
+	loop->store.read(0, 200, stored, storedR);
 	fails += samplerFail(std::fabs(stored - 0.5f) < 1e-3f, "undo restores the overdub");
 
 	loop->onReset({});
@@ -6053,10 +6754,12 @@ int samplerCheckAll(const char* pluginDir) {
 		loop->process(pargs);
 	}
 	loop->params[XFXSamplerModule::FN_REC].setValue(0.f);
+	loop->process(pargs);
 	loop->store.setLength(1, 32);
 	loop->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+	loop->process(pargs);
 	loop->params[XFXSamplerModule::FN_SWAP].setValue(1.f);
-	float lastOut = 2.5f;
+	float lastOut = loop->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
 	float maxStep = 0.f;
 	float minOut = 10.f;
 	float maxTrig = 0.f;
@@ -6488,7 +7191,7 @@ int samplerCheckAll(const char* pluginDir) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(5));
 		}
 		float kept = 0.f, keptR = 0.f;
-		edit->store.read(0, 10, kept, keptR);
+		edit->store.read(0, 200, kept, keptR);
 		fails += samplerFail(edit->store.length(0) < 2000 && std::fabs(kept - 0.5f) < 0.05f, "a recording started 25 ms after insert survives the flatten");
 		delete edit;
 	}
@@ -7197,7 +7900,7 @@ int samplerCheckAll(const char* pluginDir) {
 			recAct->applyTo(rec, false);
 			rec->process(pargs);
 			float s = 0.f, sr = 0.f;
-			rec->store.read(0, 0, s, sr);
+			rec->store.read(0, 8, s, sr);
 			fails += samplerFail(rec->store.length(0) == 16 && std::fabs(s - 0.5f) < 1e-3f, "redo of record restores the take");
 			delete recAct;
 		}
@@ -7210,7 +7913,8 @@ int samplerCheckAll(const char* pluginDir) {
 		for (int i = 0; i < 4; i++)
 			rec->process(pargs);
 		rec->params[XFXSamplerModule::FN_ODUB].setValue(0.f);
-		rec->process(pargs);
+		for (int i = 0; i < 200; i++)
+			rec->process(pargs);
 		rec->drainHistory();
 		SamplerEditAction* odubAct = 0;
 		for (;;) {
@@ -7224,7 +7928,7 @@ int samplerCheckAll(const char* pluginDir) {
 		}
 		int odubBytes = odubAct ? odubAct->pcmBytes() : 0;
 		std::printf("overdub history stores %d bytes of 16-bit PCM\n", odubBytes);
-		fails += samplerFail(odubAct && odubBytes > 0 && odubBytes <= 8 * 4 * 2, "overdub stores only the frames it wrote");
+		fails += samplerFail(odubAct && odubBytes > 0 && odubBytes <= 220 * 4 * 2, "overdub stores only the frames it wrote");
 		if (odubAct) {
 			odubAct->applyTo(rec, true);
 			rec->process(pargs);
@@ -11963,6 +12667,7 @@ int samplerCheckAll(const char* pluginDir) {
 		delete wrapped;
 
 		XFXSamplerModule* sliced = make(0);
+		sliced->params[XFXSamplerModule::SLICE_MODE].setValue(0.f);
 		sliced->params[XFXSamplerModule::PLAY_SLICES].setValue(4.f);
 		sliced->params[XFXSamplerModule::PLAY_SLICE].setValue(0.f);
 		sliced->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
@@ -12879,6 +13584,7 @@ int samplerCheckAll(const char* pluginDir) {
 	}
 	{
 		XFXSamplerModule* slice = new XFXSamplerModule;
+		slice->params[XFXSamplerModule::SLICE_MODE].setValue(0.f);
 		slice->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
 		slice->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
 		slice->params[XFXSamplerModule::PLAY_SLICES].setValue(4.f);
@@ -13019,6 +13725,255 @@ int samplerCheckAll(const char* pluginDir) {
 		n = samplerSliceMarks(4, 1, 0.2f, 0.6f, marks, 8, hi0, hi1);
 		fails += samplerFail(n == 3 && std::fabs(marks[0] - 0.3f) < 1e-5f, "slice boundaries stay inside the start and length region");
 		fails += samplerFail(std::fabs(hi0 - 0.3f) < 1e-5f && std::fabs(hi1 - 0.4f) < 1e-5f, "slice highlight follows the region");
+	}
+	{
+		XFXSamplerWidget* panel = live;
+		panel->mod->tab = 1;
+		panel->applyTab(1);
+		const int ids[] = {
+			XFXSamplerModule::LOOP_QUANTIZE, XFXSamplerModule::LOOP_BARS, XFXSamplerModule::LOOP_REC_MODE,
+			XFXSamplerModule::PLAY_SLICES, XFXSamplerModule::PLAY_SLICE
+		};
+		const float xs[] = {52.f, 116.f, 180.f, 244.f, 308.f};
+		bool placed = true;
+		for (int i = 0; i < 5; i++) {
+			ParamWidget* knob = panel->getParam(ids[i]);
+			if (!knob || !knob->visible)
+				placed = false;
+			float cx = knob ? knob->box.pos.x + knob->box.size.x * 0.5f : -1.f;
+			float cy = knob ? knob->box.pos.y + knob->box.size.y * 0.5f : -1.f;
+			if (std::fabs(cx - xs[i]) > 0.2f || std::fabs(cy - 175.26f) > 0.2f)
+				placed = false;
+			if (i > 0) {
+				ParamWidget* prev = panel->getParam(ids[i - 1]);
+				if (prev && knob && knob->box.pos.x < prev->box.pos.x + prev->box.size.x + 1.f)
+					placed = false;
+			}
+		}
+		fails += samplerFail(placed, "Loop tab shows QUANTIZE BARS REC MODE SLICES SLICE without overlap");
+		panel->mod->params[XFXSamplerModule::SLICE_MODE].setValue(0.f);
+		panel->mod->params[XFXSamplerModule::PLAY_SLICES].setValue(4.f);
+		panel->mod->params[XFXSamplerModule::PLAY_SLICE].setValue(2.f);
+		panel->mod->store.setLength(0, 4000);
+		int origin = 0;
+		int win = 0;
+		panel->mod->playbackWindow(4000, origin, win);
+		fails += samplerFail(win == 1000 && origin == 2000, "Loop tab Slices and Slice knobs select the slice window");
+		panel->mod->tab = 0;
+		panel->applyTab(0);
+	}
+	{
+		XFXSamplerModule* rec = new XFXSamplerModule;
+		rec->bgRecord = 2;
+		rec->params[XFXSamplerModule::LOOP_REC_MODE].setValue(0.f);
+		rec->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		rec->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+		rec->inputs[XFXSamplerModule::IN_R_INPUT].channels = 1;
+		int phase = 0;
+		auto feed = [&]() {
+			float s = 0.8f * std::sin(2.f * 3.14159265f * 220.f * (float)phase / 48000.f);
+			phase++;
+			rec->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(s, 0);
+			rec->inputs[XFXSamplerModule::IN_R_INPUT].setVoltage(s, 0);
+			rec->process(pargs);
+		};
+		for (int burst = 0; burst < 8; burst++) {
+			rec->params[XFXSamplerModule::FN_REC].setValue(1.f);
+			for (int i = 0; i < 700; i++)
+				feed();
+			rec->params[XFXSamplerModule::FN_REC].setValue(0.f);
+			for (int i = 0; i < 400; i++)
+				feed();
+		}
+		int n = rec->store.length(0);
+		float worst = 0.f;
+		float prev = 0.f;
+		for (int i = 0; i < n; i++) {
+			float l = 0.f, r = 0.f;
+			rec->store.read(0, i, l, r);
+			float d = std::fabs(l - prev);
+			if (d > worst)
+				worst = d;
+			prev = l;
+		}
+		// A 220 Hz sine at this level moves less than 0.02 per sample. A hard
+		// splice jumps by a large fraction of the peak.
+		fails += samplerFail(n > 500, "rapid record toggles still capture audio");
+		fails += samplerFail(worst < 0.05f, "rapid record toggles do not leave a splice click");
+		delete rec;
+	}
+	{
+		for (int engine = 1; engine <= 2; engine++) {
+			XFXSamplerModule* chord = new XFXSamplerModule;
+			chord->params[XFXSamplerModule::PLAY_MODE].setValue(1.f);
+			chord->params[XFXSamplerModule::PLAY_ENGINE].setValue((float)engine);
+			chord->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+			chord->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+			chord->inputs[XFXSamplerModule::GATE_INPUT].channels = 16;
+			chord->inputs[XFXSamplerModule::VOCT_INPUT].channels = 16;
+			chord->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 16;
+			chord->cvAssign[0] = XFXSamplerModule::PLAY_START;
+			chord->cvAssign[1] = XFXSamplerModule::PLAY_LENGTH;
+			chord->params[XFXSamplerModule::CV_ATTEN1].setValue(0.4f);
+			chord->params[XFXSamplerModule::CV_ATTEN2].setValue(0.4f);
+			chord->inputs[XFXSamplerModule::CV1_INPUT].channels = 1;
+			chord->inputs[XFXSamplerModule::CV2_INPUT].channels = 1;
+			for (int i = 0; i < 8000; i++) {
+				float s = 0.5f * std::sin(2.f * 3.14159265f * 180.f * (float)i / 48000.f);
+				chord->store.write(0, i, s, s);
+			}
+			for (int c = 0; c < 16; c++)
+				chord->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage((float)c / 12.f, c);
+			double worstUs = 0.0;
+			float jump = 0.f;
+			float prev = 0.f;
+			for (int i = 0; i < 6000; i++) {
+				float gate = ((i / 48) & 1) ? 10.f : 0.f;
+				for (int c = 0; c < 16; c++)
+					chord->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(gate, c);
+				chord->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(2.f * std::sin((float)i * 0.01f), 0);
+				chord->inputs[XFXSamplerModule::CV2_INPUT].setVoltage(2.f * std::cos((float)i * 0.013f), 0);
+				struct timespec t0, t1;
+				clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t0);
+				chord->process(pargs);
+				clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t1);
+				double us = (double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e3;
+				if (us > worstUs)
+					worstUs = us;
+				float y = chord->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+				float d = std::fabs(y - prev);
+				if (i > 200 && d > jump)
+					jump = d;
+				prev = y;
+			}
+			std::printf("retrigger engine %d worst %.1f us jump %.3f\n", engine, worstUs, jump);
+			fails += samplerFail(worstUs < 250.0, engine == 1 ? "16-voice RESAMPLE retrigger stays under 250 us" : "16-voice GRANULAR retrigger stays under 250 us");
+			fails += samplerFail(jump < 1.5f, engine == 1 ? "16-voice RESAMPLE retrigger stays free of a hard click" : "16-voice GRANULAR retrigger stays free of a hard click");
+			delete chord;
+		}
+	}
+	{
+		XFXSamplerModule* hits = new XFXSamplerModule;
+		hits->params[XFXSamplerModule::SLICE_MODE].setValue(1.f);
+		hits->params[XFXSamplerModule::PLAY_START].setValue(0.f);
+		hits->params[XFXSamplerModule::PLAY_LENGTH].setValue(1.f);
+		const int n = 36000;
+		hits->store.setLength(0, n);
+		for (int i = 0; i < n; i++)
+			hits->store.write(0, i, 0.f, 0.f);
+		const int at[3] = {4000, 14000, 25000};
+		const float amp[3] = {0.25f, 0.95f, 0.55f};
+		for (int h = 0; h < 3; h++) {
+			for (int i = 0; i < 80; i++) {
+				float s = amp[h] * (1.f - (float)i / 80.f);
+				hits->store.write(0, at[h] + i, s, s);
+			}
+		}
+		hits->rebuildOnsets(0);
+		int ranked[63];
+		int count = hits->readOnsets(0, ranked, 63);
+		fails += samplerFail(count >= 3, "transient detector finds the three hits");
+		fails += samplerFail(count >= 1 && std::abs(ranked[0] - at[1]) < 400, "loudest hit ranks first");
+		fails += samplerFail(count >= 2 && std::abs(ranked[1] - at[2]) < 400, "next loudest hit ranks second");
+		hits->params[XFXSamplerModule::PLAY_SLICES].setValue(2.f);
+		hits->params[XFXSamplerModule::PLAY_SLICE].setValue(0.f);
+		int bounds[65];
+		int slices = hits->sliceBounds(0, 0, n, 2, bounds, 65);
+		fails += samplerFail(slices == 2 && std::abs(bounds[1] - at[1]) < 400, "Slices 2 uses only the strongest transient");
+		slices = hits->sliceBounds(0, 0, n, 3, bounds, 65);
+		fails += samplerFail(slices == 3 && bounds[1] < bounds[2], "Slices 3 adds the next hit and sorts boundaries in time");
+		fails += samplerFail(std::abs(bounds[1] - at[1]) < 400 && std::abs(bounds[2] - at[2]) < 400, "Slices 3 boundaries are the two strongest hits");
+		hits->params[XFXSamplerModule::PLAY_SLICES].setValue(8.f);
+		hits->params[XFXSamplerModule::PLAY_SLICE].setValue(7.f);
+		int origin = 0;
+		int win = 0;
+		hits->playbackWindow(n, origin, win);
+		slices = hits->sliceBounds(0, 0, n, 8, bounds, 65);
+		fails += samplerFail(slices == count + 1, "Slices above the hit count uses every detected transient");
+		fails += samplerFail(origin >= 0 && win >= 2 && origin + win <= n, "slice index clamps inside the available transient slices");
+		for (int i = 0; i < 200; i++)
+			hits->playbackWindow(n, origin, win);
+		fails += samplerFail(hits->readOnsets(0, ranked, 63) == count, "reading slice bounds does not rebuild or drop the onset snapshot");
+		fails += samplerFail(hits->params[XFXSamplerModule::SLICE_MODE].getValue() > 0.5f, "Slice mode stays Transient when the test sets it");
+		delete hits;
+	}
+	{
+		XFXSamplerModule* drone = new XFXSamplerModule;
+		fails += samplerFail(drone->params[XFXSamplerModule::SLICE_MODE].getValue() > 0.5f, "Slice mode defaults to Transient");
+		drone->params[XFXSamplerModule::PLAY_SLICES].setValue(4.f);
+		drone->params[XFXSamplerModule::PLAY_SLICE].setValue(2.f);
+		const int n = 24000;
+		drone->store.setLength(0, n);
+		for (int i = 0; i < n; i++) {
+			float s = 0.4f * std::sin(2.f * 3.14159265f * 110.f * (float)i / 48000.f);
+			drone->store.write(0, i, s, s);
+		}
+		drone->rebuildOnsets(0);
+		int bounds[65];
+		int slices = drone->sliceBounds(0, 0, n, 4, bounds, 65);
+		fails += samplerFail(slices >= 2 && slices <= 4, "a steady tone still divides into more than one slice");
+		fails += samplerFail(bounds[0] == 0 && bounds[slices] == n && bounds[1] > bounds[0], "steady-tone slice boundaries stay ordered across the buffer");
+		int origin = 0;
+		int win = 0;
+		drone->playbackWindow(n, origin, win);
+		fails += samplerFail(win > 2 && origin == bounds[2], "Slice knob selects a slice on a steady tone");
+		delete drone;
+	}
+	{
+		XFXSamplerModule* edit = new XFXSamplerModule;
+		edit->params[XFXSamplerModule::SLICE_MODE].setValue(0.f);
+		edit->params[XFXSamplerModule::PLAY_SLICES].setValue(1.f);
+		edit->params[XFXSamplerModule::PLAY_SLICE].setValue(0.f);
+		edit->store.setLength(0, 4000);
+		edit->addSliceAt(0, 1500);
+		int bounds[65];
+		int n = edit->sliceBounds(0, 0, 4000, 1, bounds, 65);
+		fails += samplerFail(n == 2 && bounds[1] == 1500, "Add slice here splits a one-slice region");
+		fails += samplerFail((int)(edit->params[XFXSamplerModule::PLAY_SLICES].getValue() + 0.5f) == 2, "adding a slice updates SLICES to the new count");
+		fails += samplerFail(edit->hasSliceEdits(0), "adding a slice keeps the custom boundary");
+		edit->params[XFXSamplerModule::PLAY_SLICE].setValue(1.f);
+		int origin = 0;
+		int win = 0;
+		edit->playbackWindow(4000, origin, win);
+		fails += samplerFail(origin == 1500 && win > 2, "SLICE selects the manually added slice");
+		edit->removeNearestSlice(0, 1480, 0, 4000, 2);
+		n = edit->sliceBounds(0, 0, 4000, 1, bounds, 65);
+		fails += samplerFail(n == 1 && !edit->hasSliceEdits(0), "Remove nearest slice drops the manual boundary");
+		fails += samplerFail((int)(edit->params[XFXSamplerModule::PLAY_SLICES].getValue() + 0.5f) <= 1, "removing a slice updates SLICES to the new count");
+		edit->params[XFXSamplerModule::PLAY_SLICES].setValue(4.f);
+		edit->process(pargs);
+		edit->addSliceAt(0, 500);
+		n = edit->sliceBounds(0, 0, 4000, 4, bounds, 65);
+		fails += samplerFail(n == 5 && bounds[1] == 500, "manual slice is added beside the equal divisions");
+		fails += samplerFail((int)(edit->params[XFXSamplerModule::PLAY_SLICES].getValue() + 0.5f) == 5, "adding beside equal slices updates SLICES");
+		edit->removeNearestSlice(0, 1000, 0, 4000, 5);
+		n = edit->sliceBounds(0, 0, 4000, edit->autoSliceCount(0), bounds, 65);
+		bool kept = false;
+		for (int i = 1; i < n; i++) {
+			if (bounds[i] == 1000)
+				kept = true;
+		}
+		fails += samplerFail(!kept && edit->hasSliceEdits(0), "Remove nearest slice suppresses an equal boundary");
+		fails += samplerFail((int)(edit->params[XFXSamplerModule::PLAY_SLICES].getValue() + 0.5f) == n, "removing a slice keeps SLICES equal to the boundary count");
+		json_t* saved = edit->dataToJson();
+		XFXSamplerModule* copy = new XFXSamplerModule;
+		copy->dataFromJson(saved);
+		json_decref(saved);
+		fails += samplerFail(copy->hasSliceEdits(0), "custom slices survive a JSON round trip");
+		int copied[65];
+		int cn = copy->sliceBounds(0, 0, 4000, copy->autoSliceCount(0), copied, 65);
+		fails += samplerFail(cn == n && copied[1] == bounds[1], "JSON restore keeps the edited slice boundaries");
+		copy->clearSliceEdits(0);
+		fails += samplerFail(!copy->hasSliceEdits(0), "Reset custom slices clears the edits");
+		cn = copy->sliceBounds(0, 0, 4000, 4, copied, 65);
+		fails += samplerFail(cn == 4 && copied[1] == 1000, "reset returns to the equal slice boundaries");
+		edit->params[XFXSamplerModule::PLAY_SLICES].setValue(3.f);
+		edit->process(pargs);
+		fails += samplerFail(!edit->hasSliceEdits(0), "changing SLICES clears custom slices");
+		n = edit->sliceBounds(0, 0, 4000, 3, bounds, 65);
+		fails += samplerFail(n == 3 && bounds[1] > 1000 && bounds[1] < 1600, "changing SLICES returns to pure equal slices");
+		delete copy;
+		delete edit;
 	}
 	releaseSamplerWidget(live);
 	delete preview;
