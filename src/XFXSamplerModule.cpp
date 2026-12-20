@@ -1585,13 +1585,13 @@ struct XFXSamplerModule : Module {
 		}
 		int sliceCount = autoSliceCount(store.active);
 		if ((sliceCount > 1 || hasSliceEdits(store.active)) && win >= 2) {
-			int sliceIndex = (int)(params[PLAY_SLICE].getValue() + cvOffset(PLAY_SLICE, 63.f) + 0.5f);
-			if (sliceIndex < 0)
-				sliceIndex = 0;
 			int bounds[65];
 			int n = sliceBounds(store.active, origin, win, sliceCount, bounds, 65);
 			if (n < 1)
 				n = 1;
+			int sliceIndex = sliceIndexNow(n);
+			if (sliceIndex < 0)
+				sliceIndex = 0;
 			if (sliceIndex >= n)
 				sliceIndex = n - 1;
 			origin = bounds[sliceIndex];
@@ -2425,6 +2425,57 @@ struct XFXSamplerModule : Module {
 		if (cap > (double)pages)
 			cap = (double)pages;
 		return (int)cap;
+	}
+
+	int effectiveSliceCount(int buffer) {
+		int count = autoSliceCount(buffer);
+		if (hasSliceEdits(buffer)) {
+			int param = (int)(params[PLAY_SLICES].getValue() + 0.5f);
+			if (param > count)
+				count = param;
+		}
+		if (count < 1)
+			count = 1;
+		return count;
+	}
+
+	// Play - Slice CV stays on 0..10 V. The active slice count only subdivides
+	// that range: floor(norm * N), clamped to the last slice.
+	int sliceIndexNow(int sliceCount) {
+		if (sliceCount < 1)
+			sliceCount = 1;
+		int index = (int)(params[PLAY_SLICE].getValue() + 0.5f);
+		float norm = 0.f;
+		for (int i = 0; i < kCvCount; i++) {
+			if (cvAssign[i] != PLAY_SLICE || !inputs[CV1_INPUT + i].isConnected())
+				continue;
+			float volts = inputs[CV1_INPUT + i].getVoltageSum();
+			if (!samplerFinite(volts))
+				continue;
+			norm += params[CV_ATTEN1 + i].getValue() * volts / 10.f;
+		}
+		if (norm < 0.f)
+			norm = 0.f;
+		if (norm > 1.f)
+			norm = 1.f;
+		int add = (int)std::floor((double)norm * (double)sliceCount);
+		if (add >= sliceCount)
+			add = sliceCount - 1;
+		index += add;
+		if (index < 0)
+			index = 0;
+		if (index >= sliceCount)
+			index = sliceCount - 1;
+		return index;
+	}
+
+	float grainStartNow() {
+		float pos = params[GRAIN_POSITION].getValue() + cvOffset(GRAIN_POSITION, 1.f);
+		if (pos < 0.f)
+			pos = 0.f;
+		if (pos > 1.f)
+			pos = 1.f;
+		return pos;
 	}
 
 	float cvOffset(int paramId, float span) {
@@ -4043,7 +4094,7 @@ struct XFXSamplerModule : Module {
 			engine = 0;
 		if (engine > 2)
 			engine = 2;
-		int sliceNow = (int)(params[PLAY_SLICE].getValue() + cvOffset(PLAY_SLICE, 63.f) + 0.5f);
+		int sliceNow = sliceIndexNow(effectiveSliceCount(store.active));
 		bool sliceJumped = lastSlice >= 0 && sliceNow != lastSlice;
 		bool windowMoved = lastWinOrigin >= 0 && lastWinLen >= 2 && (lastWinOrigin != origin || lastWinLen != win);
 		// Fit keeps the phase in window units, because the region is the
@@ -4543,7 +4594,7 @@ struct XFXSamplerModule : Module {
 			render.blur = blur;
 			render.grainSize = params[GRAIN_SIZE].getValue();
 			render.grainDensity = params[GRAIN_DENSITY].getValue();
-			render.grainPosition = params[GRAIN_POSITION].getValue();
+			render.grainPosition = grainStartNow();
 			render.grainSpray = params[GRAIN_SPRAY].getValue();
 			render.grainScan = params[GRAIN_SCAN].getValue() + cvOffset(GRAIN_SCAN, 4.f);
 			render.grainShape = params[GRAIN_SHAPE].getValue();
@@ -5337,7 +5388,12 @@ struct SamplerTabButton : ParamWidget {
 			return;
 		if (e.action != GLFW_PRESS && e.action != GLFW_RELEASE)
 			return;
-		e.consume(this);
+		// Right-click and the left-press touch both go through ParamWidget so
+		// CV-Map, MIDI-Map, and PatchMaster see the button and can open its menu.
+		if (APP && APP->scene && APP->scene->rack)
+			ParamWidget::onButton(e);
+		else
+			e.consume(this);
 		if (e.button != GLFW_MOUSE_BUTTON_LEFT || !module)
 			return;
 		int id = XFXSamplerModule::FN_TAB_PLAY + index;
@@ -5400,7 +5456,10 @@ struct BankTab : ParamWidget {
 			return;
 		if (e.action != GLFW_PRESS && e.action != GLFW_RELEASE)
 			return;
-		e.consume(this);
+		if (APP && APP->scene && APP->scene->rack)
+			ParamWidget::onButton(e);
+		else
+			e.consume(this);
 		if (e.button != GLFW_MOUSE_BUTTON_LEFT || !module || paramId < 0)
 			return;
 		// Momentary. process() sees the rising edge and picks the slot once.
@@ -5429,6 +5488,23 @@ static void samplerSpeedText(float speed, char* buf, int n) {
 	else
 		std::snprintf(buf, n, "%.2fx", speed);
 }
+
+// CLEAR has no painted cell. The widget stays a real ParamWidget so
+// CV-Map and PatchMaster can map it. Shift-click on SWAP is the panel gesture.
+struct ClearButton : ParamWidget {
+	void draw(const DrawArgs& args) override {
+		(void)args;
+	}
+	void onButton(const event::Button& e) override {
+		if (APP && APP->scene && APP->scene->rack)
+			ParamWidget::onButton(e);
+		else
+			e.consume(this);
+	}
+	void onDoubleClick(const event::DoubleClick& e) override {
+		(void)e;
+	}
+};
 
 struct LcdCell : ParamWidget {
 	int index = 0;
@@ -5487,6 +5563,12 @@ struct LcdCell : ParamWidget {
 		// CV-Map uses when it writes the param.
 		if (index == 3 || index == 4 || (index == 6 && (mods & GLFW_MOD_SHIFT))) {
 			clearPress = index == 6 ? 1 : 0;
+			if (clearPress && APP && APP->scene && APP->scene->rack) {
+				ModuleWidget* panel = getAncestorOfType<ModuleWidget>();
+				ParamWidget* clear = panel ? panel->getParam(XFXSamplerModule::FN_CLEAR) : NULL;
+				if (clear)
+					APP->scene->rack->touchedParam = clear;
+			}
 			int id = index == 3 ? XFXSamplerModule::FN_LOAD : (index == 4 ? XFXSamplerModule::FN_CROP : XFXSamplerModule::FN_CLEAR);
 			if (APP && APP->engine) {
 				ParamQuantity* q = sampler->paramQuantities[id];
@@ -5517,10 +5599,12 @@ struct LcdCell : ParamWidget {
 			return;
 		if (e.action != GLFW_PRESS && e.action != GLFW_RELEASE)
 			return;
-		// Swallow press and release so the module cannot drag, shift-select, or open its menu.
-		// OpaqueWidget would stop a right-click without consuming it, and ModuleWidget then
-		// opens Plugin / Preset / Initialize / Duplicate / Delete.
-		e.consume(this);
+		// Swallow press and release so the module cannot drag or shift-select.
+		// Right-click goes through ParamWidget so the mapped-button menu opens.
+		if (APP && APP->scene && APP->scene->rack)
+			ParamWidget::onButton(e);
+		else
+			e.consume(this);
 		if (e.action == GLFW_PRESS && module)
 			activate(e.button, e.mods);
 		if (e.action == GLFW_RELEASE && e.button == GLFW_MOUSE_BUTTON_LEFT && module) {
@@ -5744,7 +5828,7 @@ struct WaveDisplay : Widget {
 			nvgLineTo(args.vg, x1, box.size.y - 4.f);
 			nvgStroke(args.vg);
 			int slices = module->autoSliceCount(headBuffer);
-			int sliceIndex = (int)(module->params[XFXSamplerModule::PLAY_SLICE].getValue() + module->cvOffset(XFXSamplerModule::PLAY_SLICE, 63.f) + 0.5f);
+			int sliceIndex = module->sliceIndexNow(module->effectiveSliceCount(headBuffer));
 			float marks[63];
 			float hi0 = start;
 			float hi1 = end;
@@ -5794,6 +5878,17 @@ struct WaveDisplay : Widget {
 				0xc6ff5a, 0xff6bd0, 0x5affd0, 0xff6b8a,
 				0xb08cff, 0xffe08a, 0x8affb0, 0xffb08a
 			};
+			int engine = (int)(module->params[XFXSamplerModule::PLAY_ENGINE].getValue() + 0.5f);
+			if (engine == 2 || module->tab == 2) {
+				float pos = module->grainStartNow();
+				float x = left + (right - left) * pos;
+				nvgStrokeColor(args.vg, nvgRGB(0x5a, 0xd0, 0xff));
+				nvgStrokeWidth(args.vg, 1.4f);
+				nvgBeginPath(args.vg);
+				nvgMoveTo(args.vg, x, 10.f);
+				nvgLineTo(args.vg, x, box.size.y - 3.f);
+				nvgStroke(args.vg);
+			}
 			if (frames > 1) {
 				for (int c = 0; c < kSamplerVoices; c++) {
 					float pos = headCh[c];
@@ -6009,6 +6104,13 @@ struct XFXSamplerWidget : ModuleWidget {
 			cell->initParamQuantity();
 			addParam(cell);
 		}
+		ClearButton* clear = new ClearButton();
+		clear->module = module;
+		clear->paramId = XFXSamplerModule::FN_CLEAR;
+		clear->box.pos = Vec(samplerLcdCellX(6), kLcdY);
+		clear->box.size = Vec(0.f, 0.f);
+		clear->initParamQuantity();
+		addParam(clear);
 	}
 
 	void applyTab(int tab) {
@@ -7397,6 +7499,62 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(playCell && playCell->index == 1 && fire(playCell, GLFW_MOUSE_BUTTON_LEFT, 0), "play click is consumed");
 		fails += samplerFail(m->params[XFXSamplerModule::FN_PLAY].getValue() > 0.5f, "play click toggles once through the drag sequence");
 		m->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
+		m->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		m->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		m->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		if (playCell)
+			fire(playCell, GLFW_MOUSE_BUTTON_LEFT, 0);
+		for (int i = 0; i < 40; i++)
+			m->process(pargs);
+		fails += samplerFail(m->playOn == 1, "PLAY button click starts playback");
+		m->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
+		m->process(pargs);
+		m->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		for (int i = 0; i < 20; i++)
+			m->process(pargs);
+		fails += samplerFail(m->playOn == 1, "PLAY param write starts playback");
+		m->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
+		m->process(pargs);
+
+		bool buttonsOk = true;
+		for (ParamWidget* pw : live->getParams()) {
+			if (!pw || pw->paramId < XFXSamplerModule::FN_REC)
+				continue;
+			if (!dynamic_cast<ParamWidget*>(pw) || !pw->getParamQuantity())
+				buttonsOk = false;
+		}
+		fails += samplerFail(buttonsOk && live->getParam(XFXSamplerModule::FN_CLEAR) && live->getParam(XFXSamplerModule::FN_PLAY), "button widgets are ParamWidgets with a ParamQuantity");
+		if (playCell) {
+			widget::EventContext rightCtx;
+			event::Button right;
+			right.context = &rightCtx;
+			right.button = GLFW_MOUSE_BUTTON_RIGHT;
+			right.action = GLFW_PRESS;
+			playCell->onButton(right);
+			fails += samplerFail(right.isConsumed() && m->params[XFXSamplerModule::FN_PLAY].getValue() < 0.5f, "PLAY right-click stays on the ParamWidget path");
+		}
+
+		LcdCell* recCell = NULL;
+		for (ParamWidget* pw : live->getParams()) {
+			LcdCell* cell = dynamic_cast<LcdCell*>(pw);
+			if (cell && cell->index == 0)
+				recCell = cell;
+		}
+		m->afterRecord = 1;
+		m->params[XFXSamplerModule::FN_REC].setValue(0.f);
+		m->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+		m->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(2.f, 0);
+		if (recCell)
+			fire(recCell, GLFW_MOUSE_BUTTON_LEFT, 0);
+		for (int i = 0; i < 64; i++)
+			m->process(pargs);
+		if (recCell)
+			fire(recCell, GLFW_MOUSE_BUTTON_LEFT, 0);
+		m->process(pargs);
+		fails += samplerFail(m->params[XFXSamplerModule::FN_REC].getValue() < 0.5f && m->params[XFXSamplerModule::FN_PLAY].getValue() > 0.5f && m->playOn == 1, "REC stop honors Auto-Play After Record");
+		m->afterRecord = 0;
+		m->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
+		m->process(pargs);
 	}
 	fails += samplerFail(live->getOutputs().size() == 3, "live outputs");
 	for (PortWidget* p : live->getOutputs())
@@ -13974,6 +14132,44 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(n == 3 && bounds[1] > 1000 && bounds[1] < 1600, "changing SLICES returns to pure equal slices");
 		delete copy;
 		delete edit;
+	}
+	{
+		const int counts[] = {4, 7, 9, 16};
+		bool scaled = true;
+		for (int c = 0; c < 4; c++) {
+			XFXSamplerModule* sliceCv = new XFXSamplerModule;
+			sliceCv->params[XFXSamplerModule::SLICE_MODE].setValue(0.f);
+			sliceCv->params[XFXSamplerModule::PLAY_SLICES].setValue((float)counts[c]);
+			sliceCv->params[XFXSamplerModule::PLAY_SLICE].setValue(0.f);
+			sliceCv->params[XFXSamplerModule::CV_ATTEN1].setValue(1.f);
+			sliceCv->cvAssign[0] = XFXSamplerModule::PLAY_SLICE;
+			sliceCv->inputs[XFXSamplerModule::CV1_INPUT].channels = 1;
+			sliceCv->store.setLength(0, 1600);
+			sliceCv->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(5.f, 0);
+			int mid = sliceCv->sliceIndexNow(counts[c]);
+			int expectMid = (int)std::floor(0.5 * (double)counts[c]);
+			if (expectMid >= counts[c])
+				expectMid = counts[c] - 1;
+			sliceCv->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(10.f, 0);
+			int last = sliceCv->sliceIndexNow(counts[c]);
+			sliceCv->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(0.f, 0);
+			int first = sliceCv->sliceIndexNow(counts[c]);
+			if (mid != expectMid || last != counts[c] - 1 || first != 0)
+				scaled = false;
+			delete sliceCv;
+		}
+		fails += samplerFail(scaled, "Play - Slice CV stays on one voltage range as SLICES changes");
+		XFXSamplerModule* grain = new XFXSamplerModule;
+		grain->params[XFXSamplerModule::GRAIN_POSITION].setValue(0.25f);
+		fails += samplerFail(std::fabs(grain->grainStartNow() - 0.25f) < 1e-5f, "Grain START marker tracks the start position");
+		grain->params[XFXSamplerModule::GRAIN_POSITION].setValue(0.8f);
+		fails += samplerFail(std::fabs(grain->grainStartNow() - 0.8f) < 1e-5f, "Grain START marker follows the knob");
+		grain->cvAssign[0] = XFXSamplerModule::GRAIN_POSITION;
+		grain->params[XFXSamplerModule::CV_ATTEN1].setValue(1.f);
+		grain->inputs[XFXSamplerModule::CV1_INPUT].channels = 1;
+		grain->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(1.f, 0);
+		fails += samplerFail(std::fabs(grain->grainStartNow() - 0.9f) < 1e-4f, "Grain START marker includes CV");
+		delete grain;
 	}
 	releaseSamplerWidget(live);
 	delete preview;
