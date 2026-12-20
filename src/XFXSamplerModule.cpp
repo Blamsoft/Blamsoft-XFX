@@ -820,22 +820,22 @@ struct XFXSamplerModule : Module {
 		configSwitch(LOOP_BARS, 0.f, 8.f, 0.f, "Loop - Bars", {"Off (1 bar)", "1 bar", "2 bars", "3 bars", "4 bars", "5 bars", "6 bars", "7 bars", "8 bars"});
 		paramQuantities[LOOP_BARS]->description = "How many bars a quantized recording waits. 0 waits one bar, the same as 1.";
 		configSwitch(LOOP_REC_MODE, 0.f, 2.f, 0.f, "Loop - Record Mode", {"New take", "Punch-in", "Dynamic"});
-		paramQuantities[LOOP_REC_MODE]->description = "New take clears the buffer and records. Punch-in writes into the loop you are hearing. Dynamic records while the input is above the threshold.";
+		paramQuantities[LOOP_REC_MODE]->description = "New take clears the buffer and records.\nPunch-in writes into the loop you are hearing.\nDynamic records while the input is above the threshold.";
 
 		configParam(PLAY_SPEED, -2.f, 2.f, 1.f, "Play - Speed", "x");
 		paramQuantities[PLAY_SPEED]->description = "In OFF, Speed is varispeed: pitch and time change together. In RESAMPLE, Speed sets time only.";
 		configParam(PLAY_PITCH, -24.f, 24.f, 0.f, "Play - Pitch", " semitones");
-		paramQuantities[PLAY_PITCH]->description = "In RESAMPLE and GRANULAR, Pitch and V/Oct change pitch only. Speed sets the timing. One-shot still crosses the region once.";
+		paramQuantities[PLAY_PITCH]->description = "In RESAMPLE and GRANULAR, Pitch and V/Oct change pitch only.\nSpeed sets the timing. One-shot still crosses the region once.";
 		lin(PLAY_START, 0.f, "Play - Start", "%", 0.f, 100.f);
 		lin(PLAY_LENGTH, 1.f, "Play - Length", "%", 0.f, 100.f);
 		lin(PLAY_GLIDE, 0.f, "Play - Glide", "", 0.f, 1.f);
 		configSwitch(PLAY_ENGINE, 0.f, 2.f, 0.f, "Engine", {"OFF", "RESAMPLE", "GRANULAR"});
-		paramQuantities[PLAY_ENGINE]->description = "OFF is varispeed: Speed changes pitch and time together. RESAMPLE changes pitch without changing length, and Speed and tempo-fit set the timing. GRANULAR plays grains.";
+		paramQuantities[PLAY_ENGINE]->description = "OFF is varispeed: Speed changes pitch and time together.\nRESAMPLE changes pitch without changing length, and Speed and tempo-fit set the timing.\nGRANULAR plays grains.";
 		stepped(PLAY_SLICES, 0.f, 63.f, 0.f, "Play - Slices");
 		stepped(PLAY_SLICE, 0.f, 63.f, 0.f, "Play - Slice");
 		stepped(PLAY_DIRECTION, 0.f, 2.f, 0.f, "Play - Direction");
 		configSwitch(PLAY_MODE, 0.f, 3.f, 0.f, "Play - Mode", {"One-shot", "One-shot gated", "Loop", "Loop gated"});
-		paramQuantities[PLAY_MODE]->description = "One-shot plays once and ignores gate low. One-shot gated releases when the gate goes low. Loop keeps cycling until the next trigger, stop, or a mode change. A gate that is already high when Loop starts raises Play. With several gate channels, each voice releases when its gate goes low. Loop gated cycles while the gate is high.";
+		paramQuantities[PLAY_MODE]->description = "One-shot plays once and ignores gate low.\nOne-shot gated releases when the gate goes low.\nLoop keeps cycling until the next trigger, stop, or a mode change.\nA gate that is already high when Loop starts raises Play.\nWith several gate channels, each voice releases when its gate goes low.\nLoop gated cycles while the gate is high.";
 		configParam<SamplerQuantity>(PLAY_ROOT, 0.f, 127.f, 60.f, "Play - Root");
 		((SamplerQuantity*)paramQuantities[PLAY_ROOT])->kind = SamplerQuantity::NOTE;
 		paramQuantities[PLAY_ROOT]->snapEnabled = true;
@@ -856,7 +856,7 @@ struct XFXSamplerModule : Module {
 		lin(GRAIN_SPRAY, 0.1f, "Position spray", "%", 0.f, 50.f);
 		paramQuantities[GRAIN_SPRAY]->description = "Random start offset, up to this many percent of the buffer on either side of the start position.";
 		configParam<SamplerQuantity>(GRAIN_SCAN, -2.f, 2.f, 1.f, "Scan speed", "x");
-		paramQuantities[GRAIN_SCAN]->description = "How fast the playhead moves through the region, on top of Speed. 0 holds it still so a Phasor can scrub. Negative plays backwards. Pitch does not change this rate.";
+		paramQuantities[GRAIN_SCAN]->description = "How fast the playhead moves through the region, on top of Speed.\n0 holds it still so a Phasor can scrub. Negative plays backwards.\nPitch does not change this rate.";
 		lin(GRAIN_SHAPE, 0.f, "Grain window shape", "%", 0.f, 100.f);
 		paramQuantities[GRAIN_SHAPE]->description = "0 percent is a smooth Hann window. 100 percent is a sharp rectangle.";
 		configParam<SamplerQuantity>(GRAIN_DETUNE, 0.f, 1.f, 0.f, "Random detune", "cents");
@@ -870,20 +870,20 @@ struct XFXSamplerModule : Module {
 		configSwitch(FN_REC, 0.f, 1.f, 0.f, "Record", {"Off", "On"});
 		configSwitch(FN_PLAY, 0.f, 1.f, 0.f, "Play", {"Off", "On"});
 		configSwitch(FN_ODUB, 0.f, 1.f, 0.f, "Overdub", {"Off", "On"});
-		paramQuantities[FN_ODUB]->description = "Mixes the input onto the loop you are hearing. Feedback is how much of the existing loop is kept. 100 percent stacks. 0 percent replaces. Record while a loop is playing captures a new take on the other slot instead.";
+		paramQuantities[FN_ODUB]->description = "Mixes the input onto the loop you are hearing.\nFeedback is how much of the existing loop is kept.\n100 percent stacks. 0 percent replaces.\nRecord while a loop is playing captures a new take on the other slot instead.";
 		configSwitch(FN_MULT, 0.f, 1.f, 0.f, "Append", {"Off", "On"});
-		paramQuantities[FN_MULT]->description = "While this is on, each pass appends another copy of the loop mixed with the input. Turn Append off to stop. The audio already added stays. Multiply in the Playback menu repeats the buffer in place.";
+		paramQuantities[FN_MULT]->description = "While this is on, each pass appends another copy of the loop mixed with the input.\nTurn Append off to stop. The audio already added stays.\nMultiply in the Playback menu repeats the buffer in place.";
 		configSwitch(FN_INS, 0.f, 1.f, 0.f, "Insert", {"Off", "On"});
 		configSwitch(FN_REV, 0.f, 1.f, 0.f, "Reverse", {"Off", "On"});
 		// Kept so later param ids do not move. The cell and the behavior are gone.
 		configButton(FN_UNDO, "Undo");
 		paramQuantities[FN_UNDO]->description = "Removed. Buffer edits are in Rack's Edit menu.";
 		configButton(FN_SWAP, "Swap");
-		paramQuantities[FN_SWAP]->description = "Arms a switch to the other slot when the sounding loop wraps. Press SWAP again to cancel. The A and B tabs do the same. The cell stays lit while the switch is waiting.";
+		paramQuantities[FN_SWAP]->description = "Arms a switch to the other slot when the sounding loop wraps.\nPress SWAP again to cancel. The A and B tabs do the same.\nThe cell stays lit while the switch is waiting.";
 		configButton(FN_LOAD, "Load");
-		paramQuantities[FN_LOAD]->description = "Opens a WAV for the slot that is playing. A rising edge from CV-Map or MIDI-Map does the same. The button is momentary.";
+		paramQuantities[FN_LOAD]->description = "Opens a WAV for the slot that is playing.\nA rising edge from CV-Map or MIDI-Map does the same. The button is momentary.";
 		configButton(FN_CROP, "Crop");
-		paramQuantities[FN_CROP]->description = "Crops the playing slot to the start and length region. A rising edge fires once, including when CV-Map holds the button.";
+		paramQuantities[FN_CROP]->description = "Crops the playing slot to the start and length region.\nA rising edge fires once, including when CV-Map holds the button.";
 		configSwitch(MONITOR_PARAM, 0.f, 1.f, 0.f, "Listen", {"Off", "On"});
 		paramQuantities[MONITOR_PARAM]->description = "Passes the input through to the output in all modes.";
 		configButton(FN_CLEAR, "Clear");
@@ -899,11 +899,11 @@ struct XFXSamplerModule : Module {
 		configButton(FN_TAB_GRAIN, "Panel Grain");
 		paramQuantities[FN_TAB_GRAIN]->description = "Shows the Grain knobs. A rising edge selects this panel tab.";
 		configSwitch(SLICE_MODE, 0.f, 1.f, 1.f, "Slice mode", {"Equal", "Transient"});
-		paramQuantities[SLICE_MODE]->description = "Transient is the default. It places slice boundaries on the strongest hits inside the start and length region, and raising Slices adds the next strongest hit. A steady tone with no hits falls back to equal slices. Equal always divides the region evenly.";
+		paramQuantities[SLICE_MODE]->description = "Transient is the default.\nIt places slice boundaries on the strongest hits inside the start and length region,\nand raising Slices adds the next strongest hit.\nA steady tone with no hits falls back to equal slices.\nEqual always divides the region evenly.";
 
 		for (int i = 0; i < kCvCount; i++) {
 			configParam(CV_ATTEN1 + i, -1.f, 1.f, 0.f, string::f("CV %d - Trim", i + 1), "%", 0.f, 100.f, 0.f);
-			paramQuantities[CV_ATTEN1 + i]->description = "Scales a parameter target. Phasor, Velocity, Divide, and Multiply read the 0 to 10 V cable directly, so this knob does not change them.";
+			paramQuantities[CV_ATTEN1 + i]->description = "Scales a parameter target.\nPhasor, Velocity, Divide, and Multiply read the 0 to 10 V cable directly,\nso this knob does not change them.";
 		}
 
 		configInput(IN_L_INPUT, "Left");
@@ -5530,9 +5530,9 @@ struct XFXSamplerEngineSwitch : SvgSwitch {
 };
 
 static const char* kTabTips[] = {
-	"Play tab. Shows the Play knobs of this sampler. The same module, not a separate mode.",
-	"Loop tab. Shows the Loop knobs of this sampler. The same module, not a separate mode.",
-	"Grain tab. Shows the Grain knobs of this sampler. The same module, not a separate mode."
+	"Play tab. Shows the Play knobs of this sampler.\nNot a separate mode.",
+	"Loop tab. Shows the Loop knobs of this sampler.\nNot a separate mode.",
+	"Grain tab. Shows the Grain knobs of this sampler.\nNot a separate mode."
 };
 
 struct SamplerTabButton : ParamWidget {
@@ -6585,9 +6585,10 @@ struct XFXSamplerWidget : ModuleWidget {
 				ratio->addChild(createMenuItem("1/3", "", [=]() { m->requestDivide = 3; }));
 				ratio->addChild(createMenuItem("1/4", "", [=]() { m->requestDivide = 4; }));
 			}));
-			sub->addChild(createMenuItem("Direction forward", "", [=]() { m->params[XFXSamplerModule::PLAY_DIRECTION].setValue(0.f); }));
-			sub->addChild(createMenuItem("Direction reverse", "", [=]() { m->params[XFXSamplerModule::PLAY_DIRECTION].setValue(1.f); }));
-			sub->addChild(createMenuItem("Direction ping-pong", "", [=]() { m->params[XFXSamplerModule::PLAY_DIRECTION].setValue(2.f); }));
+			int direction = (int)(m->params[XFXSamplerModule::PLAY_DIRECTION].getValue() + 0.5f);
+			sub->addChild(createMenuItem("Direction forward", direction == 0 ? "✓" : "", [=]() { m->params[XFXSamplerModule::PLAY_DIRECTION].setValue(0.f); }));
+			sub->addChild(createMenuItem("Direction reverse", direction == 1 ? "✓" : "", [=]() { m->params[XFXSamplerModule::PLAY_DIRECTION].setValue(1.f); }));
+			sub->addChild(createMenuItem("Direction ping-pong", direction == 2 ? "✓" : "", [=]() { m->params[XFXSamplerModule::PLAY_DIRECTION].setValue(2.f); }));
 		}));
 		menu->addChild(createSubmenuItem("Slice mode", m->params[XFXSamplerModule::SLICE_MODE].getValue() > 0.5f ? "Transient" : "Equal", [=](Menu* mode) {
 			mode->addChild(createMenuItem("Equal", m->params[XFXSamplerModule::SLICE_MODE].getValue() < 0.5f ? "✓" : "", [=]() {
@@ -12653,9 +12654,9 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(label(XFXSamplerModule::LOOP_BARS, 0.f) == "Off (1 bar)", "bars 0 reads Off (1 bar)");
 		fails += samplerFail(label(XFXSamplerModule::LOOP_BARS, 1.f) == "1 bar", "bars 1 reads 1 bar");
 		fails += samplerFail(label(XFXSamplerModule::LOOP_BARS, 2.f) == "2 bars", "bars 2 reads 2 bars");
-		fails += samplerFail(std::strstr(kTabTips[0], "not a separate mode") != NULL, "play tab tooltip says it is a view");
-		fails += samplerFail(std::strstr(kTabTips[1], "not a separate mode") != NULL, "loop tab tooltip says it is a view");
-		fails += samplerFail(std::strstr(kTabTips[2], "not a separate mode") != NULL, "grain tab tooltip says it is a view");
+		fails += samplerFail(std::strstr(kTabTips[0], "Not a separate mode") != NULL && std::strstr(kTabTips[0], "The same module") == NULL && std::strchr(kTabTips[0], '\n') != NULL, "play tab tooltip says it is a view");
+		fails += samplerFail(std::strstr(kTabTips[1], "Not a separate mode") != NULL && std::strstr(kTabTips[1], "The same module") == NULL && std::strchr(kTabTips[1], '\n') != NULL, "loop tab tooltip says it is a view");
+		fails += samplerFail(std::strstr(kTabTips[2], "Not a separate mode") != NULL && std::strstr(kTabTips[2], "The same module") == NULL && std::strchr(kTabTips[2], '\n') != NULL, "grain tab tooltip says it is a view");
 		delete names;
 	}
 	{
@@ -13316,11 +13317,14 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(recMode && recMode->labels[2] == "Dynamic", "record mode 2 is Dynamic");
 
 		ui::Menu* rootMenu = new ui::Menu;
+		m->params[XFXSamplerModule::PLAY_DIRECTION].setValue(1.f);
 		live->appendContextMenu(rootMenu);
 		int sliceNudge = 0;
 		int sliceModeTop = 0;
 		int sliceModePlayback = 0;
 		int voctModeTop = 0;
+		int directionChecks = 0;
+		int directionReverse = 0;
 		for (Widget* child : rootMenu->children) {
 			auto* item = dynamic_cast<ui::MenuItem*>(child);
 			if (!item)
@@ -13340,6 +13344,12 @@ int samplerCheckAll(const char* pluginDir) {
 					sliceNudge++;
 				if (mi->text == "Slice mode")
 					sliceModePlayback++;
+				if (mi->text == "Direction forward" || mi->text == "Direction reverse" || mi->text == "Direction ping-pong") {
+					if (mi->rightText == "✓")
+						directionChecks++;
+					if (mi->text == "Direction reverse" && mi->rightText == "✓")
+						directionReverse++;
+				}
 			}
 			delete sub;
 		}
@@ -13347,6 +13357,8 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(sliceNudge == 0, "playback menu leaves Slices and Slice to the front-panel knobs");
 		fails += samplerFail(sliceModeTop == 1 && sliceModePlayback == 0, "Slice mode is on the top-level module menu");
 		fails += samplerFail(voctModeTop == 1, "V/Oct Mode is on the top-level module menu");
+		fails += samplerFail(directionChecks == 1 && directionReverse == 1, "Playback menu checks the active direction");
+		m->params[XFXSamplerModule::PLAY_DIRECTION].setValue(0.f);
 	}
 	{
 		XFXSamplerModule* sw = new XFXSamplerModule;
