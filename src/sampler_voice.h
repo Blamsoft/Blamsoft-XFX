@@ -47,6 +47,7 @@ struct SamplerVoice {
 	double phase;
 	double readPos;
 	int readValid;
+	int srcCh;
 	int zone;
 	float level;
 	double analysis;
@@ -163,6 +164,7 @@ struct SamplerVoice {
 		phase = 0.0;
 		readPos = 0.0;
 		readValid = 0;
+		srcCh = 0;
 		zone = -1;
 		level = 1.f;
 		analysis = 0.0;

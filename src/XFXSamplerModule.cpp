@@ -2709,7 +2709,9 @@ struct XFXSamplerModule : Module {
 		}
 		if (slot < 0)
 			return -1;
+		src.srcCh = from;
 		voices[slot] = src;
+		voices[slot].srcCh = from;
 		voices[slot].envStage = 3;
 		voices[slot].seek = 0;
 		voices[slot].gateWas = 0;
@@ -4526,6 +4528,8 @@ struct XFXSamplerModule : Module {
 			jobR[c] = 0.f;
 		}
 		for (int c = 0; c < voiceLimit; c++) {
+			if (c < numChannels)
+				voices[c].srcCh = c;
 			voices[c].readValid = 0;
 			float volts = 0.f;
 			if (inputs[VOCT_INPUT].isConnected())
@@ -5209,18 +5213,35 @@ struct XFXSamplerModule : Module {
 		else {
 			outputs[OUT_L_OUTPUT].setChannels(outCount);
 			outputs[OUT_R_OUTPUT].setChannels(outCount);
-			outputs[TRIG_OUTPUT].setChannels(outCount);
+			// EOC follows the input cable, not the spare release-tail slots.
+			int eocCount = playMode == kModeLoop ? outCount : numChannels;
+			if (eocCount < 1)
+				eocCount = 1;
+			outputs[TRIG_OUTPUT].setChannels(eocCount);
 			for (int c = 0; c < outCount; c++) {
 				float dryHere = c == 0 ? dryG : 0.f;
-				float chTrig = trigV;
-				if (playMode != kModeLoop) {
-					chTrig = voices[c].endTrig > 0 ? 10.f : 0.f;
-					if (voices[c].endTrig > 0)
-						voices[c].endTrig--;
-				}
 				outputs[OUT_L_OUTPUT].setVoltage(outL[c] * wetG + dryL * dryHere, c);
 				outputs[OUT_R_OUTPUT].setVoltage(outR[c] * wetG + dryR * dryHere, c);
+			}
+			for (int c = 0; c < eocCount; c++) {
+				float chTrig = trigV;
+				if (playMode != kModeLoop) {
+					chTrig = 0.f;
+					for (int v = 0; v < kSamplerVoices; v++) {
+						int src = voices[v].srcCh;
+						if (src < 0 || src >= eocCount)
+							src = 0;
+						if (src == c && voices[v].endTrig > 0)
+							chTrig = 10.f;
+					}
+				}
 				outputs[TRIG_OUTPUT].setVoltage(chTrig, c);
+			}
+			if (playMode != kModeLoop) {
+				for (int v = 0; v < kSamplerVoices; v++) {
+					if (voices[v].endTrig > 0)
+						voices[v].endTrig--;
+				}
 			}
 		}
 	}
@@ -14820,6 +14841,122 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(first > sliceLen / 2 && first < sliceLen + 300, "V/Oct slice mode fires EOC at the end of the triggered slice");
 		delete eoc;
 		delete edit;
+	}
+	{
+		Module::ProcessArgs pargs;
+		pargs.sampleRate = 48000.f;
+		pargs.sampleTime = 1.f / 48000.f;
+		const int frames = 2400;
+		for (int engine = 0; engine < 3; engine++) {
+			for (int mode = 0; mode < 2; mode++) {
+				XFXSamplerModule* shot = new XFXSamplerModule;
+				shot->params[XFXSamplerModule::PLAY_MODE].setValue((float)mode);
+				shot->params[XFXSamplerModule::PLAY_ENGINE].setValue((float)engine);
+				shot->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(1.f);
+				shot->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+				shot->params[XFXSamplerModule::GRAIN_SIZE].setValue(0.2f);
+				shot->params[XFXSamplerModule::GRAIN_DENSITY].setValue(0.5f);
+				shot->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+				shot->store.setLength(0, frames);
+				for (int i = 0; i < frames; i++)
+					shot->store.write(0, i, 0.4f, 0.4f);
+				shot->inputs[XFXSamplerModule::VOCT_INPUT].channels = 1;
+				shot->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+				shot->outputs[XFXSamplerModule::TRIG_OUTPUT].channels = 1;
+				shot->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+				int badChannels = 0;
+				int fired = 0;
+				int other = 0;
+				auto stepGate = [&](float gate, int n) {
+					shot->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(gate, 0);
+					for (int i = 0; i < n; i++) {
+						shot->process(pargs);
+						if (shot->outputs[XFXSamplerModule::TRIG_OUTPUT].getChannels() != 1)
+							badChannels++;
+						if (shot->outputs[XFXSamplerModule::TRIG_OUTPUT].getVoltage(0) > 1.f)
+							fired++;
+						for (int ch = 1; ch < shot->outputs[XFXSamplerModule::TRIG_OUTPUT].getChannels(); ch++) {
+							if (shot->outputs[XFXSamplerModule::TRIG_OUTPUT].getVoltage(ch) > 1.f)
+								other++;
+						}
+					}
+				};
+				stepGate(0.f, 4);
+				stepGate(5.f, 8);
+				stepGate(0.f, 1800);
+				stepGate(5.f, 8);
+				stepGate(0.f, frames + 400);
+				char msg[120];
+				std::snprintf(msg, sizeof msg, "mono EOC stays on channel 0, engine %d mode %d", engine, mode);
+				fails += samplerFail(badChannels == 0 && fired > 0 && other == 0, msg);
+				delete shot;
+			}
+		}
+		XFXSamplerModule* poly = new XFXSamplerModule;
+		poly->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+		poly->params[XFXSamplerModule::PLAY_ENGINE].setValue(0.f);
+		poly->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(1.f);
+		poly->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+		poly->store.setLength(0, frames);
+		for (int i = 0; i < frames; i++)
+			poly->store.write(0, i, 0.4f, 0.4f);
+		poly->inputs[XFXSamplerModule::VOCT_INPUT].channels = 4;
+		poly->inputs[XFXSamplerModule::GATE_INPUT].channels = 4;
+		poly->outputs[XFXSamplerModule::TRIG_OUTPUT].channels = 4;
+		int badPoly = 0;
+		int hit[4] = {0, 0, 0, 0};
+		int leak = 0;
+		auto stepPoly = [&](int highMask, int n) {
+			for (int ch = 0; ch < 4; ch++)
+				poly->inputs[XFXSamplerModule::GATE_INPUT].setVoltage((highMask & (1 << ch)) ? 5.f : 0.f, ch);
+			for (int i = 0; i < n; i++) {
+				poly->process(pargs);
+				int channels = poly->outputs[XFXSamplerModule::TRIG_OUTPUT].getChannels();
+				if (channels != 4)
+					badPoly++;
+				for (int ch = 0; ch < channels && ch < 4; ch++) {
+					if (poly->outputs[XFXSamplerModule::TRIG_OUTPUT].getVoltage(ch) > 1.f)
+						hit[ch]++;
+				}
+				for (int ch = 4; ch < channels; ch++) {
+					if (poly->outputs[XFXSamplerModule::TRIG_OUTPUT].getVoltage(ch) > 1.f)
+						leak++;
+				}
+			}
+		};
+		stepPoly(0, 4);
+		stepPoly(0xf, 8);
+		stepPoly(0, 1600);
+		stepPoly(1 << 2, 8);
+		stepPoly(0, frames + 800);
+		fails += samplerFail(badPoly == 0 && leak == 0, "4-channel EOC stays on 4 channels");
+		fails += samplerFail(hit[0] > 0 && hit[1] > 0 && hit[2] > 0 && hit[3] > 0, "4-channel EOC fires on each originating channel");
+		delete poly;
+
+		XFXSamplerModule* loopEoc = new XFXSamplerModule;
+		loopEoc->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		loopEoc->params[XFXSamplerModule::PLAY_ENGINE].setValue(0.f);
+		loopEoc->params[XFXSamplerModule::SLICE_MODE].setValue(0.f);
+		loopEoc->params[XFXSamplerModule::PLAY_SLICES].setValue(4.f);
+		loopEoc->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		loopEoc->store.setLength(0, frames);
+		for (int i = 0; i < frames; i++)
+			loopEoc->store.write(0, i, 0.3f, 0.3f);
+		loopEoc->inputs[XFXSamplerModule::VOCT_INPUT].channels = 1;
+		loopEoc->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+		loopEoc->outputs[XFXSamplerModule::TRIG_OUTPUT].channels = 1;
+		loopEoc->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		int loopBad = 0;
+		int loopFired = 0;
+		for (int i = 0; i < frames; i++) {
+			loopEoc->process(pargs);
+			if (loopEoc->outputs[XFXSamplerModule::TRIG_OUTPUT].getChannels() != 1)
+				loopBad++;
+			if (loopEoc->outputs[XFXSamplerModule::TRIG_OUTPUT].getVoltage(0) > 1.f)
+				loopFired++;
+		}
+		fails += samplerFail(loopBad == 0 && loopFired > 0, "loop slice EOC stays mono and still fires");
+		delete loopEoc;
 	}
 	releaseSamplerWidget(live);
 	delete preview;
