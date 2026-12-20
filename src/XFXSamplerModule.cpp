@@ -6275,29 +6275,17 @@ struct XFXSamplerWidget : ModuleWidget {
 				ratio->addChild(createMenuItem("1/3", "", [=]() { m->requestDivide = 3; }));
 				ratio->addChild(createMenuItem("1/4", "", [=]() { m->requestDivide = 4; }));
 			}));
-			auto nudge = [=](int id, int delta, int lo, int hi) {
-				int v = (int)(m->params[id].getValue() + 0.5f) + delta;
-				if (v < lo)
-					v = lo;
-				if (v > hi)
-					v = hi;
-				m->params[id].setValue((float)v);
-			};
-			sub->addChild(createMenuItem("Slices -", "", [=]() { nudge(XFXSamplerModule::PLAY_SLICES, -1, 0, 63); }));
-			sub->addChild(createMenuItem("Slices +", "", [=]() { nudge(XFXSamplerModule::PLAY_SLICES, 1, 0, 63); }));
-			sub->addChild(createMenuItem("Slice -", "", [=]() { nudge(XFXSamplerModule::PLAY_SLICE, -1, 0, 63); }));
-			sub->addChild(createMenuItem("Slice +", "", [=]() { nudge(XFXSamplerModule::PLAY_SLICE, 1, 0, 63); }));
-			sub->addChild(createSubmenuItem("Slice mode", m->params[XFXSamplerModule::SLICE_MODE].getValue() > 0.5f ? "Transient" : "Equal", [=](Menu* mode) {
-				mode->addChild(createMenuItem("Equal", m->params[XFXSamplerModule::SLICE_MODE].getValue() < 0.5f ? "✓" : "", [=]() {
-					m->params[XFXSamplerModule::SLICE_MODE].setValue(0.f);
-				}));
-				mode->addChild(createMenuItem("Transient", m->params[XFXSamplerModule::SLICE_MODE].getValue() > 0.5f ? "✓" : "", [=]() {
-					m->params[XFXSamplerModule::SLICE_MODE].setValue(1.f);
-				}));
-			}));
 			sub->addChild(createMenuItem("Direction forward", "", [=]() { m->params[XFXSamplerModule::PLAY_DIRECTION].setValue(0.f); }));
 			sub->addChild(createMenuItem("Direction reverse", "", [=]() { m->params[XFXSamplerModule::PLAY_DIRECTION].setValue(1.f); }));
 			sub->addChild(createMenuItem("Direction ping-pong", "", [=]() { m->params[XFXSamplerModule::PLAY_DIRECTION].setValue(2.f); }));
+		}));
+		menu->addChild(createSubmenuItem("Slice mode", m->params[XFXSamplerModule::SLICE_MODE].getValue() > 0.5f ? "Transient" : "Equal", [=](Menu* mode) {
+			mode->addChild(createMenuItem("Equal", m->params[XFXSamplerModule::SLICE_MODE].getValue() < 0.5f ? "✓" : "", [=]() {
+				m->params[XFXSamplerModule::SLICE_MODE].setValue(0.f);
+			}));
+			mode->addChild(createMenuItem("Transient", m->params[XFXSamplerModule::SLICE_MODE].getValue() > 0.5f ? "✓" : "", [=]() {
+				m->params[XFXSamplerModule::SLICE_MODE].setValue(1.f);
+			}));
 		}));
 		auto fitLengthLabel = [=]() -> std::string {
 			int v = m->fitLength.load();
@@ -13010,37 +12998,32 @@ int samplerCheckAll(const char* pluginDir) {
 
 		ui::Menu* rootMenu = new ui::Menu;
 		live->appendContextMenu(rootMenu);
-		int slicesMinus = 0;
-		int slicesPlus = 0;
-		int sliceMinus = 0;
-		int slicePlus = 0;
-		int slicesAnd = 0;
+		int sliceNudge = 0;
+		int sliceModeTop = 0;
+		int sliceModePlayback = 0;
 		for (Widget* child : rootMenu->children) {
 			auto* item = dynamic_cast<ui::MenuItem*>(child);
-			if (!item || item->text != "Playback")
+			if (!item)
+				continue;
+			if (item->text == "Slice mode")
+				sliceModeTop++;
+			if (item->text != "Playback")
 				continue;
 			ui::Menu* sub = item->createChildMenu();
 			for (Widget* row : sub->children) {
 				auto* mi = dynamic_cast<ui::MenuItem*>(row);
 				if (!mi)
 					continue;
-				if (mi->text == "Slices -")
-					slicesMinus++;
-				if (mi->text == "Slices +")
-					slicesPlus++;
-				if (mi->text == "Slice -")
-					sliceMinus++;
-				if (mi->text == "Slice +")
-					slicePlus++;
-				if (mi->text == "slices - and +" || mi->text == "Slices - and +")
-					slicesAnd++;
+				if (mi->text == "Slices -" || mi->text == "Slices +" || mi->text == "Slice -" || mi->text == "Slice +")
+					sliceNudge++;
+				if (mi->text == "Slice mode")
+					sliceModePlayback++;
 			}
 			delete sub;
 		}
 		delete rootMenu;
-		fails += samplerFail(slicesMinus == 1 && slicesPlus == 1, "playback menu has one Slices - and one Slices +");
-		fails += samplerFail(sliceMinus == 1 && slicePlus == 1, "playback menu has one Slice - and one Slice +");
-		fails += samplerFail(slicesAnd == 0, "playback menu has no duplicate slices - and + row");
+		fails += samplerFail(sliceNudge == 0, "playback menu leaves Slices and Slice to the front-panel knobs");
+		fails += samplerFail(sliceModeTop == 1 && sliceModePlayback == 0, "Slice mode is on the top-level module menu");
 	}
 	{
 		XFXSamplerModule* sw = new XFXSamplerModule;

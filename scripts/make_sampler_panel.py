@@ -100,7 +100,7 @@ AUD_OUT_I, AUD_OUT_II = W - 78.00, W - 38.00
 SWITCH = os.path.join(ROOT, 'res', 'XFXSamplerSwitch0.svg')
 # Header engine slide. Left of the XFX chevrons (x>=120.65) and above the PLAY tab (y=52).
 ENG_LABEL_X, ENG_LABEL_Y = 17.0, 36.0
-ENG_W, ENG_H = 52.0, 13.0
+ENG_W, ENG_H = 31.09, 13.0
 ENG_CX = ENG_LABEL_X + text_width('ENGINE') + 8.0 + ENG_W / 2
 ENG_CY = 32.5
 ENGINE0 = os.path.join(ROOT, 'res', 'XFXSamplerEngine0.svg')
@@ -116,26 +116,23 @@ def embed_group(fn, cx, cy):
     return f'<g transform="translate({x:.2f},{y:.2f})">{body}</g>'
 
 def write_engine_frames():
-    """Horizontal 4-position rocker, the LISTEN switch turned on its side."""
+    """Horizontal 3-position switch. Only the active thumb is drawn."""
     w, h = ENG_W, ENG_H
-    inner_x, inner_y = 1.15, 1.15
-    inner_w, inner_h = w - 2.3, h - 2.3
-    slot = inner_w / 4.0
-    for pos in range(4):
+    # Same stops as the widget: left, center, right. No idle ridges.
+    thumbs = (
+        (1.24, 3.24, 5.24, 7.24, 9.24),
+        (10.97, 12.97, 14.97, 16.97, 18.97),
+        (20.70, 22.70, 24.70, 26.70, 28.70),
+    )
+    for pos, bars in enumerate(thumbs):
         parts = [
             f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">',
             f'<title>XFXSamplerEngine{pos}</title>',
             f'<rect x="0.38" y="0.38" width="{w - 0.76:.2f}" height="{h - 0.76:.2f}" rx="1.5" style="fill: none;stroke: #f4f4e6;stroke-width: 0.75;stroke-miterlimit: 10"/>',
-            f'<rect x="{inner_x}" y="{inner_y}" width="{inner_w:.2f}" height="{inner_h:.2f}" rx="0.6" style="fill: #414042"/>',
+            '<rect x="1.15" y="1.15" width="28.79" height="10.70" rx="0.6" style="fill: #414042"/>',
         ]
-        x0 = inner_x + pos * slot + 1.15
-        bar_w, gap = 1.15, 0.85
-        y0 = inner_y + 0.7
-        bh = inner_h - 1.4
-        x = x0
-        while x + bar_w < inner_x + (pos + 1) * slot - 0.4:
-            parts.append(f'<rect x="{x:.2f}" y="{y0:.2f}" width="{bar_w}" height="{bh:.2f}" style="fill: #a78bfa"/>')
-            x += bar_w + gap
+        for x in bars:
+            parts.append(f'<rect x="{x:.2f}" y="1.85" width="1.15" height="9.30" style="fill: #a78bfa"/>')
         parts.append('</svg>')
         open(os.path.join(ROOT, 'res', f'XFXSamplerEngine{pos}.svg'), 'w').write('\n'.join(parts) + '\n')
 
@@ -146,7 +143,6 @@ def build(tab_idx, artwork=True, lit=('PLAY',)):
          f'<rect width="{W}" height="{H}" style="fill: {BG}"/>', frame(), header_footer()]
     e.append(text(SUB, W / 2, 43.35, font=TER, fill=ACCENT, track=2.6))
     e.append(text('ENGINE', ENG_LABEL_X, ENG_LABEL_Y, anchor='start'))
-    e.append(embed_group(ENGINE0, ENG_CX, ENG_CY))
     for i, t in enumerate(TABS):
         y = DISP_Y + i * (TAB_H + TAB_GAP)
         act = i == tab_idx
