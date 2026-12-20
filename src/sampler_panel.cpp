@@ -880,6 +880,15 @@ static void addScrews(ModuleWidget* w) {
 	w->addChild(createWidget<ScrewSilver>(Vec(w->box.size.x - 2 * RACK_GRID_WIDTH, RACK_GRID_HEIGHT - RACK_GRID_WIDTH)));
 }
 
+static void appendDirectionMenu(Menu* menu, XFXSampleCore* m) {
+	int direction = (int)(m->params[XFXSampleCore::PLAY_DIRECTION].getValue() + 0.5f);
+	menu->addChild(createSubmenuItem("Direction", direction == 1 ? "Reverse" : direction == 2 ? "Ping-pong" : "Forward", [=](Menu* sub) {
+		sub->addChild(createMenuItem("Forward", direction == 0 ? "✓" : "", [=]() { m->params[XFXSampleCore::PLAY_DIRECTION].setValue(0.f); }));
+		sub->addChild(createMenuItem("Reverse", direction == 1 ? "✓" : "", [=]() { m->params[XFXSampleCore::PLAY_DIRECTION].setValue(1.f); }));
+		sub->addChild(createMenuItem("Ping-pong", direction == 2 ? "✓" : "", [=]() { m->params[XFXSampleCore::PLAY_DIRECTION].setValue(2.f); }));
+	}));
+}
+
 static void wavMenu(Menu* menu, XFXSampleCore* m) {
 	auto item = [=](int buffer, bool save) {
 		const char* label = save ? (buffer ? "Save B as WAV..." : "Save A as WAV...") : (buffer ? "Load WAV into B..." : "Load WAV into A...");
@@ -994,6 +1003,7 @@ struct XFXSamplerPanelWidget : ModuleWidget {
 			mode->addChild(createMenuItem("Slice Root: C1 (-3V / MIDI 24)", m->sliceRoot == 3 ? "✓" : "", [=]() { m->sliceRoot = 3; }));
 		}));
 		menu->addChild(createBoolPtrMenuItem("Sum outputs to mono", "", &m->sumMono));
+		appendDirectionMenu(menu, m);
 		wavMenu(menu, m);
 	}
 };
@@ -1076,6 +1086,7 @@ struct XFXLooperWidget : ModuleWidget {
 			m->params[XFXSampleCore::LOOP_REC_MODE].setValue(v);
 		}));
 		menu->addChild(createMenuItem("Clear both slots", "", [=]() { m->requestClear = 2; }));
+		appendDirectionMenu(menu, m);
 		wavMenu(menu, m);
 	}
 };
@@ -1157,6 +1168,7 @@ struct XFXGranularWidget : ModuleWidget {
 			return;
 		menu->addChild(new MenuSeparator);
 		menu->addChild(createBoolPtrMenuItem("Sum outputs to mono", "", &m->sumMono));
+		appendDirectionMenu(menu, m);
 		wavMenu(menu, m);
 	}
 };

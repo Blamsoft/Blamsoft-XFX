@@ -572,22 +572,22 @@ struct XFXSampleCore : Module {
 		configSwitch(LOOP_BARS, 0.f, 8.f, 0.f, "Loop - Bars", {"Off (1 bar)", "1 bar", "2 bars", "3 bars", "4 bars", "5 bars", "6 bars", "7 bars", "8 bars"});
 		paramQuantities[LOOP_BARS]->description = "How many bars a quantized recording waits. 0 waits one bar, the same as 1.";
 		configSwitch(LOOP_REC_MODE, 0.f, 2.f, 0.f, "Loop - Record Mode", {"New take", "Punch-in", "Dynamic"});
-		paramQuantities[LOOP_REC_MODE]->description = "New take clears the buffer and records. Punch-in writes into the loop you are hearing. Dynamic records while the input is above the threshold.";
+		paramQuantities[LOOP_REC_MODE]->description = "New take clears the buffer and records.\nPunch-in writes into the loop you are hearing.\nDynamic records while the input is above the threshold.";
 
 		configParam(PLAY_SPEED, -2.f, 2.f, 1.f, "Play - Speed", "x");
 		paramQuantities[PLAY_SPEED]->description = "In OFF, Speed is varispeed: pitch and time change together. In RESAMPLE, Speed sets time only.";
 		configParam(PLAY_PITCH, -24.f, 24.f, 0.f, "Play - Pitch", " semitones");
-		paramQuantities[PLAY_PITCH]->description = "In RESAMPLE and GRANULAR, Pitch and V/Oct change pitch only. Speed sets the timing. One-shot still crosses the region once.";
+		paramQuantities[PLAY_PITCH]->description = "In RESAMPLE and GRANULAR, Pitch and V/Oct change pitch only.\nSpeed sets the timing. One-shot still crosses the region once.";
 		lin(PLAY_START, 0.f, "Play - Start", "%", 0.f, 100.f);
 		lin(PLAY_LENGTH, 1.f, "Play - Length", "%", 0.f, 100.f);
 		lin(PLAY_GLIDE, 0.f, "Play - Glide", "", 0.f, 1.f);
 		configSwitch(PLAY_ENGINE, 0.f, 2.f, 0.f, "Engine", {"OFF", "RESAMPLE", "GRANULAR"});
-		paramQuantities[PLAY_ENGINE]->description = "OFF is varispeed: Speed changes pitch and time together. RESAMPLE changes pitch without changing length, and Speed and tempo-fit set the timing. GRANULAR plays grains.";
+		paramQuantities[PLAY_ENGINE]->description = "OFF is varispeed: Speed changes pitch and time together.\nRESAMPLE changes pitch without changing length, and Speed and tempo-fit set the timing.\nGRANULAR plays grains.";
 		stepped(PLAY_SLICES, 0.f, 63.f, 0.f, "Play - Slices");
 		stepped(PLAY_SLICE, 0.f, 63.f, 0.f, "Play - Slice");
 		stepped(PLAY_DIRECTION, 0.f, 2.f, 0.f, "Play - Direction");
 		configSwitch(PLAY_MODE, 0.f, 3.f, 0.f, "Play - Mode", {"One-shot", "One-shot gated", "Loop", "Loop gated"});
-		paramQuantities[PLAY_MODE]->description = "One-shot plays once and ignores gate low. One-shot gated releases when the gate goes low. Loop keeps cycling until the next trigger, stop, or a mode change. A gate that is already high when Loop starts raises Play. With several gate channels, each voice releases when its gate goes low. Loop gated cycles while the gate is high.";
+		paramQuantities[PLAY_MODE]->description = "One-shot plays once and ignores gate low.\nOne-shot gated releases when the gate goes low.\nLoop keeps cycling until the next trigger, stop, or a mode change.\nA gate that is already high when Loop starts raises Play.\nWith several gate channels, each voice releases when its gate goes low.\nLoop gated cycles while the gate is high.";
 		configParam<SamplerQuantity>(PLAY_ROOT, 0.f, 127.f, 60.f, "Play - Root");
 		((SamplerQuantity*)paramQuantities[PLAY_ROOT])->kind = SamplerQuantity::NOTE;
 		paramQuantities[PLAY_ROOT]->snapEnabled = true;
@@ -608,7 +608,7 @@ struct XFXSampleCore : Module {
 		lin(GRAIN_SPRAY, 0.1f, "Position spray", "%", 0.f, 50.f);
 		paramQuantities[GRAIN_SPRAY]->description = "Random start offset, up to this many percent of the buffer on either side of the start position.";
 		configParam<SamplerQuantity>(GRAIN_SCAN, -2.f, 2.f, 1.f, "Scan speed", "x");
-		paramQuantities[GRAIN_SCAN]->description = "How fast the playhead moves through the region, on top of Speed. 0 holds it still so a Phasor can scrub. Negative plays backwards. Pitch does not change this rate.";
+		paramQuantities[GRAIN_SCAN]->description = "How fast the playhead moves through the region, on top of Speed.\n0 holds it still so a Phasor can scrub. Negative plays backwards.\nPitch does not change this rate.";
 		lin(GRAIN_SHAPE, 0.f, "Grain window shape", "%", 0.f, 100.f);
 		paramQuantities[GRAIN_SHAPE]->description = "0 percent is a smooth Hann window. 100 percent is a sharp rectangle.";
 		configParam<SamplerQuantity>(GRAIN_DETUNE, 0.f, 1.f, 0.f, "Random detune", "cents");
@@ -622,20 +622,20 @@ struct XFXSampleCore : Module {
 		configSwitch(FN_REC, 0.f, 1.f, 0.f, "Record", {"Off", "On"});
 		configSwitch(FN_PLAY, 0.f, 1.f, 0.f, "Play", {"Off", "On"});
 		configSwitch(FN_ODUB, 0.f, 1.f, 0.f, "Overdub", {"Off", "On"});
-		paramQuantities[FN_ODUB]->description = "Mixes the input onto the loop you are hearing. Feedback is how much of the existing loop is kept. 100 percent stacks. 0 percent replaces. Record while a loop is playing captures a new take on the other slot instead.";
+		paramQuantities[FN_ODUB]->description = "Mixes the input onto the loop you are hearing.\nFeedback is how much of the existing loop is kept.\n100 percent stacks. 0 percent replaces.\nRecord while a loop is playing captures a new take on the other slot instead.";
 		configSwitch(FN_MULT, 0.f, 1.f, 0.f, "Append", {"Off", "On"});
-		paramQuantities[FN_MULT]->description = "While this is on, each pass appends another copy of the loop mixed with the input. Turn Append off to stop. The audio already added stays. Multiply in the Playback menu repeats the buffer in place.";
+		paramQuantities[FN_MULT]->description = "While this is on, each pass appends another copy of the loop mixed with the input.\nTurn Append off to stop. The audio already added stays.\nMultiply in the Playback menu repeats the buffer in place.";
 		configSwitch(FN_INS, 0.f, 1.f, 0.f, "Insert", {"Off", "On"});
 		configSwitch(FN_REV, 0.f, 1.f, 0.f, "Reverse", {"Off", "On"});
 		// Kept so later param ids do not move. The cell and the behavior are gone.
 		configButton(FN_UNDO, "Undo");
 		paramQuantities[FN_UNDO]->description = "Removed. Buffer edits are in Rack's Edit menu.";
 		configButton(FN_SWAP, "Swap");
-		paramQuantities[FN_SWAP]->description = "Arms a switch to the other slot when the sounding loop wraps. Press SWAP again to cancel. The A and B tabs do the same. The cell stays lit while the switch is waiting.";
+		paramQuantities[FN_SWAP]->description = "Arms a switch to the other slot when the sounding loop wraps.\nPress SWAP again to cancel. The A and B tabs do the same.\nThe cell stays lit while the switch is waiting.";
 		configButton(FN_LOAD, "Load");
-		paramQuantities[FN_LOAD]->description = "Opens a WAV for the slot that is playing. A rising edge from CV-Map or MIDI-Map does the same. The button is momentary.";
+		paramQuantities[FN_LOAD]->description = "Opens a WAV for the slot that is playing.\nA rising edge from CV-Map or MIDI-Map does the same. The button is momentary.";
 		configButton(FN_CROP, "Crop");
-		paramQuantities[FN_CROP]->description = "Crops the playing slot to the start and length region. A rising edge fires once, including when CV-Map holds the button.";
+		paramQuantities[FN_CROP]->description = "Crops the playing slot to the start and length region.\nA rising edge fires once, including when CV-Map holds the button.";
 		configSwitch(MONITOR_PARAM, 0.f, 1.f, 0.f, "Listen", {"Off", "On"});
 		lin(LEVEL_A, 1.f, "Level A", "%", 0.f, 100.f);
 		lin(LEVEL_B, 1.f, "Level B", "%", 0.f, 100.f);
@@ -652,12 +652,12 @@ struct XFXSampleCore : Module {
 		configSwitch(FN_SYNC, 0.f, 1.f, 0.f, "Sync", {"Off", "On"});
 		configSwitch(GRAIN_WINDOW, 0.f, 3.f, 0.f, "Window", {"Hann", "Gauss", "Tri", "Rect"});
 		configSwitch(SLICE_MODE, 0.f, 1.f, 1.f, "Slice mode", {"Equal", "Transient"});
-		paramQuantities[SLICE_MODE]->description = "Transient is the default. It places slice boundaries on the strongest hits inside the start and length region, and raising Slices adds the next strongest hit. A steady tone with no hits falls back to equal slices. Equal always divides the region evenly.";
+		paramQuantities[SLICE_MODE]->description = "Transient is the default.\nIt places slice boundaries on the strongest hits inside the start and length region,\nand raising Slices adds the next strongest hit.\nA steady tone with no hits falls back to equal slices.\nEqual always divides the region evenly.";
 		paramQuantities[MONITOR_PARAM]->description = "Passes the input through to the output in all modes.";
 
 		for (int i = 0; i < kCvCount; i++) {
 			configParam(CV_ATTEN1 + i, -1.f, 1.f, 0.f, string::f("CV %d - Trim", i + 1), "%", 0.f, 100.f, 0.f);
-			paramQuantities[CV_ATTEN1 + i]->description = "Scales a parameter target. Phasor, Velocity, Divide, and Multiply read the 0 to 10 V cable directly, so this knob does not change them.";
+			paramQuantities[CV_ATTEN1 + i]->description = "Scales a parameter target.\nPhasor, Velocity, Divide, and Multiply read the 0 to 10 V cable directly,\nso this knob does not change them.";
 		}
 
 		configInput(IN_L_INPUT, "Left");

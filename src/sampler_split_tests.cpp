@@ -1,6 +1,7 @@
 #include "sampler_panel.h"
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 #ifdef SAMPLER_SELF_TEST
@@ -75,6 +76,14 @@ int samplerCheckAll(const char* pluginDir) {
 	splitFail(modelXFXSampler && modelXFXSampler->slug == "Sampler", "sampler slug");
 	splitFail(modelXFXLooper && modelXFXLooper->slug == "Looper", "looper slug");
 	splitFail(modelXFXGranular && modelXFXGranular->slug == "Granular", "granular slug");
+	{
+		XFXSamplerPanelModule* tips = new XFXSamplerPanelModule;
+		const char* modeTip = tips->paramQuantities[XFXSampleCore::PLAY_MODE]->description.c_str();
+		const char* sliceTip = tips->paramQuantities[XFXSampleCore::SLICE_MODE]->description.c_str();
+		splitFail(std::strchr(modeTip, '\n') != NULL, "play mode tooltip wraps");
+		splitFail(std::strchr(sliceTip, '\n') != NULL, "slice mode tooltip wraps");
+		delete tips;
+	}
 
 	// Sampler: record, slice CV, 16-voice poly, JSON.
 	{
