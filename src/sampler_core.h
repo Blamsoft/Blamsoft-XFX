@@ -2617,7 +2617,9 @@ struct XFXSampleCore : Module {
 		}
 		if (slot < 0)
 			return -1;
+		src.srcCh = from;
 		voices[slot] = src;
+		voices[slot].srcCh = from;
 		voices[slot].envStage = 3;
 		voices[slot].seek = 0;
 		voices[slot].gateWas = 0;
@@ -4382,6 +4384,8 @@ struct XFXSampleCore : Module {
 			jobR[c] = 0.f;
 		}
 		for (int c = 0; c < voiceLimit; c++) {
+			if (c < numChannels)
+				voices[c].srcCh = c;
 			voices[c].readValid = 0;
 			float volts = 0.f;
 			if (inputs[VOCT_INPUT].isConnected())
@@ -5114,18 +5118,35 @@ struct XFXSampleCore : Module {
 		else {
 			outputs[OUT_L_OUTPUT].setChannels(outCount);
 			outputs[OUT_R_OUTPUT].setChannels(outCount);
-			outputs[TRIG_OUTPUT].setChannels(outCount);
+			// EOC follows the input cable, not the spare release-tail slots.
+			int eocCount = playMode == kModeLoop ? outCount : numChannels;
+			if (eocCount < 1)
+				eocCount = 1;
+			outputs[TRIG_OUTPUT].setChannels(eocCount);
 			for (int c = 0; c < outCount; c++) {
 				float dryHere = c == 0 ? dryG : 0.f;
-				float chTrig = trigV;
-				if (playMode != kModeLoop) {
-					chTrig = voices[c].endTrig > 0 ? 10.f : 0.f;
-					if (voices[c].endTrig > 0)
-						voices[c].endTrig--;
-				}
 				outputs[OUT_L_OUTPUT].setVoltage(outL[c] * wetG + dryL * dryHere, c);
 				outputs[OUT_R_OUTPUT].setVoltage(outR[c] * wetG + dryR * dryHere, c);
+			}
+			for (int c = 0; c < eocCount; c++) {
+				float chTrig = trigV;
+				if (playMode != kModeLoop) {
+					chTrig = 0.f;
+					for (int v = 0; v < kSamplerVoices; v++) {
+						int src = voices[v].srcCh;
+						if (src < 0 || src >= eocCount)
+							src = 0;
+						if (src == c && voices[v].endTrig > 0)
+							chTrig = 10.f;
+					}
+				}
 				outputs[TRIG_OUTPUT].setVoltage(chTrig, c);
+			}
+			if (playMode != kModeLoop) {
+				for (int v = 0; v < kSamplerVoices; v++) {
+					if (voices[v].endTrig > 0)
+						voices[v].endTrig--;
+				}
 			}
 		}
 	}
