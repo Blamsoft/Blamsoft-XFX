@@ -1603,7 +1603,7 @@ struct XFXSamplerModule : Module {
 
 	// bounds[0..n] are slice edges in buffer frames. Equal mode splits the
 	// window evenly. Transient mode uses the strongest stored onsets inside it.
-	int sliceBounds(int buffer, int origin, int win, int sliceCount, int* bounds, int cap) {
+	int sliceBounds(int buffer, int origin, int win, int sliceCount, int* bounds, int cap, bool edits = true) {
 		if (!bounds || cap < 2)
 			return 0;
 		if (sliceCount < 1)
@@ -1627,6 +1627,8 @@ struct XFXSamplerModule : Module {
 				sliceLen = 2;
 			for (int i = 0; i <= sliceCount && i < cap; i++)
 				bounds[i] = origin + i * sliceLen;
+			if (!edits)
+				return sliceCount;
 			return applySliceEdits(buffer, origin, win, bounds, sliceCount, cap);
 		}
 		int picked[63];
@@ -1661,12 +1663,85 @@ struct XFXSamplerModule : Module {
 				bounds[i] = origin + i * sliceLen;
 			if (sliceCount < cap)
 				bounds[sliceCount] = origin + win;
+			if (!edits)
+				return sliceCount;
 			return applySliceEdits(buffer, origin, win, bounds, sliceCount, cap);
 		}
 		for (int i = 0; i < n && i + 2 < cap; i++)
 			bounds[i + 1] = picked[i];
 		bounds[n + 1] = origin + win;
+		if (!edits)
+			return n + 1;
 		return applySliceEdits(buffer, origin, win, bounds, n + 1, cap);
+	}
+
+	int sliceRegion(int buffer, int& origin, int& win) {
+		int len = store.length(buffer);
+		origin = 0;
+		win = len;
+		if (len < 2)
+			return len;
+		float start = 0.f;
+		float end = 1.f;
+		regionNorms(start, end);
+		origin = (int)std::floor((double)start * (double)len + 0.5);
+		int endFrame = (int)std::floor((double)end * (double)len + 0.5);
+		win = endFrame - origin;
+		if (win < 2) {
+			origin = 0;
+			win = len;
+		}
+		return len;
+	}
+
+	int currentSliceBounds(int buffer, int* bounds, int cap) {
+		int origin = 0;
+		int win = 0;
+		int len = sliceRegion(buffer, origin, win);
+		if (len < 2)
+			return 0;
+		return sliceBounds(buffer, origin, win, autoSliceCount(buffer), bounds, cap, true);
+	}
+
+	// Store the visible internal boundaries as custom slices. SLICES stays put.
+	void publishCustomBounds(int buffer, const int* bounds, int n) {
+		if (buffer < 0 || buffer > 1 || !bounds || n < 2)
+			return;
+		int origin = 0;
+		int win = 0;
+		sliceRegion(buffer, origin, win);
+		int autoBounds[65];
+		int autoN = sliceBounds(buffer, origin, win, autoSliceCount(buffer), autoBounds, 65, false);
+		int rem[63];
+		int remN = 0;
+		for (int i = 1; i < autoN && remN < 63; i++)
+			rem[remN++] = autoBounds[i];
+		int add[63];
+		int addN = 0;
+		for (int i = 1; i < n && addN < 63; i++)
+			add[addN++] = bounds[i];
+		if (!hasSliceEdits(buffer))
+			sliceBase[buffer] = autoSliceCount(buffer);
+		publishSliceEdit(buffer, add, addN, rem, remN);
+	}
+
+	bool moveSliceMarker(int buffer, int marker, int frame) {
+		int bounds[65];
+		int n = currentSliceBounds(buffer, bounds, 65);
+		if (marker < 1 || marker >= n)
+			return false;
+		int gap = 8;
+		int lo = bounds[marker - 1] + gap;
+		int hi = bounds[marker + 1] - gap;
+		if (hi < lo)
+			return false;
+		if (frame < lo)
+			frame = lo;
+		if (frame > hi)
+			frame = hi;
+		bounds[marker] = frame;
+		publishCustomBounds(buffer, bounds, n);
+		return true;
 	}
 
 	bool hasSliceEdits(int buffer) {
@@ -5696,7 +5771,124 @@ struct WaveDisplay : Widget {
 	int waveFrames = 0;
 	float wavePeak = 0.f;
 	float waveCol[129];
+	int hoverMarker = -1;
+	int dragMarker = -1;
+	float dragX = 0.f;
+	GLFWcursor* resizeCursor = NULL;
+	~WaveDisplay() {
+		if (resizeCursor)
+			glfwDestroyCursor(resizeCursor);
+	}
+	int markerAt(float x) {
+		if (!module)
+			return -1;
+		int bounds[65];
+		int n = module->currentSliceBounds(module->store.active, bounds, 65);
+		int frames = module->store.length(module->store.active);
+		if (n < 2 || frames < 2)
+			return -1;
+		float left = 4.f;
+		float right = box.size.x - 4.f;
+		int best = -1;
+		float bestD = 6.f;
+		for (int i = 1; i < n; i++) {
+			float mx = left + (right - left) * ((float)bounds[i] / (float)frames);
+			float d = std::fabs(x - mx);
+			if (d <= bestD) {
+				bestD = d;
+				best = i;
+			}
+		}
+		return best;
+	}
+	GLFWwindow* glfwWin() {
+		if (APP && APP->window && APP->window->win)
+			return APP->window->win;
+		return glfwGetCurrentContext();
+	}
+	void setResizeCursor(bool on) {
+		GLFWwindow* win = glfwWin();
+		if (!win)
+			return;
+		if (on) {
+			if (!resizeCursor)
+				resizeCursor = glfwCreateStandardCursor(GLFW_HRESIZE_CURSOR);
+			glfwSetCursor(win, resizeCursor);
+		}
+		else {
+			glfwSetCursor(win, NULL);
+		}
+	}
+	int frameAt(float x) {
+		int frames = module ? module->store.length(module->store.active) : 0;
+		float left = 4.f;
+		float right = box.size.x - 4.f;
+		float norm = (right > left) ? (x - left) / (right - left) : 0.f;
+		if (norm < 0.f)
+			norm = 0.f;
+		if (norm > 1.f)
+			norm = 1.f;
+		return (int)std::floor((double)norm * (double)frames + 0.5);
+	}
+	void onHover(const event::Hover& e) override {
+		hoverMarker = markerAt(e.pos.x);
+		setResizeCursor(hoverMarker > 0);
+		Widget::onHover(e);
+	}
+	void onLeave(const event::Leave& e) override {
+		hoverMarker = -1;
+		dragMarker = -1;
+		setResizeCursor(false);
+		Widget::onLeave(e);
+	}
+	void endSliceDrag() {
+		dragMarker = -1;
+		setResizeCursor(hoverMarker > 0);
+	}
+	void step() override {
+		Widget::step();
+		GLFWwindow* win = glfwWin();
+		if (dragMarker > 0 && win && glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_LEFT) == GLFW_RELEASE)
+			endSliceDrag();
+		if (dragMarker < 1 && hoverMarker > 0 && APP && APP->scene) {
+			math::Vec origin = getAbsoluteOffset(math::Vec(0.f, 0.f));
+			math::Vec mouse = APP->scene->getMousePos();
+			if (mouse.x < origin.x || mouse.y < origin.y || mouse.x > origin.x + box.size.x || mouse.y > origin.y + box.size.y) {
+				hoverMarker = -1;
+				setResizeCursor(false);
+			}
+		}
+	}
+	void onDragMove(const event::DragMove& e) override {
+		if (dragMarker < 1 || !module)
+			return;
+		float zoom = getAbsoluteZoom();
+		if (zoom < 1e-6f)
+			zoom = 1.f;
+		dragX += e.mouseDelta.x / zoom;
+		module->moveSliceMarker(module->store.active, dragMarker, frameAt(dragX));
+	}
+	void onDragEnd(const event::DragEnd& e) override {
+		(void)e;
+		endSliceDrag();
+	}
 	void onButton(const event::Button& e) override {
+		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_RELEASE && dragMarker > 0) {
+			endSliceDrag();
+			e.consume(this);
+			return;
+		}
+		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS && module) {
+			int hit = markerAt(e.pos.x);
+			if (hit > 0) {
+				dragMarker = hit;
+				hoverMarker = hit;
+				dragX = e.pos.x;
+				setResizeCursor(true);
+				e.consume(this);
+				return;
+			}
+		}
 		if (e.button != GLFW_MOUSE_BUTTON_RIGHT || e.action != GLFW_PRESS || !module) {
 			Widget::onButton(e);
 			return;
@@ -5870,6 +6062,16 @@ struct WaveDisplay : Widget {
 					nvgLineTo(args.vg, x, box.size.y - 4.f);
 				}
 				nvgStroke(args.vg);
+				int lit = dragMarker > 0 ? dragMarker : hoverMarker;
+				if (lit > 0 && lit <= markN) {
+					float x = left + (right - left) * marks[lit - 1];
+					nvgStrokeColor(args.vg, nvgRGB(0xff, 0xff, 0xff));
+					nvgStrokeWidth(args.vg, 2.f);
+					nvgBeginPath(args.vg);
+					nvgMoveTo(args.vg, x, 12.f);
+					nvgLineTo(args.vg, x, box.size.y - 4.f);
+					nvgStroke(args.vg);
+				}
 			}
 			// Channel 1 keeps the original cream playhead. The rest are distinct.
 			static const unsigned kHeadRgb[kSamplerVoices] = {
@@ -14153,6 +14355,44 @@ int samplerCheckAll(const char* pluginDir) {
 		grain->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(1.f, 0);
 		fails += samplerFail(std::fabs(grain->grainStartNow() - 0.9f) < 1e-4f, "Grain START marker includes CV");
 		delete grain;
+	}
+	{
+		XFXSamplerModule* drag = new XFXSamplerModule;
+		drag->params[XFXSamplerModule::SLICE_MODE].setValue(0.f);
+		drag->params[XFXSamplerModule::PLAY_SLICES].setValue(4.f);
+		drag->store.setLength(0, 4000);
+		int bounds[65];
+		int n = drag->currentSliceBounds(0, bounds, 65);
+		fails += samplerFail(n == 4 && bounds[1] == 1000, "four equal slices start at the quarter boundaries");
+		fails += samplerFail(!drag->hasSliceEdits(0), "equal slices start with no custom edits");
+		fails += samplerFail(drag->moveSliceMarker(0, 1, 1400), "dragging a slice marker moves it");
+		fails += samplerFail(drag->hasSliceEdits(0), "dragging an auto slice promotes it to a custom slice");
+		fails += samplerFail((int)(drag->params[XFXSamplerModule::PLAY_SLICES].getValue() + 0.5f) == 4, "dragging a slice leaves SLICES unchanged");
+		n = drag->currentSliceBounds(0, bounds, 65);
+		fails += samplerFail(n == 4 && bounds[1] == 1400 && bounds[2] == 2000, "the dragged boundary lands on the requested frame");
+		drag->moveSliceMarker(0, 1, 3900);
+		n = drag->currentSliceBounds(0, bounds, 65);
+		fails += samplerFail(bounds[1] < bounds[2] && bounds[1] <= bounds[2] - 8, "a dragged marker cannot cross the next slice");
+		drag->moveSliceMarker(0, 1, 0);
+		n = drag->currentSliceBounds(0, bounds, 65);
+		fails += samplerFail(bounds[1] >= bounds[0] + 8, "a dragged marker stays inside the start of the region");
+		json_t* saved = drag->dataToJson();
+		XFXSamplerModule* copy = new XFXSamplerModule;
+		copy->dataFromJson(saved);
+		json_decref(saved);
+		copy->store.setLength(0, 4000);
+		copy->params[XFXSamplerModule::SLICE_MODE].setValue(0.f);
+		int copied[65];
+		int cn = copy->currentSliceBounds(0, copied, 65);
+		fails += samplerFail(copy->hasSliceEdits(0) && cn == n && copied[1] == bounds[1], "dragged slice positions survive JSON");
+		drag->process(pargs);
+		drag->params[XFXSamplerModule::PLAY_SLICES].setValue(3.f);
+		drag->process(pargs);
+		fails += samplerFail(!drag->hasSliceEdits(0), "changing SLICES clears dragged custom slices");
+		n = drag->currentSliceBounds(0, bounds, 65);
+		fails += samplerFail(n == 3 && bounds[1] > 1200 && bounds[1] < 1500, "changing SLICES returns dragged slices to equal divisions");
+		delete copy;
+		delete drag;
 	}
 	releaseSamplerWidget(live);
 	delete preview;
