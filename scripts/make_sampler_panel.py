@@ -59,7 +59,7 @@ def frame():
 
 TABS = ['PLAY', 'LOOP', 'GRAIN']
 KNOBS = {
-    'LOOP':  [['INPUT', 'FEEDBACK', 'FADE', 'THRESHOLD', 'MIX'], ['QUANTIZE', 'BARS', 'REC MODE']],
+    'LOOP':  [['INPUT', 'FEEDBACK', 'FADE', 'THRESHOLD', 'MIX'], ['QUANTIZE', 'BARS', 'REC MODE', 'SLICES', 'SLICE']],
     'PLAY':  [['MODE', 'START', 'LENGTH', 'ROOT', 'PITCH'], ['ATTACK', 'RELEASE', 'SPEED', 'GLIDE']],
     'GRAIN': [['DENSITY', 'POSITION', 'SPRAY', 'SCAN'], ['SIZE', 'SHAPE', 'DETUNE', 'SPREAD', 'BLUR']],
 }

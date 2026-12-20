@@ -307,6 +307,20 @@ int samplerCheckAll(const char* pluginDir) {
 		splitFail(n == 3, "four slices draw three boundaries");
 		splitFail(std::fabs(hi0 - 0.5f) < 1e-5f && std::fabs(hi1 - 0.75f) < 1e-5f, "selected slice highlight covers slice 2");
 	}
+	{
+		XFXSamplerPanelModule* sliced = new XFXSamplerPanelModule;
+		fillTone(sliced, 0, 4000, 220.f);
+		sliced->params[XFXSampleCore::SLICE_MODE].setValue(0.f);
+		sliced->params[XFXSampleCore::PLAY_SLICES].setValue(4.f);
+		int bounds[65];
+		int n = sliced->sliceBounds(0, 0, 4000, 4, bounds, 65);
+		splitFail(n == 4, "equal mode splits the region into four slices");
+		splitFail(bounds[1] == 1000 && bounds[2] == 2000 && bounds[3] == 3000, "equal slice edges land on quarter frames");
+		sliced->addSliceAt(0, 500);
+		n = sliced->sliceBounds(0, 0, 4000, sliced->autoSliceCount(0), bounds, 65);
+		splitFail(n == 5, "a manual slice adds one boundary");
+		delete sliced;
+	}
 
 	if (!gSplitFails)
 		std::printf("sampler, looper, and granular checks ok\n");

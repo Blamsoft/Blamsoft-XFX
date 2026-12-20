@@ -375,6 +375,48 @@ static void drawWave(NVGcontext* vg, XFXSampleCore* core, int buffer, float x, f
 
 struct SamplerDisplay : Widget {
 	XFXSampleCore* core = NULL;
+	void onButton(const event::Button& e) override {
+		if (e.button != GLFW_MOUSE_BUTTON_RIGHT || e.action != GLFW_PRESS || !core) {
+			Widget::onButton(e);
+			return;
+		}
+		e.consume(this);
+		if (!(APP && APP->scene && APP->scene->rack))
+			return;
+		int frames = core->store.length(core->store.active);
+		if (frames < 2)
+			return;
+		float left = 4.f;
+		float right = box.size.x - 4.f;
+		float norm = (e.pos.x - left) / (right - left);
+		if (norm < 0.f)
+			norm = 0.f;
+		if (norm > 1.f)
+			norm = 1.f;
+		int frame = (int)std::floor((double)norm * (double)frames + 0.5);
+		float start = 0.f;
+		float end = 1.f;
+		core->regionNorms(start, end);
+		int origin = (int)std::floor((double)start * (double)frames + 0.5);
+		int endFrame = (int)std::floor((double)end * (double)frames + 0.5);
+		int win = endFrame - origin;
+		int slices = core->autoSliceCount(core->store.active);
+		int bounds[65];
+		int n = core->sliceBounds(core->store.active, origin, win, slices, bounds, 65);
+		bool canRemove = n > 1;
+		bool canReset = core->hasSliceEdits(core->store.active);
+		XFXSampleCore* sampler = core;
+		ui::Menu* menu = createMenu();
+		menu->addChild(createMenuItem("Add slice here", "", [=]() {
+			sampler->addSliceAt(sampler->store.active, frame);
+		}));
+		menu->addChild(createMenuItem("Remove nearest slice", "", [=]() {
+			sampler->removeNearestSlice(sampler->store.active, frame, origin, win, slices);
+		}, !canRemove));
+		menu->addChild(createMenuItem("Reset custom slices", "", [=]() {
+			sampler->clearSliceEdits(sampler->store.active);
+		}, !canReset));
+	}
 	void draw(const DrawArgs& args) override {
 		drawWave(args.vg, core, core ? core->store.active : 0, 4.f, 12.f, box.size.x - 8.f, box.size.y - 16.f, false);
 		if (!core)
@@ -394,13 +436,22 @@ struct SamplerDisplay : Widget {
 		nvgMoveTo(args.vg, left + (right - left) * end, 12.f);
 		nvgLineTo(args.vg, left + (right - left) * end, box.size.y - 3.f);
 		nvgStroke(args.vg);
-		int slices = (int)(core->params[XFXSampleCore::PLAY_SLICES].getValue() + 0.5f);
+		int slices = core->autoSliceCount(core->store.active);
 		int slice = (int)(core->params[XFXSampleCore::PLAY_SLICE].getValue() + core->cvOffset(XFXSampleCore::PLAY_SLICE, 63.f) + 0.5f);
 		if (slice < 0)
 			slice = 0;
+		int bounds[65];
+		int boundN = 0;
+		if (frames > 1 && (slices > 1 || core->hasSliceEdits(core->store.active))) {
+			int origin = (int)std::floor((double)start * (double)frames + 0.5);
+			int endFrame = (int)std::floor((double)end * (double)frames + 0.5);
+			int win = endFrame - origin;
+			boundN = core->sliceBounds(core->store.active, origin, win, slices, bounds, 65);
+			slices = boundN;
+		}
 		if (slices > 0 && slice >= slices)
 			slice = slices - 1;
-		if (slices > 1) {
+		if (slices > 1 && boundN > 1) {
 			std::shared_ptr<Font> font;
 			if (APP && APP->window)
 				font = APP->window->loadFont(asset::system("res/fonts/DejaVuSans.ttf"));
@@ -409,8 +460,8 @@ struct SamplerDisplay : Widget {
 			nvgFontSize(args.vg, 8.f);
 			nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_TOP);
 			for (int s = 0; s < slices; s++) {
-				float a = start + (end - start) * (float)s / (float)slices;
-				float b = start + (end - start) * (float)(s + 1) / (float)slices;
+				float a = (float)bounds[s] / (float)frames;
+				float b = (float)bounds[s + 1] / (float)frames;
 				float x0 = left + (right - left) * a;
 				float x1 = left + (right - left) * b;
 				if (s == slice) {
@@ -702,6 +753,14 @@ struct XFXSamplerPanelWidget : ModuleWidget {
 			return;
 		menu->addChild(new MenuSeparator);
 		menu->addChild(createMenuItem("Crop silence", "", [=]() { m->requestCrop = 1; }));
+		menu->addChild(createSubmenuItem("Slice mode", m->params[XFXSampleCore::SLICE_MODE].getValue() > 0.5f ? "Transient" : "Equal", [=](Menu* mode) {
+			mode->addChild(createMenuItem("Equal", m->params[XFXSampleCore::SLICE_MODE].getValue() < 0.5f ? "✓" : "", [=]() {
+				m->params[XFXSampleCore::SLICE_MODE].setValue(0.f);
+			}));
+			mode->addChild(createMenuItem("Transient", m->params[XFXSampleCore::SLICE_MODE].getValue() > 0.5f ? "✓" : "", [=]() {
+				m->params[XFXSampleCore::SLICE_MODE].setValue(1.f);
+			}));
+		}));
 		menu->addChild(createBoolPtrMenuItem("Sum outputs to mono", "", &m->sumMono));
 		wavMenu(menu, m);
 	}
