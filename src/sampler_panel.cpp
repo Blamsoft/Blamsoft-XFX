@@ -641,6 +641,8 @@ struct SamplerDisplay : Widget {
 		nvgStroke(args.vg);
 		int slices = core->autoSliceCount(core->store.active);
 		int slice = core->sliceIndexNow(core->effectiveSliceCount(core->store.active));
+		if (core->sliceKeyMode() && core->shownSlice >= 0)
+			slice = core->shownSlice;
 		if (slice < 0)
 			slice = 0;
 		int bounds[65];
@@ -981,6 +983,15 @@ struct XFXSamplerPanelWidget : ModuleWidget {
 			mode->addChild(createMenuItem("Transient", m->params[XFXSampleCore::SLICE_MODE].getValue() > 0.5f ? "✓" : "", [=]() {
 				m->params[XFXSampleCore::SLICE_MODE].setValue(1.f);
 			}));
+		}));
+		menu->addChild(createSubmenuItem("V/Oct Mode", m->voctSliceMode ? "Slice" : "Pitch", [=](Menu* mode) {
+			mode->addChild(createMenuItem("Pitch", m->voctSliceMode == 0 ? "✓" : "", [=]() { m->voctSliceMode = 0; }));
+			mode->addChild(createMenuItem("Slice", m->voctSliceMode == 1 ? "✓" : "", [=]() { m->voctSliceMode = 1; }));
+			mode->addChild(new MenuSeparator);
+			mode->addChild(createMenuItem("Slice Root: C4 (0V)", m->sliceRoot == 0 ? "✓" : "", [=]() { m->sliceRoot = 0; }));
+			mode->addChild(createMenuItem("Slice Root: C3 (-1V)", m->sliceRoot == 1 ? "✓" : "", [=]() { m->sliceRoot = 1; }));
+			mode->addChild(createMenuItem("Slice Root: C2 (-2V / MIDI 36)", m->sliceRoot == 2 ? "✓" : "", [=]() { m->sliceRoot = 2; }));
+			mode->addChild(createMenuItem("Slice Root: C1 (-3V / MIDI 24)", m->sliceRoot == 3 ? "✓" : "", [=]() { m->sliceRoot = 3; }));
 		}));
 		menu->addChild(createBoolPtrMenuItem("Sum outputs to mono", "", &m->sumMono));
 		wavMenu(menu, m);

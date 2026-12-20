@@ -396,6 +396,136 @@ int samplerCheckAll(const char* pluginDir) {
 		delete copy;
 		delete drag;
 	}
+	{
+		Module::ProcessArgs pargs;
+		pargs.sampleRate = 48000.f;
+		pargs.sampleTime = 1.f / 48000.f;
+		XFXSamplerPanelModule* keys = new XFXSamplerPanelModule;
+		splitFail(keys->voctSliceMode == 0 && keys->sliceRoot == 0, "V/Oct mode defaults to Pitch at C4");
+		const int frames = 4000;
+		keys->store.setLength(0, frames);
+		for (int i = 0; i < frames; i++) {
+			float v = 0.1f * (float)(1 + i / 1000);
+			keys->store.write(0, i, v, v);
+		}
+		keys->params[XFXSampleCore::SLICE_MODE].setValue(0.f);
+		keys->params[XFXSampleCore::PLAY_SLICES].setValue(4.f);
+		keys->params[XFXSampleCore::PLAY_MODE].setValue(0.f);
+		keys->params[XFXSampleCore::PLAY_ENGINE].setValue(1.f);
+		keys->params[XFXSampleCore::SAMPLE_ATTACK].setValue(0.f);
+		keys->params[XFXSampleCore::SAMPLE_RELEASE].setValue(0.f);
+		keys->inputs[XFXSampleCore::VOCT_INPUT].channels = 1;
+		keys->inputs[XFXSampleCore::GATE_INPUT].channels = 1;
+		keys->outputs[XFXSampleCore::OUT_L_OUTPUT].channels = 1;
+		keys->inputs[XFXSampleCore::VOCT_INPUT].setVoltage(1.f, 0);
+		keys->process(pargs);
+		splitFail(std::fabs(keys->voices[0].cachedRatio - 2.f) < 1e-3f, "Pitch mode still shifts playback by V/Oct");
+		keys->voctSliceMode = 1;
+		keys->inputs[XFXSampleCore::VOCT_INPUT].setVoltage(0.f, 0);
+		keys->inputs[XFXSampleCore::GATE_INPUT].setVoltage(0.f, 0);
+		keys->process(pargs);
+		keys->inputs[XFXSampleCore::GATE_INPUT].setVoltage(5.f, 0);
+		for (int i = 0; i < 200; i++)
+			keys->process(pargs);
+		splitFail(keys->voiceSlice[0] == 0 && keys->voiceOrigin[0] < 20, "C4 at 0 V triggers slice 1");
+		splitFail(std::fabs(keys->voices[0].cachedRatio - 1.f) < 1e-3f, "Slice mode leaves pitch unshifted by V/Oct");
+		splitFail(keys->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage() > 0.3f && keys->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage() < 0.8f, "slice 1 plays its own audio");
+		keys->inputs[XFXSampleCore::GATE_INPUT].setVoltage(0.f, 0);
+		keys->process(pargs);
+		keys->inputs[XFXSampleCore::VOCT_INPUT].setVoltage(2.f / 12.f, 0);
+		keys->inputs[XFXSampleCore::GATE_INPUT].setVoltage(5.f, 0);
+		for (int i = 0; i < 200; i++)
+			keys->process(pargs);
+		splitFail(keys->voiceSlice[0] == 2, "two semitones above C4 trigger slice 3");
+		splitFail(keys->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage() > 1.1f && keys->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage() < 1.8f, "slice 3 plays its own audio");
+		keys->params[XFXSampleCore::PLAY_PITCH].setValue(12.f);
+		keys->process(pargs);
+		splitFail(std::fabs(keys->voices[0].cachedRatio - 2.f) < 1e-3f, "PITCH still transposes in Slice mode");
+		keys->params[XFXSampleCore::PLAY_PITCH].setValue(0.f);
+		keys->inputs[XFXSampleCore::GATE_INPUT].setVoltage(0.f, 0);
+		keys->process(pargs);
+		keys->sliceRoot = 2;
+		keys->inputs[XFXSampleCore::VOCT_INPUT].setVoltage(-2.f, 0);
+		keys->inputs[XFXSampleCore::GATE_INPUT].setVoltage(5.f, 0);
+		for (int i = 0; i < 4; i++)
+			keys->process(pargs);
+		splitFail(keys->voiceSlice[0] == 0, "C2 root maps -2 V to slice 1");
+		keys->inputs[XFXSampleCore::GATE_INPUT].setVoltage(0.f, 0);
+		for (int i = 0; i < 2000; i++)
+			keys->process(pargs);
+		splitFail(keys->voices[0].envStage == 0, "the previous slice finishes before the out-of-range check");
+		keys->inputs[XFXSampleCore::VOCT_INPUT].setVoltage(-2.f - 1.f / 12.f, 0);
+		keys->inputs[XFXSampleCore::GATE_INPUT].setVoltage(5.f, 0);
+		keys->process(pargs);
+		splitFail(keys->voices[0].envStage == 0, "a note below the root does not trigger a slice");
+		keys->inputs[XFXSampleCore::GATE_INPUT].setVoltage(0.f, 0);
+		keys->process(pargs);
+		keys->inputs[XFXSampleCore::VOCT_INPUT].setVoltage(-2.f + 4.f / 12.f, 0);
+		keys->inputs[XFXSampleCore::GATE_INPUT].setVoltage(5.f, 0);
+		keys->process(pargs);
+		splitFail(keys->voices[0].envStage == 0, "a note past the last slice does not trigger");
+		keys->inputs[XFXSampleCore::GATE_INPUT].setVoltage(0.f, 0);
+		keys->inputs[XFXSampleCore::VOCT_INPUT].channels = 2;
+		keys->inputs[XFXSampleCore::GATE_INPUT].channels = 2;
+		keys->sliceRoot = 0;
+		keys->inputs[XFXSampleCore::VOCT_INPUT].setVoltage(0.f, 0);
+		keys->inputs[XFXSampleCore::VOCT_INPUT].setVoltage(1.f / 12.f, 1);
+		keys->inputs[XFXSampleCore::GATE_INPUT].setVoltage(0.f, 0);
+		keys->inputs[XFXSampleCore::GATE_INPUT].setVoltage(0.f, 1);
+		keys->process(pargs);
+		keys->inputs[XFXSampleCore::GATE_INPUT].setVoltage(5.f, 0);
+		keys->inputs[XFXSampleCore::GATE_INPUT].setVoltage(5.f, 1);
+		for (int i = 0; i < 4; i++)
+			keys->process(pargs);
+		splitFail(keys->voiceSlice[0] == 0 && keys->voiceSlice[1] == 1, "poly voices latch different slices");
+		splitFail(keys->voiceOrigin[0] != keys->voiceOrigin[1] && keys->voiceWin[0] > 2 && keys->voiceWin[1] > 2, "poly voices keep independent slice bounds");
+		keys->inputs[XFXSampleCore::GATE_INPUT].channels = 1;
+		keys->inputs[XFXSampleCore::VOCT_INPUT].channels = 1;
+		keys->inputs[XFXSampleCore::GATE_INPUT].setVoltage(0.f, 0);
+		keys->params[XFXSampleCore::SLICE_MODE].setValue(0.f);
+		keys->params[XFXSampleCore::PLAY_SLICES].setValue(4.f);
+		keys->process(pargs);
+		splitFail(keys->moveSliceMarker(0, 1, 700), "a dragged marker becomes a custom slice");
+		int custom[65];
+		int customN = keys->currentSliceBounds(0, custom, 65);
+		keys->inputs[XFXSampleCore::VOCT_INPUT].setVoltage(1.f / 12.f, 0);
+		keys->inputs[XFXSampleCore::GATE_INPUT].setVoltage(5.f, 0);
+		keys->process(pargs);
+		splitFail(customN == 4 && keys->voiceSlice[0] == 1 && keys->voiceOrigin[0] == custom[1] && keys->voiceWin[0] == custom[2] - custom[1], "Slice mode plays the dragged slice bounds");
+		keys->inputs[XFXSampleCore::GATE_INPUT].setVoltage(0.f, 0);
+		keys->process(pargs);
+		keys->params[XFXSampleCore::SLICE_MODE].setValue(1.f);
+		keys->clearSliceEdits(0);
+		keys->process(pargs);
+		int transient[65];
+		int transientN = keys->currentSliceBounds(0, transient, 65);
+		keys->inputs[XFXSampleCore::VOCT_INPUT].setVoltage(0.f, 0);
+		keys->inputs[XFXSampleCore::GATE_INPUT].setVoltage(5.f, 0);
+		keys->process(pargs);
+		splitFail(transientN >= 1 && keys->voiceOrigin[0] == transient[0], "Transient slices use the same V/Oct mapping");
+		keys->inputs[XFXSampleCore::VOCT_INPUT].channels = 0;
+		keys->params[XFXSampleCore::PLAY_SLICE].setValue(2.f);
+		keys->inputs[XFXSampleCore::GATE_INPUT].setVoltage(0.f, 0);
+		keys->process(pargs);
+		keys->inputs[XFXSampleCore::GATE_INPUT].setVoltage(5.f, 0);
+		for (int i = 0; i < 4; i++)
+			keys->process(pargs);
+		int fallbackOrigin = 0;
+		int fallbackWin = 0;
+		keys->playbackWindow(frames, fallbackOrigin, fallbackWin);
+		splitFail(keys->voices[0].envStage != 0 && fallbackWin >= 2, "unpatched V/Oct still triggers from the SLICE knob");
+		keys->sliceRoot = 3;
+		keys->voctSliceMode = 1;
+		json_t* saved = keys->dataToJson();
+		XFXSamplerPanelModule* loaded = new XFXSamplerPanelModule;
+		loaded->dataFromJson(saved);
+		json_decref(saved);
+		splitFail(loaded->voctSliceMode == 1 && loaded->sliceRoot == 3, "V/Oct mode and slice root survive JSON");
+		loaded->onReset({});
+		splitFail(loaded->voctSliceMode == 0 && loaded->sliceRoot == 0, "reset returns V/Oct mode to Pitch at C4");
+		delete loaded;
+		delete keys;
+	}
 
 	if (!gSplitFails)
 		std::printf("sampler, looper, and granular checks ok\n");
