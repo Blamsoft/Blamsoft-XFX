@@ -230,6 +230,7 @@ struct XFXSampleCore : Module {
 	char armedSaveChars[512];
 	int armedSaveBuffer;
 	int odubOn;
+	int odubHold;
 	int multOn;
 	int insOn;
 	int swapOn;
@@ -774,6 +775,7 @@ struct XFXSampleCore : Module {
 		lastPlayMode = -1;
 		armSeek = 0;
 		odubOn = 0;
+		odubHold = 0;
 		multOn = 0;
 		insOn = 0;
 		swapOn = 0;
@@ -3738,9 +3740,15 @@ struct XFXSampleCore : Module {
 				store.write(store.active, at, ol * feedback + L * g, orr * feedback + R * g);
 				noteEditFrame(odubHist, at);
 			}
+			else if (odubFadeOut) {
+				// Dynamic overdub stops writing during silence. The fade still
+				// has to finish, or ODUB stays live after the button is off.
+				stepOdubGain(args.sampleRate);
+			}
 			if (odubFadeOut && odubGain <= 0.f) {
 				odubLive = 0;
 				odubFadeOut = 0;
+				odubHold = 1;
 			}
 		}
 
@@ -3984,7 +3992,12 @@ struct XFXSampleCore : Module {
 					voices[c].grainAge[g] = voices[c].grainLen[g];
 			}
 		}
-		if (wrapped)
+		// A sliced loop wraps inside the slice. The full-buffer clock is not
+		// the cycle the listener hears, so EOC waits for the slice wrap.
+		bool sliceCycle = playMode == kModeLoop && play && win >= 2 && win < len;
+		if (sliceKeyMode() && voiceWin[0] >= 2 && voiceWin[0] < len)
+			sliceCycle = playMode == kModeLoop && play;
+		if (wrapped && !sliceCycle)
 			trigLeft = (int)(0.005f * args.sampleRate);
 		if (trigLeft < 0)
 			trigLeft = 0;
@@ -4162,11 +4175,12 @@ struct XFXSampleCore : Module {
 			// Overdub, multiply, and punch-in write the buffer they are playing.
 			// That bumps the edit counter. It is not a new take, so the playhead
 			// stays where it is. A load or a clear still restarts.
-			bool selfEdit = odubLive || multOn || (wantRec && !recAway) || bufferEdit || ins;
+			bool selfEdit = odubLive || odubHold || multOn || (wantRec && !recAway) || bufferEdit || ins;
 			if (!selfEdit)
 				armSeek = 1;
 		}
 		bufferEdit = 0;
+		odubHold = 0;
 		float blur = params[GRAIN_BLUR].getValue() + cvOffset(GRAIN_BLUR, 1.f);
 		if (blur < 0.f)
 			blur = 0.f;
@@ -4969,9 +4983,12 @@ struct XFXSampleCore : Module {
 			// A wrap is the playhead jumping from the end back to the start, or
 			// the other way in reverse. A seek clears swapPrevValid above.
 			heardWrap = 0;
-			if (swapPrevValid && voices[0].readValid && win >= 2) {
+			int wrapWin = win;
+			if (sliceKeyMode() && voiceWin[0] >= 2)
+				wrapWin = voiceWin[0];
+			if (swapPrevValid && voices[0].readValid && wrapWin >= 2) {
 				double pos = voices[0].readPos;
-				double span = (double)win;
+				double span = (double)wrapWin;
 				while (pos >= span)
 					pos -= span;
 				while (pos < 0.0)
@@ -4983,9 +5000,9 @@ struct XFXSampleCore : Module {
 				if (playSign < 0 && pos - swapPrevPos > 1.0)
 					heardWrap = 1;
 			}
-			if (voices[0].readValid && win >= 2) {
+			if (voices[0].readValid && wrapWin >= 2) {
 				double pos = voices[0].readPos;
-				double span = (double)win;
+				double span = (double)wrapWin;
 				while (pos >= span)
 					pos -= span;
 				while (pos < 0.0)
@@ -4996,6 +5013,8 @@ struct XFXSampleCore : Module {
 			else {
 				swapPrevValid = 0;
 			}
+			if (sliceCycle && heardWrap)
+				trigLeft = (int)(0.005f * args.sampleRate);
 		}
 		armSeek = 0;
 		if (swapLeft > 0)

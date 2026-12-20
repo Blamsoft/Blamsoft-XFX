@@ -99,7 +99,7 @@ AUD_SYNC, AUD_REC, AUD_TRIG = 163.835, 196.265, 228.695
 AUD_OUT_I, AUD_OUT_II = W - 78.00, W - 38.00
 SWITCH = os.path.join(ROOT, 'res', 'XFXSamplerSwitch0.svg')
 # Header engine slide. Left of the XFX chevrons (x>=120.65) and above the PLAY tab (y=52).
-ENG_LABEL_X, ENG_LABEL_Y = 17.0, 36.0
+ENG_LABEL_X, ENG_LABEL_Y = 31.98, 36.0
 ENG_W, ENG_H = 31.09, 13.0
 ENG_CX = ENG_LABEL_X + text_width('ENGINE') + 8.0 + ENG_W / 2
 ENG_CY = 32.5

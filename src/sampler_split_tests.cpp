@@ -526,6 +526,170 @@ int samplerCheckAll(const char* pluginDir) {
 		delete loaded;
 		delete keys;
 	}
+	{
+		Module::ProcessArgs pargs;
+		pargs.sampleRate = 48000.f;
+		pargs.sampleTime = 1.f / 48000.f;
+		XFXSamplerPanelModule* edit = new XFXSamplerPanelModule;
+		edit->params[XFXSampleCore::PLAY_MODE].setValue(2.f);
+		edit->params[XFXSampleCore::LOOP_MIX].setValue(1.f);
+		edit->params[XFXSampleCore::PLAY_ENGINE].setValue(0.f);
+		edit->outputs[XFXSampleCore::OUT_L_OUTPUT].channels = 1;
+		edit->outputs[XFXSampleCore::TRIG_OUTPUT].channels = 1;
+		edit->inputs[XFXSampleCore::IN_L_INPUT].channels = 1;
+		const int n = 4800;
+		edit->store.setLength(0, n);
+		for (int i = 0; i < n; i++) {
+			float v = 0.2f + 0.6f * ((float)i / (float)n);
+			edit->store.write(0, i, v, v);
+		}
+		edit->params[XFXSampleCore::FN_PLAY].setValue(1.f);
+		for (int i = 0; i < 900; i++)
+			edit->process(pargs);
+		float before = edit->playheadNorm.load();
+		edit->params[XFXSampleCore::FN_ODUB].setValue(1.f);
+		edit->params[XFXSampleCore::LOOP_REC_MODE].setValue(2.f);
+		edit->inputs[XFXSampleCore::IN_L_INPUT].setVoltage(0.f, 0);
+		float click = 0.f;
+		float prev = edit->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage();
+		for (int i = 0; i < 64; i++) {
+			edit->process(pargs);
+			float y = edit->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage();
+			float d = std::fabs(y - prev);
+			if (d > click)
+				click = d;
+			prev = y;
+		}
+		splitFail(click < 0.35f, "enabling overdub with no input does not click");
+		edit->inputs[XFXSampleCore::IN_L_INPUT].setVoltage(2.f, 0);
+		for (int i = 0; i < 400; i++)
+			edit->process(pargs);
+		splitFail(edit->odubLive == 1, "dynamic overdub goes live on a loud input");
+		edit->inputs[XFXSampleCore::IN_L_INPUT].setVoltage(0.f, 0);
+		for (int i = 0; i < 48000; i++)
+			edit->process(pargs);
+		float mid = edit->playheadNorm.load();
+		edit->params[XFXSampleCore::FN_ODUB].setValue(0.f);
+		for (int i = 0; i < 400; i++)
+			edit->process(pargs);
+		splitFail(edit->odubLive == 0 && edit->params[XFXSampleCore::FN_ODUB].getValue() < 0.5f, "turning overdub off clears the live overdub");
+		float afterOff = edit->playheadNorm.load();
+		float advanced = mid + 400.f / 4800.f;
+		if (advanced > 1.f)
+			advanced -= 1.f;
+		splitFail(afterOff > 0.05f && std::fabs(afterOff - advanced) < 0.03f, "turning overdub off keeps the playhead");
+		float snap = 0.f, snapR = 0.f;
+		edit->store.read(0, 100, snap, snapR);
+		edit->inputs[XFXSampleCore::IN_L_INPUT].setVoltage(2.f, 0);
+		for (int i = 0; i < 300; i++)
+			edit->process(pargs);
+		float later = 0.f, laterR = 0.f;
+		edit->store.read(0, 100, later, laterR);
+		splitFail(edit->odubLive == 0 && std::fabs(later - snap) < 1e-4f, "a later input does not write after overdub is off");
+		splitFail(edit->playheadNorm.load() > 0.04f, "a later input does not restart playback");
+		(void)before;
+
+		edit->params[XFXSampleCore::FN_ODUB].setValue(0.f);
+		edit->inputs[XFXSampleCore::IN_L_INPUT].setVoltage(1.5f, 0);
+		for (int i = 0; i < 200; i++)
+			edit->process(pargs);
+		float insBefore = edit->playheadNorm.load();
+		int lenBefore = edit->store.length(0);
+		edit->params[XFXSampleCore::FN_INS].setValue(1.f);
+		for (int i = 0; i < 240; i++)
+			edit->process(pargs);
+		edit->params[XFXSampleCore::FN_INS].setValue(0.f);
+		for (int i = 0; i < 8; i++)
+			edit->process(pargs);
+		splitFail(edit->store.length(0) > lenBefore, "insert grows the loop");
+		splitFail(edit->playheadNorm.load() > 0.02f && std::fabs(edit->playheadNorm.load() - insBefore) < 0.15f, "turning insert off keeps the playhead");
+
+		XFXSamplerPanelModule* eoc = new XFXSamplerPanelModule;
+		eoc->params[XFXSampleCore::PLAY_MODE].setValue(2.f);
+		eoc->params[XFXSampleCore::LOOP_MIX].setValue(1.f);
+		eoc->params[XFXSampleCore::PLAY_ENGINE].setValue(0.f);
+		eoc->params[XFXSampleCore::SLICE_MODE].setValue(0.f);
+		eoc->params[XFXSampleCore::PLAY_SLICES].setValue(4.f);
+		eoc->params[XFXSampleCore::PLAY_SLICE].setValue(0.f);
+		eoc->outputs[XFXSampleCore::TRIG_OUTPUT].channels = 1;
+		eoc->outputs[XFXSampleCore::OUT_L_OUTPUT].channels = 1;
+		const int loopN = 4800;
+		eoc->store.setLength(0, loopN);
+		for (int i = 0; i < loopN; i++)
+			eoc->store.write(0, i, 0.3f, 0.3f);
+		eoc->params[XFXSampleCore::FN_PLAY].setValue(1.f);
+		int first = -1;
+		int pulses = 0;
+		int prevTrig = 0;
+		for (int i = 0; i < loopN + 200; i++) {
+			eoc->process(pargs);
+			int hi = eoc->outputs[XFXSampleCore::TRIG_OUTPUT].getVoltage() > 1.f;
+			if (hi && !prevTrig) {
+				pulses++;
+				if (first < 0)
+					first = i;
+			}
+			prevTrig = hi;
+		}
+		splitFail(first > 900 && first < 1500, "equal slices fire EOC at the end of the slice");
+		splitFail(pulses >= 3, "equal slices fire EOC once per slice repeat");
+		eoc->params[XFXSampleCore::SLICE_MODE].setValue(1.f);
+		eoc->rebuildOnsets(0);
+		eoc->params[XFXSampleCore::FN_PLAY].setValue(0.f);
+		eoc->process(pargs);
+		eoc->params[XFXSampleCore::FN_PLAY].setValue(1.f);
+		first = -1;
+		prevTrig = 0;
+		int bounds[65];
+		int slices = eoc->currentSliceBounds(0, bounds, 65);
+		int sliceLen = slices > 1 ? bounds[1] - bounds[0] : loopN;
+		for (int i = 0; i < sliceLen + 400; i++) {
+			eoc->process(pargs);
+			int hi = eoc->outputs[XFXSampleCore::TRIG_OUTPUT].getVoltage() > 1.f;
+			if (hi && !prevTrig && i > 8 && first < 0)
+				first = i;
+			prevTrig = hi;
+		}
+		splitFail(first > sliceLen / 2 && first < sliceLen + 200, "transient slices fire EOC at the end of the slice");
+		splitFail(eoc->moveSliceMarker(0, 1, 900), "drag a slice boundary before the EOC check");
+		slices = eoc->currentSliceBounds(0, bounds, 65);
+		sliceLen = bounds[1] - bounds[0];
+		eoc->params[XFXSampleCore::PLAY_SLICE].setValue(0.f);
+		eoc->params[XFXSampleCore::FN_PLAY].setValue(0.f);
+		eoc->process(pargs);
+		eoc->params[XFXSampleCore::FN_PLAY].setValue(1.f);
+		first = -1;
+		prevTrig = 0;
+		for (int i = 0; i < sliceLen + 400; i++) {
+			eoc->process(pargs);
+			int hi = eoc->outputs[XFXSampleCore::TRIG_OUTPUT].getVoltage() > 1.f;
+			if (hi && !prevTrig && i > 8 && first < 0)
+				first = i;
+			prevTrig = hi;
+		}
+		splitFail(first > sliceLen / 2 && first < sliceLen + 250, "a dragged slice fires EOC at its own end");
+		eoc->voctSliceMode = 1;
+		eoc->inputs[XFXSampleCore::VOCT_INPUT].channels = 1;
+		eoc->inputs[XFXSampleCore::VOCT_INPUT].setVoltage(0.f, 0);
+		eoc->params[XFXSampleCore::FN_PLAY].setValue(0.f);
+		eoc->process(pargs);
+		eoc->params[XFXSampleCore::FN_PLAY].setValue(1.f);
+		first = -1;
+		prevTrig = 0;
+		sliceLen = eoc->voiceWin[0] >= 2 ? eoc->voiceWin[0] : sliceLen;
+		for (int i = 0; i < 2000; i++) {
+			eoc->process(pargs);
+			if (eoc->voiceWin[0] >= 2)
+				sliceLen = eoc->voiceWin[0];
+			int hi = eoc->outputs[XFXSampleCore::TRIG_OUTPUT].getVoltage() > 1.f;
+			if (hi && !prevTrig && i > 8 && first < 0)
+				first = i;
+			prevTrig = hi;
+		}
+		splitFail(first > sliceLen / 2 && first < sliceLen + 300, "V/Oct slice mode fires EOC at the end of the triggered slice");
+		delete eoc;
+		delete edit;
+	}
 
 	if (!gSplitFails)
 		std::printf("sampler, looper, and granular checks ok\n");
