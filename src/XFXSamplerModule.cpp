@@ -437,6 +437,12 @@ struct XFXSamplerModule : Module {
 	int lastWinOrigin;
 	int lastWinLen;
 	int lastSlice;
+	int voctSliceMode;
+	int sliceRoot;
+	int shownSlice;
+	int voiceOrigin[kSamplerVoices];
+	int voiceWin[kSamplerVoices];
+	int voiceSlice[kSamplerVoices];
 	double seamPhase[kSamplerVoices];
 	float seamHoldL[kSamplerVoices];
 	float seamHoldR[kSamplerVoices];
@@ -758,6 +764,14 @@ struct XFXSamplerModule : Module {
 		onsetDirty[0].store(0);
 		onsetDirty[1].store(0);
 		lastSliceParam = -1;
+		voctSliceMode = 0;
+		sliceRoot = 0;
+		shownSlice = -1;
+		for (int c = 0; c < kSamplerVoices; c++) {
+			voiceOrigin[c] = 0;
+			voiceWin[c] = 0;
+			voiceSlice[c] = -1;
+		}
 		sliceParamGuard = 0;
 		sliceBase[0] = 1;
 		sliceBase[1] = 1;
@@ -1407,6 +1421,9 @@ struct XFXSamplerModule : Module {
 		sumMono = false;
 		multiplyRatio = 2;
 		afterRecord = 0;
+		voctSliceMode = 0;
+		sliceRoot = 0;
+		shownSlice = -1;
 		bgRecord = 0;
 		dynReleaseMs = 400;
 		requestClear = 0;
@@ -1440,6 +1457,8 @@ struct XFXSamplerModule : Module {
 		json_t* root = json_object();
 		json_object_set_new(root, "version", json_integer(2));
 		json_object_set_new(root, "tab", json_integer(tab));
+		json_object_set_new(root, "voctMode", json_integer(voctSliceMode));
+		json_object_set_new(root, "sliceRoot", json_integer(sliceRoot));
 		json_object_set_new(root, "sumMono", json_boolean(sumMono));
 		json_object_set_new(root, "cropDb", json_real(cropThresholdDb));
 		json_object_set_new(root, "gateStopsAtEnd", json_boolean(gateStopsAtEnd));
@@ -2216,6 +2235,10 @@ struct XFXSamplerModule : Module {
 		if (t)
 			tab = (int)json_integer_value(t);
 		tab = clamp(tab, 0, 2);
+		json_t* vm = json_object_get(root, "voctMode");
+		voctSliceMode = vm ? ((int)json_integer_value(vm) ? 1 : 0) : 0;
+		json_t* sr = json_object_get(root, "sliceRoot");
+		sliceRoot = sr ? clamp((int)json_integer_value(sr), 0, 3) : 0;
 		json_t* s = json_object_get(root, "sumMono");
 		if (s)
 			sumMono = json_is_true(s);
@@ -2516,6 +2539,45 @@ struct XFXSamplerModule : Module {
 
 	// Play - Slice CV stays on 0..10 V. The active slice count only subdivides
 	// that range: floor(norm * N), clamped to the last slice.
+	float sliceRootVolts() const {
+		if (sliceRoot == 1)
+			return -1.f;
+		if (sliceRoot == 2)
+			return -2.f;
+		if (sliceRoot == 3)
+			return -3.f;
+		return 0.f;
+	}
+
+	bool sliceKeyMode() {
+		return voctSliceMode != 0 && inputs[VOCT_INPUT].isConnected();
+	}
+
+	// Slice 1 is the root note. Notes outside the slice count do not trigger.
+	int voctSliceIndex(float volts, int numSlices) {
+		if (numSlices < 1)
+			return -1;
+		int index = (int)std::lround((double)(volts - sliceRootVolts()) * 12.0);
+		if (index < 0 || index >= numSlices)
+			return -1;
+		return index;
+	}
+
+	bool latchVoiceSlice(int voice, float volts) {
+		int bounds[65];
+		int n = currentSliceBounds(store.active, bounds, 65);
+		int index = voctSliceIndex(volts, n);
+		if (index < 0 || voice < 0 || voice >= kSamplerVoices)
+			return false;
+		voiceOrigin[voice] = bounds[index];
+		voiceWin[voice] = bounds[index + 1] - bounds[index];
+		if (voiceWin[voice] < 2)
+			voiceWin[voice] = 2;
+		shownSlice = index;
+		voiceSlice[voice] = index;
+		return true;
+	}
+
 	int sliceIndexNow(int sliceCount) {
 		if (sliceCount < 1)
 			sliceCount = 1;
@@ -3945,6 +4007,11 @@ struct XFXSamplerModule : Module {
 			pongSign = 1;
 		}
 		playOn = play;
+		if (sliceKeyMode() && playMode == kModeLoop && play) {
+			float loopVolts = inputs[VOCT_INPUT].isConnected() ? channelVoltage(inputs[VOCT_INPUT], 0) : 0.f;
+			if (samplerFinite(loopVolts))
+				latchVoiceSlice(0, loopVolts);
+		}
 
 		len = store.length(store.active);
 		// Samples captured for the splice sit past the old end until Insert
@@ -4451,9 +4518,11 @@ struct XFXSamplerModule : Module {
 				volts = channelVoltage(inputs[VOCT_INPUT], c);
 			if (!samplerFinite(volts))
 				volts = 0.f;
+			// Slice mode uses V/Oct to pick the slice. Pitch stays on the knobs.
+			float pitchVolts = sliceKeyMode() ? 0.f : volts;
 			int note = rootNote;
 			if (inputs[VOCT_INPUT].isConnected())
-				note = samplerNote(volts);
+				note = samplerNote(pitchVolts);
 			bool gate = false;
 			if (playMode != kModeLoop || multiGate) {
 				if (c < numChannels && inputs[GATE_INPUT].isConnected()) {
@@ -4468,6 +4537,14 @@ struct XFXSamplerModule : Module {
 				bool rising = gate && !voices[c].gateWas;
 				bool falling = !gate && voices[c].gateWas;
 				voices[c].gateWas = gate ? 1 : 0;
+				// A held gate that moves to another in-range note retriggers that slice.
+				if (sliceKeyMode() && gate && !rising && win >= 2) {
+					int bounds[65];
+					int n = currentSliceBounds(store.active, bounds, 65);
+					int next = voctSliceIndex(volts, n);
+					if (next >= 0 && next != voiceSlice[c])
+						rising = true;
+				}
 				if (rising) {
 					float sampled = 10.f;
 					if (inputs[VEL_INPUT].isConnected()) {
@@ -4482,6 +4559,10 @@ struct XFXSamplerModule : Module {
 					else if (velAssigned)
 						sampled = (c < velChannels) ? velCable[c] : velCable[0];
 					voices[c].noteVel = sampled;
+				}
+				if (rising && win >= 2) {
+					if (sliceKeyMode() && !latchVoiceSlice(c, volts))
+						rising = false;
 				}
 				if (rising && win >= 2) {
 					int parked = -1;
@@ -4686,7 +4767,10 @@ struct XFXSamplerModule : Module {
 					fade = win / 4;
 				render.loopFade = fade;
 			}
-			bool didSeek = (voices[c].seek || armSeek) && win >= 2;
+			int voiceWinNow = win;
+			if (sliceKeyMode() && voiceWin[c] >= 2)
+				voiceWinNow = voiceWin[c];
+			bool didSeek = (voices[c].seek || armSeek) && voiceWinNow >= 2;
 			if (didSeek)
 				swapPrevValid = 0;
 			if (didSeek) {
@@ -4699,19 +4783,19 @@ struct XFXSamplerModule : Module {
 					voices[c].tailL = voices[c].lastL;
 					voices[c].tailR = voices[c].lastR;
 				}
-				samplerVoiceSeek(voices[c], win, playSign < 0, (c / 2) * 128);
+				samplerVoiceSeek(voices[c], voiceWinNow, playSign < 0, (c / 2) * 128);
 			}
 			// The clock phase keeps counting while the voice is idle. A gate
 			// rise or PLAY starts at Start. The fit rate, not that phase,
 			// is what makes the region last N clocks.
-			if (phasorOn && win >= 2) {
+			if (phasorOn && voiceWinNow >= 2) {
 				// 0 V is the start of the region and 10 V is the end. The trim
 				// knob is not applied: this is a position, like Velocity.
-				double pos = (double)(phasorVolt[c] / 10.f) * (double)win;
+				double pos = (double)(phasorVolt[c] / 10.f) * (double)voiceWinNow;
 				if (pos < 0.0)
 					pos = 0.0;
-				if (pos >= (double)win)
-					pos = (double)win - 1e-4;
+				if (pos >= (double)voiceWinNow)
+					pos = (double)voiceWinNow - 1e-4;
 				voices[c].phase = pos;
 				voices[c].analysis = pos;
 				voices[c].grainScanPos = pos;
@@ -4720,11 +4804,11 @@ struct XFXSamplerModule : Module {
 			}
 			bool runVoice = false;
 			if (polyLoop)
-				runVoice = audible && win >= 2 && ((c < numChannels && gate) || voices[c].envStage == 3);
+				runVoice = audible && voiceWinNow >= 2 && ((c < numChannels && gate) || voices[c].envStage == 3);
 			else if (playMode == kModeLoop)
-				runVoice = play && audible && win >= 2;
+				runVoice = play && audible && voiceWinNow >= 2;
 			else
-				runVoice = voices[c].envStage != 0 && audible && win >= 2;
+				runVoice = voices[c].envStage != 0 && audible && voiceWinNow >= 2;
 			jobRun[c] = runVoice;
 			jobGate[c] = gate;
 			jobRate[c] = usedRate;
@@ -4738,13 +4822,13 @@ struct XFXSamplerModule : Module {
 		alignMemo.rebuildBudget = voiceLimit > 1 ? 2 : 16;
 		for (int c = 0; c + 1 < voiceLimit; c += 2) {
 			if (jobRun[c])
-				samplerVoiceRender(voices[c], store, store.active, origin, win, jobRender[c], jobL[c], jobR[c]);
+				samplerVoiceRender(voices[c], store, store.active, sliceKeyMode() && voiceWin[c] >= 2 ? voiceOrigin[c] : origin, sliceKeyMode() && voiceWin[c] >= 2 ? voiceWin[c] : win, jobRender[c], jobL[c], jobR[c]);
 			if (jobRun[c + 1])
-				samplerVoiceRender(voices[c + 1], store, store.active, origin, win, jobRender[c + 1], jobL[c + 1], jobR[c + 1]);
+				samplerVoiceRender(voices[c + 1], store, store.active, sliceKeyMode() && voiceWin[c + 1] >= 2 ? voiceOrigin[c + 1] : origin, sliceKeyMode() && voiceWin[c + 1] >= 2 ? voiceWin[c + 1] : win, jobRender[c + 1], jobL[c + 1], jobR[c + 1]);
 		}
 		if (voiceLimit % 2 == 1 && jobRun[voiceLimit - 1]) {
 			int c = voiceLimit - 1;
-			samplerVoiceRender(voices[c], store, store.active, origin, win, jobRender[c], jobL[c], jobR[c]);
+			samplerVoiceRender(voices[c], store, store.active, sliceKeyMode() && voiceWin[c] >= 2 ? voiceOrigin[c] : origin, sliceKeyMode() && voiceWin[c] >= 2 ? voiceWin[c] : win, jobRender[c], jobL[c], jobR[c]);
 		}
 		for (int c = 0; c < voiceLimit; c++) {
 			float sampleL = jobL[c];
@@ -4826,7 +4910,8 @@ struct XFXSamplerModule : Module {
 				sampleL = ol * fadeOut + sampleL * fadeIn;
 				sampleR = orr * fadeOut + sampleR * fadeIn;
 			}
-			if (playMode != kModeLoop && voices[c].envStage != 0 && win >= 2) {
+			int endWin = (sliceKeyMode() && voiceWin[c] >= 2) ? voiceWin[c] : win;
+			if (playMode != kModeLoop && voices[c].envStage != 0 && endWin >= 2) {
 				// The end point is the rate the reader just used. Keep-pitch plays
 				// through the RESAMPLE reader while the engine param stays OFF
 				// or GRANULAR, so the param is not the reader. RESAMPLE's rate
@@ -4846,9 +4931,9 @@ struct XFXSamplerModule : Module {
 				voices[c].played += (double)step;
 				bool loopHeld = playMode == kModeLoopGate && gate && !gateStopsAtEnd;
 				// Release can finish on the last sample before `played` lands on `win`.
-				bool reachedEnd = voices[c].played >= (double)win - (double)step;
+				bool reachedEnd = voices[c].played >= (double)endWin - (double)step;
 				if (loopHeld)
-					reachedEnd = voices[c].played >= (double)win;
+					reachedEnd = voices[c].played >= (double)endWin;
 				if (reachedEnd) {
 					if (voices[c].endTrig <= 0) {
 						voices[c].endTrig = (int)(0.005f * args.sampleRate);
@@ -4856,8 +4941,8 @@ struct XFXSamplerModule : Module {
 							voices[c].endTrig = 1;
 					}
 					if (loopHeld) {
-						while (voices[c].played >= (double)win)
-							voices[c].played -= (double)win;
+						while (voices[c].played >= (double)endWin)
+							voices[c].played -= (double)endWin;
 					}
 					else if ((playMode == kModeOneShot || playMode == kModeOneShotGate) && !voices[c].endRelease) {
 						// Hold the end fade until attack has risen. A long
@@ -4873,7 +4958,7 @@ struct XFXSamplerModule : Module {
 						voices[c].envStage = 3;
 					}
 				}
-				double windowSamples = (double)win / (double)step;
+				double windowSamples = (double)endWin / (double)step;
 				int attackSpan = atkN;
 				if ((double)atkN + (double)relN > windowSamples) {
 					int cap = (int)(windowSamples * 0.5);
@@ -4892,7 +4977,7 @@ struct XFXSamplerModule : Module {
 				// Attack rises before any end-of-window release. Starting that
 				// release on sample 0 left the envelope at zero.
 				if ((playMode == kModeOneShot || playMode == kModeOneShotGate) && voices[c].envStage == 2) {
-					double remain = ((double)win - voices[c].played) / (double)step;
+					double remain = ((double)endWin - voices[c].played) / (double)step;
 					bool attackDone = voices[c].env >= 1.f || voices[c].played >= (double)attackSpan;
 					if (attackDone && remain <= (double)relN) {
 						voices[c].envStage = 3;
@@ -4911,7 +4996,7 @@ struct XFXSamplerModule : Module {
 				else if (voices[c].envStage == 1 && (playMode == kModeOneShot || playMode == kModeOneShotGate) && (double)atkN + (double)relN > windowSamples && voices[c].played >= (double)attackSpan) {
 					// The capped attack has reached its peak. Fade from here
 					// across whatever window is left.
-					double remain = ((double)win - voices[c].played) / (double)step;
+					double remain = ((double)endWin - voices[c].played) / (double)step;
 					voices[c].envStage = 3;
 					voices[c].endRelease = 1;
 					double fade = remain;
@@ -4992,16 +5077,18 @@ struct XFXSamplerModule : Module {
 			float primary = -1.f;
 			for (int c = 0; c < kSamplerVoices; c++) {
 				float norm = -1.f;
-				if (c < voiceLimit && voices[c].readValid && win >= 2) {
+				int headOrigin = (sliceKeyMode() && voiceWin[c] >= 2) ? voiceOrigin[c] : origin;
+				int headWin = (sliceKeyMode() && voiceWin[c] >= 2) ? voiceWin[c] : win;
+				if (c < voiceLimit && voices[c].readValid && headWin >= 2) {
 					double pos = voices[c].readPos;
-					double span = (double)win;
+					double span = (double)headWin;
 					while (pos >= span)
 						pos -= span;
 					while (pos < 0.0)
 						pos += span;
 					double total = (double)len;
 					if (total > 1.0)
-						norm = (float)(((double)origin + pos) / total);
+						norm = (float)(((double)headOrigin + pos) / total);
 					if (norm < 0.f)
 						norm = 0.f;
 					else if (norm > 1.f)
@@ -6021,6 +6108,8 @@ struct WaveDisplay : Widget {
 			nvgStroke(args.vg);
 			int slices = module->autoSliceCount(headBuffer);
 			int sliceIndex = module->sliceIndexNow(module->effectiveSliceCount(headBuffer));
+			if (module->sliceKeyMode() && module->shownSlice >= 0)
+				sliceIndex = module->shownSlice;
 			float marks[63];
 			float hi0 = start;
 			float hi1 = end;
@@ -6488,6 +6577,15 @@ struct XFXSamplerWidget : ModuleWidget {
 			mode->addChild(createMenuItem("Transient", m->params[XFXSamplerModule::SLICE_MODE].getValue() > 0.5f ? "✓" : "", [=]() {
 				m->params[XFXSamplerModule::SLICE_MODE].setValue(1.f);
 			}));
+		}));
+		menu->addChild(createSubmenuItem("V/Oct Mode", m->voctSliceMode ? "Slice" : "Pitch", [=](Menu* mode) {
+			mode->addChild(createMenuItem("Pitch", m->voctSliceMode == 0 ? "✓" : "", [=]() { m->voctSliceMode = 0; }));
+			mode->addChild(createMenuItem("Slice", m->voctSliceMode == 1 ? "✓" : "", [=]() { m->voctSliceMode = 1; }));
+			mode->addChild(new MenuSeparator);
+			mode->addChild(createMenuItem("Slice Root: C4 (0V)", m->sliceRoot == 0 ? "✓" : "", [=]() { m->sliceRoot = 0; }));
+			mode->addChild(createMenuItem("Slice Root: C3 (-1V)", m->sliceRoot == 1 ? "✓" : "", [=]() { m->sliceRoot = 1; }));
+			mode->addChild(createMenuItem("Slice Root: C2 (-2V / MIDI 36)", m->sliceRoot == 2 ? "✓" : "", [=]() { m->sliceRoot = 2; }));
+			mode->addChild(createMenuItem("Slice Root: C1 (-3V / MIDI 24)", m->sliceRoot == 3 ? "✓" : "", [=]() { m->sliceRoot = 3; }));
 		}));
 		auto fitLengthLabel = [=]() -> std::string {
 			int v = m->fitLength.load();
@@ -13203,12 +13301,15 @@ int samplerCheckAll(const char* pluginDir) {
 		int sliceNudge = 0;
 		int sliceModeTop = 0;
 		int sliceModePlayback = 0;
+		int voctModeTop = 0;
 		for (Widget* child : rootMenu->children) {
 			auto* item = dynamic_cast<ui::MenuItem*>(child);
 			if (!item)
 				continue;
 			if (item->text == "Slice mode")
 				sliceModeTop++;
+			if (item->text == "V/Oct Mode")
+				voctModeTop++;
 			if (item->text != "Playback")
 				continue;
 			ui::Menu* sub = item->createChildMenu();
@@ -13226,6 +13327,7 @@ int samplerCheckAll(const char* pluginDir) {
 		delete rootMenu;
 		fails += samplerFail(sliceNudge == 0, "playback menu leaves Slices and Slice to the front-panel knobs");
 		fails += samplerFail(sliceModeTop == 1 && sliceModePlayback == 0, "Slice mode is on the top-level module menu");
+		fails += samplerFail(voctModeTop == 1, "V/Oct Mode is on the top-level module menu");
 	}
 	{
 		XFXSamplerModule* sw = new XFXSamplerModule;
@@ -14393,6 +14495,136 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(n == 3 && bounds[1] > 1200 && bounds[1] < 1500, "changing SLICES returns dragged slices to equal divisions");
 		delete copy;
 		delete drag;
+	}
+	{
+		Module::ProcessArgs pargs;
+		pargs.sampleRate = 48000.f;
+		pargs.sampleTime = 1.f / 48000.f;
+		XFXSamplerModule* keys = new XFXSamplerModule;
+		fails += samplerFail(keys->voctSliceMode == 0 && keys->sliceRoot == 0, "V/Oct mode defaults to Pitch at C4");
+		const int frames = 4000;
+		keys->store.setLength(0, frames);
+		for (int i = 0; i < frames; i++) {
+			float v = 0.1f * (float)(1 + i / 1000);
+			keys->store.write(0, i, v, v);
+		}
+		keys->params[XFXSamplerModule::SLICE_MODE].setValue(0.f);
+		keys->params[XFXSamplerModule::PLAY_SLICES].setValue(4.f);
+		keys->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+		keys->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+		keys->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+		keys->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+		keys->inputs[XFXSamplerModule::VOCT_INPUT].channels = 1;
+		keys->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+		keys->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		keys->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(1.f, 0);
+		keys->process(pargs);
+		fails += samplerFail(std::fabs(keys->voices[0].cachedRatio - 2.f) < 1e-3f, "Pitch mode still shifts playback by V/Oct");
+		keys->voctSliceMode = 1;
+		keys->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(0.f, 0);
+		keys->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		keys->process(pargs);
+		keys->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(5.f, 0);
+		for (int i = 0; i < 200; i++)
+			keys->process(pargs);
+		fails += samplerFail(keys->voiceSlice[0] == 0 && keys->voiceOrigin[0] < 20, "C4 at 0 V triggers slice 1");
+		fails += samplerFail(std::fabs(keys->voices[0].cachedRatio - 1.f) < 1e-3f, "Slice mode leaves pitch unshifted by V/Oct");
+		fails += samplerFail(keys->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage() > 0.3f && keys->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage() < 0.8f, "slice 1 plays its own audio");
+		keys->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		keys->process(pargs);
+		keys->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(2.f / 12.f, 0);
+		keys->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(5.f, 0);
+		for (int i = 0; i < 200; i++)
+			keys->process(pargs);
+		fails += samplerFail(keys->voiceSlice[0] == 2, "two semitones above C4 trigger slice 3");
+		fails += samplerFail(keys->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage() > 1.1f && keys->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage() < 1.8f, "slice 3 plays its own audio");
+		keys->params[XFXSamplerModule::PLAY_PITCH].setValue(12.f);
+		keys->process(pargs);
+		fails += samplerFail(std::fabs(keys->voices[0].cachedRatio - 2.f) < 1e-3f, "PITCH still transposes in Slice mode");
+		keys->params[XFXSamplerModule::PLAY_PITCH].setValue(0.f);
+		keys->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		keys->process(pargs);
+		keys->sliceRoot = 2;
+		keys->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(-2.f, 0);
+		keys->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(5.f, 0);
+		for (int i = 0; i < 4; i++)
+			keys->process(pargs);
+		fails += samplerFail(keys->voiceSlice[0] == 0, "C2 root maps -2 V to slice 1");
+		keys->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		for (int i = 0; i < 2000; i++)
+			keys->process(pargs);
+		fails += samplerFail(keys->voices[0].envStage == 0, "the previous slice finishes before the out-of-range check");
+		keys->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(-2.f - 1.f / 12.f, 0);
+		keys->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(5.f, 0);
+		keys->process(pargs);
+		fails += samplerFail(keys->voices[0].envStage == 0, "a note below the root does not trigger a slice");
+		keys->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		keys->process(pargs);
+		keys->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(-2.f + 4.f / 12.f, 0);
+		keys->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(5.f, 0);
+		keys->process(pargs);
+		fails += samplerFail(keys->voices[0].envStage == 0, "a note past the last slice does not trigger");
+		keys->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		keys->inputs[XFXSamplerModule::VOCT_INPUT].channels = 2;
+		keys->inputs[XFXSamplerModule::GATE_INPUT].channels = 2;
+		keys->sliceRoot = 0;
+		keys->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(0.f, 0);
+		keys->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(1.f / 12.f, 1);
+		keys->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		keys->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 1);
+		keys->process(pargs);
+		keys->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(5.f, 0);
+		keys->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(5.f, 1);
+		for (int i = 0; i < 4; i++)
+			keys->process(pargs);
+		fails += samplerFail(keys->voiceSlice[0] == 0 && keys->voiceSlice[1] == 1, "poly voices latch different slices");
+		fails += samplerFail(keys->voiceOrigin[0] != keys->voiceOrigin[1] && keys->voiceWin[0] > 2 && keys->voiceWin[1] > 2, "poly voices keep independent slice bounds");
+		keys->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+		keys->inputs[XFXSamplerModule::VOCT_INPUT].channels = 1;
+		keys->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		keys->params[XFXSamplerModule::SLICE_MODE].setValue(0.f);
+		keys->params[XFXSamplerModule::PLAY_SLICES].setValue(4.f);
+		keys->process(pargs);
+		fails += samplerFail(keys->moveSliceMarker(0, 1, 700), "a dragged marker becomes a custom slice");
+		int custom[65];
+		int customN = keys->currentSliceBounds(0, custom, 65);
+		keys->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(1.f / 12.f, 0);
+		keys->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(5.f, 0);
+		keys->process(pargs);
+		fails += samplerFail(customN == 4 && keys->voiceSlice[0] == 1 && keys->voiceOrigin[0] == custom[1] && keys->voiceWin[0] == custom[2] - custom[1], "Slice mode plays the dragged slice bounds");
+		keys->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		keys->process(pargs);
+		keys->params[XFXSamplerModule::SLICE_MODE].setValue(1.f);
+		keys->clearSliceEdits(0);
+		keys->process(pargs);
+		int transient[65];
+		int transientN = keys->currentSliceBounds(0, transient, 65);
+		keys->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(0.f, 0);
+		keys->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(5.f, 0);
+		keys->process(pargs);
+		fails += samplerFail(transientN >= 1 && keys->voiceOrigin[0] == transient[0], "Transient slices use the same V/Oct mapping");
+		keys->inputs[XFXSamplerModule::VOCT_INPUT].channels = 0;
+		keys->params[XFXSamplerModule::PLAY_SLICE].setValue(2.f);
+		keys->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		keys->process(pargs);
+		keys->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(5.f, 0);
+		for (int i = 0; i < 4; i++)
+			keys->process(pargs);
+		int fallbackOrigin = 0;
+		int fallbackWin = 0;
+		keys->playbackWindow(frames, fallbackOrigin, fallbackWin);
+		fails += samplerFail(keys->voices[0].envStage != 0 && fallbackWin >= 2, "unpatched V/Oct still triggers from the SLICE knob");
+		keys->sliceRoot = 3;
+		keys->voctSliceMode = 1;
+		json_t* saved = keys->dataToJson();
+		XFXSamplerModule* loaded = new XFXSamplerModule;
+		loaded->dataFromJson(saved);
+		json_decref(saved);
+		fails += samplerFail(loaded->voctSliceMode == 1 && loaded->sliceRoot == 3, "V/Oct mode and slice root survive JSON");
+		loaded->onReset({});
+		fails += samplerFail(loaded->voctSliceMode == 0 && loaded->sliceRoot == 0, "reset returns V/Oct mode to Pitch at C4");
+		delete loaded;
+		delete keys;
 	}
 	releaseSamplerWidget(live);
 	delete preview;
