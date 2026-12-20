@@ -304,18 +304,104 @@ struct LcdStrip : Widget {
 		e.consume(this);
 		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS)
 			activate(hit(e.pos.x));
-		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_RELEASE && core) {
-			setParam(XFXSampleCore::FN_LOAD, 0.f);
-			setParam(XFXSampleCore::FN_CLEAR, 0.f);
-			setParam(XFXSampleCore::FN_SLOT_A, 0.f);
-			setParam(XFXSampleCore::FN_SLOT_B, 0.f);
-		}
+		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_RELEASE && core)
+			releaseMomentary();
+	}
+	void step() override {
+		Widget::step();
+		syncCells();
 	}
 	void onDragDrop(const event::DragDrop& e) override {
 		if (e.origin != this)
 			Widget::onDragDrop(e);
 	}
+	void releaseMomentary() {
+		setParam(XFXSampleCore::FN_LOAD, 0.f);
+		setParam(XFXSampleCore::FN_CLEAR, 0.f);
+		setParam(XFXSampleCore::FN_SLOT_A, 0.f);
+		setParam(XFXSampleCore::FN_SLOT_B, 0.f);
+	}
+	int mapParam(int i) const {
+		if (i < 0 || i >= count)
+			return -1;
+		if (paramIds[i] >= 0)
+			return paramIds[i];
+		if (kinds[i] == 2)
+			return XFXSampleCore::PLAY_MODE;
+		if (kinds[i] == 3)
+			return XFXSampleCore::FN_SLOT_A;
+		if (kinds[i] == 4)
+			return XFXSampleCore::FN_LOAD;
+		if (kinds[i] == 5)
+			return XFXSampleCore::GRAIN_WINDOW;
+		if (kinds[i] == 6)
+			return XFXSampleCore::FN_REC;
+		if (kinds[i] == 7)
+			return XFXSampleCore::FN_UNDO;
+		return -1;
+	}
+	void syncCells();
 };
+
+// Transparent ParamWidget over one LCD cell so CV-Map, MIDI-Map, and
+// PatchMaster can see the button. The strip still paints the label.
+struct LcdCell : ParamWidget {
+	LcdStrip* strip = NULL;
+	int index = 0;
+	void draw(const DrawArgs& args) override {
+		(void)args;
+	}
+	void onDoubleClick(const event::DoubleClick& e) override {
+		(void)e;
+	}
+	void onButton(const event::Button& e) override {
+		if (e.action != GLFW_PRESS && e.action != GLFW_RELEASE)
+			return;
+		if (APP && APP->scene && APP->scene->rack)
+			ParamWidget::onButton(e);
+		else
+			e.consume(this);
+		if (!strip || e.button != GLFW_MOUSE_BUTTON_LEFT)
+			return;
+		if (e.action == GLFW_PRESS)
+			strip->activate(index);
+		if (e.action == GLFW_RELEASE)
+			strip->releaseMomentary();
+	}
+};
+
+void LcdStrip::syncCells() {
+	float xs[12];
+	float ws[12];
+	float fontPx = 9.f;
+	layout(xs, ws, fontPx);
+	int n = 0;
+	for (Widget* child : children) {
+		LcdCell* cell = dynamic_cast<LcdCell*>(child);
+		if (!cell || n >= count)
+			continue;
+		cell->box.pos = Vec(xs[n], 0.f);
+		cell->box.size = Vec(ws[n], box.size.y);
+		n++;
+	}
+}
+
+static void attachLcdCells(LcdStrip* lcd, Module* module) {
+	if (!lcd)
+		return;
+	for (int i = 0; i < lcd->count; i++) {
+		LcdCell* cell = new LcdCell();
+		cell->strip = lcd;
+		cell->index = i;
+		cell->module = module;
+		cell->paramId = lcd->mapParam(i);
+		cell->box.size = Vec(20.f, lcd->box.size.y);
+		if (module)
+			cell->initParamQuantity();
+		lcd->addChild(cell);
+	}
+	lcd->syncCells();
+}
 
 static void drawWave(NVGcontext* vg, XFXSampleCore* core, int buffer, float x, float y, float w, float h, bool dim) {
 	if (!core)
@@ -437,7 +523,7 @@ struct SamplerDisplay : Widget {
 		nvgLineTo(args.vg, left + (right - left) * end, box.size.y - 3.f);
 		nvgStroke(args.vg);
 		int slices = core->autoSliceCount(core->store.active);
-		int slice = (int)(core->params[XFXSampleCore::PLAY_SLICE].getValue() + core->cvOffset(XFXSampleCore::PLAY_SLICE, 63.f) + 0.5f);
+		int slice = core->sliceIndexNow(core->effectiveSliceCount(core->store.active));
 		if (slice < 0)
 			slice = 0;
 		int bounds[65];
@@ -577,7 +663,7 @@ struct GranularDisplay : Widget {
 			return;
 		float left = 4.f;
 		float right = box.size.x - 4.f;
-		float pos = core->params[XFXSampleCore::GRAIN_POSITION].getValue();
+		float pos = core->grainStartNow();
 		float spray = core->params[XFXSampleCore::GRAIN_SPRAY].getValue();
 		float x0 = left + (right - left) * std::max(0.f, pos - spray);
 		float x1 = left + (right - left) * std::min(1.f, pos + spray);
@@ -593,6 +679,13 @@ struct GranularDisplay : Widget {
 		nvgBeginPath(args.vg);
 		nvgMoveTo(args.vg, hx, 12.f);
 		nvgLineTo(args.vg, hx, box.size.y - 2.f);
+		nvgStroke(args.vg);
+		float startX = left + (right - left) * pos;
+		nvgStrokeColor(args.vg, nvgRGB(0x5a, 0xd0, 0xff));
+		nvgStrokeWidth(args.vg, 1.4f);
+		nvgBeginPath(args.vg);
+		nvgMoveTo(args.vg, startX, 10.f);
+		nvgLineTo(args.vg, startX, box.size.y - 3.f);
 		nvgStroke(args.vg);
 		// Live grain cloud from voice 0.
 		for (int g = 0; g < kSamplerGrains; g++) {
@@ -713,6 +806,7 @@ struct XFXSamplerPanelWidget : ModuleWidget {
 		lcd->kinds = lcdKinds;
 		lcd->box.pos = Vec(14.f, kLcdY);
 		lcd->box.size = Vec(332.f, kLcdH);
+		attachLcdCells(lcd, module);
 		addChild(lcd);
 		static const int upper[] = {
 			XFXSampleCore::VOCT_INPUT, XFXSampleCore::GATE_INPUT, XFXSampleCore::START_CV_INPUT, XFXSampleCore::LEN_CV_INPUT,
@@ -800,6 +894,7 @@ struct XFXLooperWidget : ModuleWidget {
 		lcd->kinds = lcdKinds;
 		lcd->box.pos = Vec(14.f, kLcdY);
 		lcd->box.size = Vec(332.f, kLcdH);
+		attachLcdCells(lcd, module);
 		addChild(lcd);
 		static const int upper[] = {
 			XFXSampleCore::REC_GATE_INPUT, XFXSampleCore::PLAY_GATE_INPUT, XFXSampleCore::DUB_GATE_INPUT, XFXSampleCore::SWAP_GATE_INPUT,
@@ -882,6 +977,7 @@ struct XFXGranularWidget : ModuleWidget {
 		lcd->kinds = lcdKinds;
 		lcd->box.pos = Vec(14.f, kLcdY);
 		lcd->box.size = Vec(332.f, kLcdH);
+		attachLcdCells(lcd, module);
 		addChild(lcd);
 		static const int upper[] = {
 			XFXSampleCore::VOCT_INPUT, XFXSampleCore::GATE_INPUT, XFXSampleCore::POS_CV_INPUT, XFXSampleCore::SCAN_CV_INPUT,

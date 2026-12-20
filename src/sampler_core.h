@@ -1357,13 +1357,13 @@ struct XFXSampleCore : Module {
 		}
 		int sliceCount = autoSliceCount(store.active);
 		if ((sliceCount > 1 || hasSliceEdits(store.active)) && win >= 2) {
-			int sliceIndex = (int)(params[PLAY_SLICE].getValue() + cvOffset(PLAY_SLICE, 63.f) + 0.5f);
-			if (sliceIndex < 0)
-				sliceIndex = 0;
 			int bounds[65];
 			int n = sliceBounds(store.active, origin, win, sliceCount, bounds, 65);
 			if (n < 1)
 				n = 1;
+			int sliceIndex = sliceIndexNow(n);
+			if (sliceIndex < 0)
+				sliceIndex = 0;
 			if (sliceIndex >= n)
 				sliceIndex = n - 1;
 			origin = bounds[sliceIndex];
@@ -1617,6 +1617,18 @@ struct XFXSampleCore : Module {
 		if (buffer >= 0 && buffer <= 1 && hasSliceEdits(buffer) && sliceBase[buffer] >= 1)
 			return sliceBase[buffer];
 		return param;
+	}
+
+	int effectiveSliceCount(int buffer) {
+		int count = autoSliceCount(buffer);
+		if (hasSliceEdits(buffer)) {
+			int param = (int)(params[PLAY_SLICES].getValue() + 0.5f);
+			if (param > count)
+				count = param;
+		}
+		if (count < 1)
+			count = 1;
+		return count;
 	}
 
 	void watchSliceParam() {
@@ -2230,6 +2242,50 @@ struct XFXSampleCore : Module {
 		else if (paramId == GRAIN_SPRAY)
 			addJack(SPRAY_CV_INPUT, span);
 		return add;
+	}
+
+	// Play - Slice CV stays on 0..10 V. The active slice count only subdivides
+	// that range: floor(norm * N), clamped to the last slice.
+	int sliceIndexNow(int sliceCount) {
+		if (sliceCount < 1)
+			sliceCount = 1;
+		int index = (int)(params[PLAY_SLICE].getValue() + 0.5f);
+		float norm = 0.f;
+		for (int i = 0; i < kCvCount; i++) {
+			if (cvAssign[i] != PLAY_SLICE || !inputs[CV1_INPUT + i].isConnected())
+				continue;
+			float volts = inputs[CV1_INPUT + i].getVoltageSum();
+			if (!samplerFinite(volts))
+				continue;
+			norm += params[CV_ATTEN1 + i].getValue() * volts / 10.f;
+		}
+		if (inputs[SLICE_CV_INPUT].isConnected()) {
+			float volts = inputs[SLICE_CV_INPUT].getVoltageSum();
+			if (samplerFinite(volts))
+				norm += volts / 10.f;
+		}
+		if (norm < 0.f)
+			norm = 0.f;
+		if (norm > 1.f)
+			norm = 1.f;
+		int add = (int)std::floor((double)norm * (double)sliceCount);
+		if (add >= sliceCount)
+			add = sliceCount - 1;
+		index += add;
+		if (index < 0)
+			index = 0;
+		if (index >= sliceCount)
+			index = sliceCount - 1;
+		return index;
+	}
+
+	float grainStartNow() {
+		float pos = params[GRAIN_POSITION].getValue() + cvOffset(GRAIN_POSITION, 1.f);
+		if (pos < 0.f)
+			pos = 0.f;
+		if (pos > 1.f)
+			pos = 1.f;
+		return pos;
 	}
 
 	// A waiting swap switches now. Otherwise the other slot arms SWAP, and the current slot does nothing.
@@ -3891,7 +3947,7 @@ struct XFXSampleCore : Module {
 			engine = 0;
 		if (engine > 2)
 			engine = 2;
-		int sliceNow = (int)(params[PLAY_SLICE].getValue() + cvOffset(PLAY_SLICE, 63.f) + 0.5f);
+		int sliceNow = sliceIndexNow(effectiveSliceCount(store.active));
 		bool sliceJumped = lastSlice >= 0 && sliceNow != lastSlice;
 		bool windowMoved = lastWinOrigin >= 0 && lastWinLen >= 2 && (lastWinOrigin != origin || lastWinLen != win);
 		// Fit keeps the phase in window units, because the region is the
@@ -4391,7 +4447,7 @@ struct XFXSampleCore : Module {
 			render.blur = blur;
 			render.grainSize = params[GRAIN_SIZE].getValue() + cvOffset(GRAIN_SIZE, 1.f);
 			render.grainDensity = params[GRAIN_DENSITY].getValue() + cvOffset(GRAIN_DENSITY, 1.f);
-			render.grainPosition = params[GRAIN_POSITION].getValue() + cvOffset(GRAIN_POSITION, 1.f);
+			render.grainPosition = grainStartNow();
 			render.grainSpray = params[GRAIN_SPRAY].getValue() + cvOffset(GRAIN_SPRAY, 1.f);
 			render.grainScan = params[GRAIN_SCAN].getValue() + cvOffset(GRAIN_SCAN, 4.f);
 			if (render.grainSize < 0.f) render.grainSize = 0.f;

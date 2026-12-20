@@ -321,6 +321,40 @@ int samplerCheckAll(const char* pluginDir) {
 		splitFail(n == 5, "a manual slice adds one boundary");
 		delete sliced;
 	}
+	{
+		const int counts[] = {4, 7, 9, 16};
+		bool scaled = true;
+		for (int c = 0; c < 4; c++) {
+			XFXSamplerPanelModule* sliceCv = new XFXSamplerPanelModule;
+			sliceCv->params[XFXSampleCore::SLICE_MODE].setValue(0.f);
+			sliceCv->params[XFXSampleCore::PLAY_SLICES].setValue((float)counts[c]);
+			sliceCv->params[XFXSampleCore::PLAY_SLICE].setValue(0.f);
+			sliceCv->inputs[XFXSampleCore::SLICE_CV_INPUT].channels = 1;
+			sliceCv->store.setLength(0, 1600);
+			sliceCv->inputs[XFXSampleCore::SLICE_CV_INPUT].setVoltage(5.f, 0);
+			int mid = sliceCv->sliceIndexNow(counts[c]);
+			int expectMid = (int)std::floor(0.5 * (double)counts[c]);
+			if (expectMid >= counts[c])
+				expectMid = counts[c] - 1;
+			sliceCv->inputs[XFXSampleCore::SLICE_CV_INPUT].setVoltage(10.f, 0);
+			int last = sliceCv->sliceIndexNow(counts[c]);
+			sliceCv->inputs[XFXSampleCore::SLICE_CV_INPUT].setVoltage(0.f, 0);
+			int first = sliceCv->sliceIndexNow(counts[c]);
+			if (mid != expectMid || last != counts[c] - 1 || first != 0)
+				scaled = false;
+			delete sliceCv;
+		}
+		splitFail(scaled, "Play - Slice CV stays on one voltage range as SLICES changes");
+		XFXGranularModule* grain = new XFXGranularModule;
+		grain->params[XFXSampleCore::GRAIN_POSITION].setValue(0.25f);
+		splitFail(std::fabs(grain->grainStartNow() - 0.25f) < 1e-5f, "Grain START marker tracks the start position");
+		grain->params[XFXSampleCore::GRAIN_POSITION].setValue(0.8f);
+		splitFail(std::fabs(grain->grainStartNow() - 0.8f) < 1e-4f, "Grain START marker follows the knob");
+		grain->inputs[XFXSampleCore::POS_CV_INPUT].channels = 1;
+		grain->inputs[XFXSampleCore::POS_CV_INPUT].setVoltage(1.f, 0);
+		splitFail(std::fabs(grain->grainStartNow() - 0.9f) < 1e-4f, "Grain START marker includes CV");
+		delete grain;
+	}
 
 	if (!gSplitFails)
 		std::printf("sampler, looper, and granular checks ok\n");
