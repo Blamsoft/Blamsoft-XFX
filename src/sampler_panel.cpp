@@ -461,7 +461,124 @@ static void drawWave(NVGcontext* vg, XFXSampleCore* core, int buffer, float x, f
 
 struct SamplerDisplay : Widget {
 	XFXSampleCore* core = NULL;
+	int hoverMarker = -1;
+	int dragMarker = -1;
+	float dragX = 0.f;
+	GLFWcursor* resizeCursor = NULL;
+	~SamplerDisplay() {
+		if (resizeCursor)
+			glfwDestroyCursor(resizeCursor);
+	}
+	int markerAt(float x) {
+		if (!core)
+			return -1;
+		int bounds[65];
+		int n = core->currentSliceBounds(core->store.active, bounds, 65);
+		int frames = core->store.length(core->store.active);
+		if (n < 2 || frames < 2)
+			return -1;
+		float left = 4.f;
+		float right = box.size.x - 4.f;
+		int best = -1;
+		float bestD = 6.f;
+		for (int i = 1; i < n; i++) {
+			float mx = left + (right - left) * ((float)bounds[i] / (float)frames);
+			float d = std::fabs(x - mx);
+			if (d <= bestD) {
+				bestD = d;
+				best = i;
+			}
+		}
+		return best;
+	}
+	GLFWwindow* glfwWin() {
+		if (APP && APP->window && APP->window->win)
+			return APP->window->win;
+		return glfwGetCurrentContext();
+	}
+	void setResizeCursor(bool on) {
+		GLFWwindow* win = glfwWin();
+		if (!win)
+			return;
+		if (on) {
+			if (!resizeCursor)
+				resizeCursor = glfwCreateStandardCursor(GLFW_HRESIZE_CURSOR);
+			glfwSetCursor(win, resizeCursor);
+		}
+		else {
+			glfwSetCursor(win, NULL);
+		}
+	}
+	int frameAt(float x) {
+		int frames = core ? core->store.length(core->store.active) : 0;
+		float left = 4.f;
+		float right = box.size.x - 4.f;
+		float norm = (right > left) ? (x - left) / (right - left) : 0.f;
+		if (norm < 0.f)
+			norm = 0.f;
+		if (norm > 1.f)
+			norm = 1.f;
+		return (int)std::floor((double)norm * (double)frames + 0.5);
+	}
+	void onHover(const event::Hover& e) override {
+		hoverMarker = markerAt(e.pos.x);
+		setResizeCursor(hoverMarker > 0);
+		Widget::onHover(e);
+	}
+	void onLeave(const event::Leave& e) override {
+		hoverMarker = -1;
+		dragMarker = -1;
+		setResizeCursor(false);
+		Widget::onLeave(e);
+	}
+	void endSliceDrag() {
+		dragMarker = -1;
+		setResizeCursor(hoverMarker > 0);
+	}
+	void step() override {
+		Widget::step();
+		GLFWwindow* win = glfwWin();
+		if (dragMarker > 0 && win && glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_LEFT) == GLFW_RELEASE)
+			endSliceDrag();
+		if (dragMarker < 1 && hoverMarker > 0 && APP && APP->scene) {
+			math::Vec origin = getAbsoluteOffset(math::Vec(0.f, 0.f));
+			math::Vec mouse = APP->scene->getMousePos();
+			if (mouse.x < origin.x || mouse.y < origin.y || mouse.x > origin.x + box.size.x || mouse.y > origin.y + box.size.y) {
+				hoverMarker = -1;
+				setResizeCursor(false);
+			}
+		}
+	}
+	void onDragMove(const event::DragMove& e) override {
+		if (dragMarker < 1 || !core)
+			return;
+		float zoom = getAbsoluteZoom();
+		if (zoom < 1e-6f)
+			zoom = 1.f;
+		dragX += e.mouseDelta.x / zoom;
+		core->moveSliceMarker(core->store.active, dragMarker, frameAt(dragX));
+	}
+	void onDragEnd(const event::DragEnd& e) override {
+		(void)e;
+		endSliceDrag();
+	}
 	void onButton(const event::Button& e) override {
+		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_RELEASE && dragMarker > 0) {
+			endSliceDrag();
+			e.consume(this);
+			return;
+		}
+		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS && core) {
+			int hit = markerAt(e.pos.x);
+			if (hit > 0) {
+				dragMarker = hit;
+				hoverMarker = hit;
+				dragX = e.pos.x;
+				setResizeCursor(true);
+				e.consume(this);
+				return;
+			}
+		}
 		if (e.button != GLFW_MOUSE_BUTTON_RIGHT || e.action != GLFW_PRESS || !core) {
 			Widget::onButton(e);
 			return;
@@ -565,6 +682,16 @@ struct SamplerDisplay : Widget {
 				std::snprintf(num, sizeof(num), "%d", s + 1);
 				nvgFillColor(args.vg, s == slice ? nvgRGB(0xff, 0xce, 0x3a) : nvgRGB(0xc6, 0xc6, 0xc6));
 				nvgText(args.vg, (x0 + x1) * 0.5f, 13.f, num, NULL);
+			}
+			int lit = dragMarker > 0 ? dragMarker : hoverMarker;
+			if (lit > 0 && lit < boundN) {
+				float x = left + (right - left) * ((float)bounds[lit] / (float)frames);
+				nvgStrokeColor(args.vg, nvgRGB(0xff, 0xff, 0xff));
+				nvgStrokeWidth(args.vg, 2.f);
+				nvgBeginPath(args.vg);
+				nvgMoveTo(args.vg, x, 12.f);
+				nvgLineTo(args.vg, x, box.size.y - 4.f);
+				nvgStroke(args.vg);
 			}
 		}
 		float head = core->playheadNorm.load(std::memory_order_acquire);

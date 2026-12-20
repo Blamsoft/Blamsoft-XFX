@@ -355,6 +355,47 @@ int samplerCheckAll(const char* pluginDir) {
 		splitFail(std::fabs(grain->grainStartNow() - 0.9f) < 1e-4f, "Grain START marker includes CV");
 		delete grain;
 	}
+	{
+		XFXSamplerPanelModule* drag = new XFXSamplerPanelModule;
+		drag->params[XFXSampleCore::SLICE_MODE].setValue(0.f);
+		drag->params[XFXSampleCore::PLAY_SLICES].setValue(4.f);
+		drag->store.setLength(0, 4000);
+		int bounds[65];
+		int n = drag->currentSliceBounds(0, bounds, 65);
+		splitFail(n == 4 && bounds[1] == 1000, "four equal slices start at the quarter boundaries");
+		splitFail(!drag->hasSliceEdits(0), "equal slices start with no custom edits");
+		splitFail(drag->moveSliceMarker(0, 1, 1400), "dragging a slice marker moves it");
+		splitFail(drag->hasSliceEdits(0), "dragging an auto slice promotes it to a custom slice");
+		splitFail((int)(drag->params[XFXSampleCore::PLAY_SLICES].getValue() + 0.5f) == 4, "dragging a slice leaves SLICES unchanged");
+		n = drag->currentSliceBounds(0, bounds, 65);
+		splitFail(n == 4 && bounds[1] == 1400 && bounds[2] == 2000, "the dragged boundary lands on the requested frame");
+		drag->moveSliceMarker(0, 1, 3900);
+		n = drag->currentSliceBounds(0, bounds, 65);
+		splitFail(bounds[1] < bounds[2] && bounds[1] <= bounds[2] - 8, "a dragged marker cannot cross the next slice");
+		drag->moveSliceMarker(0, 1, 0);
+		n = drag->currentSliceBounds(0, bounds, 65);
+		splitFail(bounds[1] >= bounds[0] + 8, "a dragged marker stays inside the start of the region");
+		json_t* saved = drag->dataToJson();
+		XFXSamplerPanelModule* copy = new XFXSamplerPanelModule;
+		copy->dataFromJson(saved);
+		json_decref(saved);
+		copy->store.setLength(0, 4000);
+		copy->params[XFXSampleCore::SLICE_MODE].setValue(0.f);
+		int copied[65];
+		int cn = copy->currentSliceBounds(0, copied, 65);
+		splitFail(copy->hasSliceEdits(0) && cn == n && copied[1] == bounds[1], "dragged slice positions survive JSON");
+		Module::ProcessArgs dragArgs;
+		dragArgs.sampleRate = 48000.f;
+		dragArgs.sampleTime = 1.f / 48000.f;
+		drag->process(dragArgs);
+		drag->params[XFXSampleCore::PLAY_SLICES].setValue(3.f);
+		drag->process(dragArgs);
+		splitFail(!drag->hasSliceEdits(0), "changing SLICES clears dragged custom slices");
+		n = drag->currentSliceBounds(0, bounds, 65);
+		splitFail(n == 3 && bounds[1] > 1200 && bounds[1] < 1500, "changing SLICES returns dragged slices to equal divisions");
+		delete copy;
+		delete drag;
+	}
 
 	if (!gSplitFails)
 		std::printf("sampler, looper, and granular checks ok\n");

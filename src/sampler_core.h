@@ -1375,7 +1375,7 @@ struct XFXSampleCore : Module {
 
 	// bounds[0..n] are slice edges in buffer frames. Equal mode splits the
 	// window evenly. Transient mode uses the strongest stored onsets inside it.
-	int sliceBounds(int buffer, int origin, int win, int sliceCount, int* bounds, int cap) {
+	int sliceBounds(int buffer, int origin, int win, int sliceCount, int* bounds, int cap, bool edits = true) {
 		if (!bounds || cap < 2)
 			return 0;
 		if (sliceCount < 1)
@@ -1399,6 +1399,8 @@ struct XFXSampleCore : Module {
 				sliceLen = 2;
 			for (int i = 0; i <= sliceCount && i < cap; i++)
 				bounds[i] = origin + i * sliceLen;
+			if (!edits)
+				return sliceCount;
 			return applySliceEdits(buffer, origin, win, bounds, sliceCount, cap);
 		}
 		int picked[63];
@@ -1433,12 +1435,85 @@ struct XFXSampleCore : Module {
 				bounds[i] = origin + i * sliceLen;
 			if (sliceCount < cap)
 				bounds[sliceCount] = origin + win;
+			if (!edits)
+				return sliceCount;
 			return applySliceEdits(buffer, origin, win, bounds, sliceCount, cap);
 		}
 		for (int i = 0; i < n && i + 2 < cap; i++)
 			bounds[i + 1] = picked[i];
 		bounds[n + 1] = origin + win;
+		if (!edits)
+			return n + 1;
 		return applySliceEdits(buffer, origin, win, bounds, n + 1, cap);
+	}
+
+	int sliceRegion(int buffer, int& origin, int& win) {
+		int len = store.length(buffer);
+		origin = 0;
+		win = len;
+		if (len < 2)
+			return len;
+		float start = 0.f;
+		float end = 1.f;
+		regionNorms(start, end);
+		origin = (int)std::floor((double)start * (double)len + 0.5);
+		int endFrame = (int)std::floor((double)end * (double)len + 0.5);
+		win = endFrame - origin;
+		if (win < 2) {
+			origin = 0;
+			win = len;
+		}
+		return len;
+	}
+
+	int currentSliceBounds(int buffer, int* bounds, int cap) {
+		int origin = 0;
+		int win = 0;
+		int len = sliceRegion(buffer, origin, win);
+		if (len < 2)
+			return 0;
+		return sliceBounds(buffer, origin, win, autoSliceCount(buffer), bounds, cap, true);
+	}
+
+	// Store the visible internal boundaries as custom slices. SLICES stays put.
+	void publishCustomBounds(int buffer, const int* bounds, int n) {
+		if (buffer < 0 || buffer > 1 || !bounds || n < 2)
+			return;
+		int origin = 0;
+		int win = 0;
+		sliceRegion(buffer, origin, win);
+		int autoBounds[65];
+		int autoN = sliceBounds(buffer, origin, win, autoSliceCount(buffer), autoBounds, 65, false);
+		int rem[63];
+		int remN = 0;
+		for (int i = 1; i < autoN && remN < 63; i++)
+			rem[remN++] = autoBounds[i];
+		int add[63];
+		int addN = 0;
+		for (int i = 1; i < n && addN < 63; i++)
+			add[addN++] = bounds[i];
+		if (!hasSliceEdits(buffer))
+			sliceBase[buffer] = autoSliceCount(buffer);
+		publishSliceEdit(buffer, add, addN, rem, remN);
+	}
+
+	bool moveSliceMarker(int buffer, int marker, int frame) {
+		int bounds[65];
+		int n = currentSliceBounds(buffer, bounds, 65);
+		if (marker < 1 || marker >= n)
+			return false;
+		int gap = 8;
+		int lo = bounds[marker - 1] + gap;
+		int hi = bounds[marker + 1] - gap;
+		if (hi < lo)
+			return false;
+		if (frame < lo)
+			frame = lo;
+		if (frame > hi)
+			frame = hi;
+		bounds[marker] = frame;
+		publishCustomBounds(buffer, bounds, n);
+		return true;
 	}
 
 	bool hasSliceEdits(int buffer) {
