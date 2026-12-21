@@ -1709,10 +1709,9 @@ void samplerVoiceRender(SamplerVoice& voice, SamplerStore& store, int buffer, in
 		applyBlur(voice, render.blur, dryL, dryR, outL, outR);
 		return;
 	}
-	if (render.engine == 1) {
-		// RESAMPLE is the stretch reader. Pitch and V/Oct only change the
-		// grain spacing. The playhead is the Speed clock, the same position
-		// the display already used, and the next grain is placed on it.
+	if (render.engine == 3) {
+		// Keep-pitch tempo fit still uses the stretch reader. RESAMPLE itself
+		// is a direct read: the playhead advances by pitch times speed.
 		double timePos = voice.analysis;
 		renderStretch(voice, store, buffer, origin, length, render, dryL, dryR);
 		if (!render.holdPhase) {
