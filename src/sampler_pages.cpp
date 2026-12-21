@@ -134,6 +134,8 @@ SamplerStore::SamplerStore()
 	loadSlot[1].store(0);
 	gen[0].store(0);
 	gen[1].store(0);
+	flattenSerial[0].store(0);
+	flattenSerial[1].store(0);
 	dirty[0].store(0);
 	dirty[1].store(0);
 	inProcess.store(0);
@@ -713,6 +715,7 @@ void SamplerStore::installFlatten(SamplerTake* take) {
 	queueDiscard(take);
 	status[0] = 0;
 	bump(buffer);
+	flattenSerial[buffer].fetch_add(1);
 	envInvalidate(buffer);
 }
 

@@ -456,6 +456,7 @@ struct XFXSamplerModule : Module {
 	int lastEngine;
 	int lastPlayMode;
 	unsigned heardGen;
+	unsigned heardFlatten;
 	int armSeek;
 	std::atomic<int> statusCode;
 	std::string patchDir;
@@ -1118,6 +1119,7 @@ struct XFXSamplerModule : Module {
 		lastEngine = -1;
 		lastPlayMode = -1;
 		heardGen = 0;
+		heardFlatten = 0;
 		armSeek = 0;
 		statusCode.store(0);
 		for (int i = 0; i < kCvCount; i++)
@@ -4452,12 +4454,16 @@ struct XFXSamplerModule : Module {
 			lastPlayMode = playMode;
 		}
 		unsigned genNow = store.gen[store.active].load();
+		unsigned flatNow = store.flattenSerial[store.active].load();
+		bool flattenEdit = flatNow != heardFlatten;
+		heardFlatten = flatNow;
 		if (genNow != heardGen) {
 			heardGen = genNow;
 			// Overdub, multiply, and punch-in write the buffer they are playing.
 			// That bumps the edit counter. It is not a new take, so the playhead
-			// stays where it is. A load or a clear still restarts.
-			bool selfEdit = odubLive || odubHold || multOn || (wantRec && !recAway) || bufferEdit || ins;
+			// stays where it is. Flattening a finished insert is the same take.
+			// A load or a clear still restarts.
+			bool selfEdit = odubLive || odubHold || multOn || (wantRec && !recAway) || bufferEdit || ins || flattenEdit;
 			if (!selfEdit)
 				armSeek = 1;
 		}
@@ -15831,6 +15837,50 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(badCh == 0, "reverse poly EOC stays at the input channel count");
 		fails += samplerFail(eocCh > 0, "reverse poly EOC fires");
 		delete poly;
+	}
+	{
+		const char* modeName[] = {"one-shot", "one-shot gated", "loop", "loop gated"};
+		const char* engName[] = {"OFF", "RESAMPLE", "GRANULAR"};
+		for (int mode = 0; mode < 4; mode++) {
+			for (int eng = 0; eng < 3; eng++) {
+				XFXSamplerModule* m = new XFXSamplerModule;
+				m->params[XFXSamplerModule::PLAY_MODE].setValue((float)mode);
+				m->params[XFXSamplerModule::PLAY_ENGINE].setValue((float)eng);
+				m->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+				m->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+				m->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+				m->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+				m->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+				m->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+				m->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+				m->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+				for (int i = 0; i < 4800; i++)
+					m->store.write(0, i, 0.25f, 0.25f);
+				for (int i = 0; i < 600; i++)
+					m->process(pargs);
+				m->params[XFXSamplerModule::FN_INS].setValue(1.f);
+				m->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(1.f, 0);
+				for (int i = 0; i < 300; i++)
+					m->process(pargs);
+				double before = m->voices[0].readPos;
+				m->params[XFXSamplerModule::FN_INS].setValue(0.f);
+				int snapped = 0;
+				double prev = before;
+				for (int i = 0; i < 24000; i++) {
+					m->process(pargs);
+					double now = m->voices[0].readPos;
+					// A loop wrap moves backward by most of the window. A seek
+					// to Start moves backward from the middle of the window.
+					if (now + 40.0 < prev && prev < 2000.0)
+						snapped = 1;
+					prev = now;
+				}
+				char msg[140];
+				std::snprintf(msg, sizeof msg, "%s %s keeps the playhead after insert turns off", modeName[mode], engName[eng]);
+				fails += samplerFail(!snapped && m->store.length(0) > 4800, msg);
+				delete m;
+			}
+		}
 	}
 	releaseSamplerWidget(live);
 	delete preview;

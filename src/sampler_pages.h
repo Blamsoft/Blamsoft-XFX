@@ -95,6 +95,9 @@ struct SamplerStore {
 	std::atomic<SamplerTake*> loadSlot[2];
 	std::atomic<SamplerTake*> flattenInbox;
 	std::atomic<unsigned> gen[2];
+	// Bumped when a finished insert is flattened into one table. The audio
+	// is the same take, so the playhead must not seek back to Start.
+	std::atomic<unsigned> flattenSerial[2];
 	std::atomic<int> dirty[2];
 	std::atomic<int> inProcess;
 	SamplerSnapshot snapPool[2];
