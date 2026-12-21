@@ -12,19 +12,19 @@ Poly cables on IN L, IN R, SIDE, and the CV inputs are summed to one channel; th
 
 ## XFX Sampler, XFX Looper, and XFX Granular
 
-The former all-in-one sampler is now three 24 HP modules. They share the Alpha 34 recorder, WAV, and 16-voice engine.
+This branch is version 2.0.7-beta2. The former all-in-one sampler is now three 24 HP modules. They share the recorder, WAV, and 16-voice engine. There are no panel tabs.
 
 - **XFX Sampler** (`Sampler`) plays slices, one-shots, gated notes, and loops from V/OCT and GATE.
 - **XFX Looper** (`Looper`) records, overdubs, swaps, and syncs two loop slots.
 - **XFX Granular** (`Granular`) plays a polyphonic grain cloud, with freeze and window shapes.
 
-XFX Sampler is a 24 HP sampler. MODE is One-shot, One-shot gated, Loop, and Loop gated. A new module opens in One-shot. The alpha does not keep cables or play mode from an older Sampler patch. One-shot, One-shot gated, and Loop gated play one voice per GATE and V/OCT channel, up to 16, pitched from ROOT. VEL is a dedicated velocity jack. ATTACK, RELEASE, and the VEL trim shape the note. LISTEN, in the audio row between IN II and SYNC, passes the input through to the output in every play mode. It records into paged stereo buffers A and B, up to 120 seconds. A and B tabs select the buffer. LOAD, drag and drop, and CROP put a sample in the buffer. CROP trims silence. The Engine switch is OFF, RESAMPLE, or GRANULAR, and those names are on the display. Blur is per voice. Overdub, multiply, divide, insert, reverse, replace, dynamic record, and sync remain. Buffer edits are undone from Rack's Edit menu. Opening a patch does not add an undo step. Multiply, Divide, Slices, Slice, Direction, Fit length, and Fit mode are on the right-click menu. Load and save are WAV files. With SYNC patched, Loop and Loop gated play locked to that clock, including a mono gate held high or rising once, and the PLAY transport, so the Start-to-End region lasts the chosen number of beats. A loaded sample can be fitted to 1, 2, 4, 8, 16, 32, or 64 beats. SYNC unpatched leaves playback as it was. One-shot notes are not tempo-fitted.
+XFX Sampler opens in One-shot. The play-mode cell cycles One-shot, Gated, and Loop. One-shot and gated notes play one voice per GATE and V/OCT channel, up to 16. PITCH, START, LENGTH, MIX, SLICES, SLICE, ATTACK, and RELEASE are on the panel. Slice boundaries can be dragged on the waveform. Slice mode is Transient or Equal. V/Oct Mode is Pitch, or Slice, which plays a slice for each semitone from a chosen root of C4, C3, C2, or C1. Direction is forward, reverse, or ping-pong, and the Direction menu checks the active choice. In Loop, EOC fires when the slice being played wraps. In the one-shot modes, EOC stays on the input channel count, and a release tail fires on the channel that started the note.
 
-Playback follows the same polyphony as XFX Wave and XFX F-35. The channel count is the wider of the V/OCT input, the GATE jack, and the VEL jack, at least 1, and at most 16. V/OCT, GATE, and VEL are the first three jacks on the upper row, then CV 1, CV 2, and CV 3. The audio row is IN I, IN II, LISTEN, SYNC, REC, EOC, OUT I, and OUT II. EOC is the end-of-cycle pulse. Each channel has its own voice, allocated up front. V/OCT uses `60 + 12 * volts`, so 0 V is unity pitch. A per-channel cable uses that channel, and a shorter cable falls back to channel 0, as XFX F-35 does for its frequency CV. The right-click menu can sum the voices to one stereo pair. XFX Wave and XFX F-35 do not have that switch.
+XFX Looper records and overdubs two slots. Turning overdub off leaves the playhead where it is. REC/DUB, A/B SWAP, REV, 2X, /2, UNDO, CLEAR, and SYNC sit on the LCD strip. CLK syncs the loop when a clock is patched.
 
-Key zones, edited from the right-click menu and stored in the patch, map a key range and a velocity range onto a slice of the loop. Velocity comes from a CV input assigned to Velocity, 0 to 10 V. Pitch tracking is per zone, relative to a root note. The recorder itself stays mono, and polyphonic audio inputs are summed into it.
+XFX Granular plays grains from POSITION, SCAN, SIZE, DENSITY, and SPRAY. FREEZE holds the cloud. The display marks the grain start from POSITION and the POS input. VEL shapes the note.
 
-RESAMPLE is the time-stretch reader: Pitch and V/Oct change pitch only, and Speed and tempo-fit change timing only. The playhead stays on that Speed clock.
+Each module records into paged stereo buffers A and B, up to 120 seconds. LOAD and the right-click menu put a WAV in a slot. Buffer edits are undone from Rack's Edit menu. V/OCT uses `60 + 12 * volts` in Pitch mode, so 0 V is unity pitch. The right-click menu can sum Sampler and Granular outputs to one stereo pair.
 
 Product manual: [docs/XFX-Sampler-manual.md](docs/XFX-Sampler-manual.md).
 
