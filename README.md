@@ -12,7 +12,7 @@ Poly cables on IN L, IN R, SIDE, and the CV inputs are summed to one channel; th
 
 ## XFX Sampler, XFX Looper, and XFX Granular
 
-This branch is version 2.0.7-beta6. The former all-in-one sampler is now three 24 HP modules. They share the recorder, WAV, and 16-voice engine. There are no panel tabs.
+This branch is version 2.0.7-beta7. The former all-in-one sampler is now three 24 HP modules. They share the recorder, WAV, and 16-voice engine. There are no panel tabs.
 
 - **XFX Sampler** (`Sampler`) plays slices, one-shots, gated notes, and loops from V/OCT and GATE.
 - **XFX Looper** (`Looper`) records, overdubs, swaps, and syncs two loop slots.
@@ -20,7 +20,7 @@ This branch is version 2.0.7-beta6. The former all-in-one sampler is now three 2
 
 XFX Sampler opens in One-shot. The play-mode cell cycles One-shot, Gated, and Loop. One-shot and gated notes play one voice per GATE and V/OCT channel, up to 16. PITCH, START, LENGTH, MIX, SLICES, SLICE, ATTACK, and RELEASE are on the panel. Slice boundaries can be dragged on the waveform. Slice mode is Transient or Equal. V/Oct Mode is Pitch, or Slice, which plays a slice for each semitone from a chosen root of C4, C3, C2, or C1. Direction is forward, reverse, or ping-pong, and the Direction menu checks the active choice. Negative Speed plays reverse even when Reverse is off. In Loop, EOC fires when the slice being played wraps, including a reverse wrap at the start of the window. A queued A/B swap follows that same wrap. In the one-shot modes, EOC stays on the input channel count, and a release tail fires on the channel that started the note.
 
-XFX Looper records and overdubs two slots. Turning overdub off leaves the playhead where it is. Finishing an insert flattens the same take, and the playhead stays where it is. REC/DUB, A/B SWAP, REV, 2X, /2, UNDO, CLEAR, and SYNC sit on the LCD strip. CLK syncs the loop when a clock is patched.
+XFX Looper records and overdubs two slots. Turning overdub off leaves the playhead where it is. Finishing an insert flattens the same take, and the playhead stays where it is. REC/DUB, A/B SWAP, REV, 2X, /2, UNDO, CLEAR, and SYNC sit on the LCD strip. The right-click menu selects the multiply and divide factors, and those selections survive a patch. An assignable CV input can fire a fixed 2X, 3X, 4X, 1/2, 1/3, or 1/4 factor without changing that selection. CLK syncs the loop when a clock is patched.
 
 XFX Granular plays grains from POSITION, SCAN, SIZE, DENSITY, and SPRAY. FREEZE holds the cloud. The display marks the grain start from POSITION and the POS input. VEL shapes the note.
 

@@ -311,6 +311,7 @@ struct XFXSampleCore : Module {
 	int requestMultiply;
 	// 2, 3, or 4. The Multiply menu and a Multiply CV edge both use it.
 	int multiplyRatio;
+	int divideRatio;
 	// What a normal take does when REC ends. 0 stop, 1 play, 2 overdub.
 	// Background recording onto the other slot does not use this.
 	int afterRecord;
@@ -728,6 +729,7 @@ struct XFXSampleCore : Module {
 		zoneCount = 0;
 		gateStopsAtEnd = false;
 		multiplyRatio = 2;
+		divideRatio = 2;
 		afterRecord = 0;
 		bgRecord = 0;
 		dynReleaseMs = 400;
@@ -1251,6 +1253,7 @@ struct XFXSampleCore : Module {
 		tab = 0;
 		sumMono = false;
 		multiplyRatio = 2;
+		divideRatio = 2;
 		afterRecord = 0;
 		voctSliceMode = 0;
 		sliceRoot = 0;
@@ -1330,6 +1333,7 @@ struct XFXSampleCore : Module {
 		json_object_set_new(root, "fitLength", json_integer(fitLength.load()));
 		json_object_set_new(root, "fitMode", json_integer(fitMode.load()));
 		json_object_set_new(root, "multiplyRatio", json_integer(multiplyRatio));
+		json_object_set_new(root, "divideRatio", json_integer(divideRatio));
 		json_object_set_new(root, "afterRecord", json_integer(afterRecord));
 		json_object_set_new(root, "bgRecord", json_integer(bgRecord));
 		json_object_set_new(root, "dynReleaseMs", json_integer(dynReleaseMs));
@@ -2143,7 +2147,7 @@ struct XFXSampleCore : Module {
 		if (cv) {
 			for (int i = 0; i < kCvCount; i++) {
 				int v = (int)json_integer_value(json_array_get(cv, i));
-				if (v < -1 || (v >= NUM_PARAMS && v != kTargetVelocity && v != kTargetPhasor && v != kTargetRedo && v != kTargetDivide && v != kTargetMultiply))
+				if (v < -1 || (v >= NUM_PARAMS && v != kTargetVelocity && v != kTargetPhasor && v != kTargetRedo && v != kTargetDivide && v != kTargetMultiply && (v < kTargetDivide2 || v > kTargetMultiply4)))
 					v = -1;
 				cvAssign[i] = v;
 			}
@@ -2210,6 +2214,17 @@ struct XFXSampleCore : Module {
 		}
 		else
 			multiplyRatio = 2;
+		json_t* divJ = json_object_get(root, "divideRatio");
+		if (divJ) {
+			int r = (int)json_integer_value(divJ);
+			if (r < 2)
+				r = 2;
+			if (r > 4)
+				r = 4;
+			divideRatio = r;
+		}
+		else
+			divideRatio = 2;
 		json_t* afterJ = json_object_get(root, "afterRecord");
 		if (afterJ) {
 			int r = (int)json_integer_value(afterJ);
@@ -2330,6 +2345,18 @@ struct XFXSampleCore : Module {
 			return "Divide";
 		if (a == kTargetMultiply)
 			return "Multiply";
+		if (a == kTargetDivide2)
+			return "Divide 1/2X";
+		if (a == kTargetDivide3)
+			return "Divide 1/3X";
+		if (a == kTargetDivide4)
+			return "Divide 1/4X";
+		if (a == kTargetMultiply2)
+			return "Multiply 2X";
+		if (a == kTargetMultiply3)
+			return "Multiply 3X";
+		if (a == kTargetMultiply4)
+			return "Multiply 4X";
 		if (a >= 0 && a < CV_ATTEN1 && paramQuantities[a])
 			return paramQuantities[a]->name;
 		return "Unassigned";
@@ -2352,6 +2379,9 @@ struct XFXSampleCore : Module {
 			}
 			else if (a == kTargetMultiply) {
 				desc = "Multiply";
+			}
+			else if (a >= kTargetDivide2 && a <= kTargetMultiply4) {
+				desc = cvTargetName(i);
 			}
 			else if (a >= 0 && a < CV_ATTEN1 && paramQuantities[a]) {
 				desc = paramQuantities[a]->name;
@@ -3924,7 +3954,13 @@ struct XFXSampleCore : Module {
 			if (!edge)
 				continue;
 			if (target == kTargetDivide)
+				requestDivide = divideRatio;
+			else if (target == kTargetDivide2)
 				requestDivide = 2;
+			else if (target == kTargetDivide3)
+				requestDivide = 3;
+			else if (target == kTargetDivide4)
+				requestDivide = 4;
 			else if (target == kTargetMultiply) {
 				int times = multiplyRatio;
 				if (times < 2)
@@ -3933,6 +3969,12 @@ struct XFXSampleCore : Module {
 					times = 4;
 				requestMultiply = times;
 			}
+			else if (target == kTargetMultiply2)
+				requestMultiply = 2;
+			else if (target == kTargetMultiply3)
+				requestMultiply = 3;
+			else if (target == kTargetMultiply4)
+				requestMultiply = 4;
 			else if (target >= FN_REC && target <= FN_SWAP && target != FN_UNDO) {
 				if (target == FN_SWAP)
 					params[target].setValue(1.f);

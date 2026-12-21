@@ -1,6 +1,6 @@
 # XFX Sampler, XFX Looper, and XFX Granular
 
-This manual describes version 2.0.7-beta6. The former all-in-one sampler is three 24 HP modules in the Blamsoft XFX plugin:
+This manual describes version 2.0.7-beta7. The former all-in-one sampler is three 24 HP modules in the Blamsoft XFX plugin:
 
 - XFX Sampler, slug `Sampler`
 - XFX Looper, slug `Looper`
@@ -111,7 +111,7 @@ REC/DUB records a new take, then overdubs the loop that is playing. Overdub mixe
 
 A/B SWAP arms a switch to the other slot when the sounding loop wraps. Pressing it again cancels the wait. Quantized auto-swap on record end is on the right-click menu.
 
-2X doubles the loop. /2 halves it. UNDO restores the last overdub. CLEAR clears the active slot. CLR ALL clears both slots and leaves the knobs where they are.
+2X doubles the loop. /2 halves it. The right-click menu selects multiply 2X, 3X, or 4X and divide 1/2, 1/3, or 1/4, and those selections survive a patch. An assignable CV input can fire one fixed factor without changing the menu selection. UNDO restores the last overdub. CLEAR clears the active slot. CLR ALL clears both slots and leaves the knobs where they are.
 
 SYNC follows a clock on CLK. With CLK patched, the loop locks to that clock. Dynamic threshold recording is on the right-click menu.
 

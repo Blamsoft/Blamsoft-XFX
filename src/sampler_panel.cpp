@@ -1086,6 +1086,24 @@ struct XFXLooperWidget : ModuleWidget {
 			m->params[XFXSampleCore::LOOP_REC_MODE].setValue(v);
 		}));
 		menu->addChild(createMenuItem("Clear both slots", "", [=]() { m->requestClear = 2; }));
+		menu->addChild(createSubmenuItem("Multiply", string::f("%dX", m->multiplyRatio), [=](Menu* ratio) {
+			auto pick = [=](int times) {
+				m->multiplyRatio = times;
+				m->requestMultiply = times;
+			};
+			ratio->addChild(createMenuItem("2X", m->multiplyRatio == 2 ? "✓" : "", [=]() { pick(2); }));
+			ratio->addChild(createMenuItem("3X", m->multiplyRatio == 3 ? "✓" : "", [=]() { pick(3); }));
+			ratio->addChild(createMenuItem("4X", m->multiplyRatio == 4 ? "✓" : "", [=]() { pick(4); }));
+		}));
+		menu->addChild(createSubmenuItem("Divide", string::f("1/%d", m->divideRatio), [=](Menu* ratio) {
+			auto pick = [=](int denom) {
+				m->divideRatio = denom;
+				m->requestDivide = denom;
+			};
+			ratio->addChild(createMenuItem("1/2", m->divideRatio == 2 ? "✓" : "", [=]() { pick(2); }));
+			ratio->addChild(createMenuItem("1/3", m->divideRatio == 3 ? "✓" : "", [=]() { pick(3); }));
+			ratio->addChild(createMenuItem("1/4", m->divideRatio == 4 ? "✓" : "", [=]() { pick(4); }));
+		}));
 		appendDirectionMenu(menu, m);
 		wavMenu(menu, m);
 	}

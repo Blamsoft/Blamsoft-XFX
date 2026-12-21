@@ -28,6 +28,13 @@ static const int kTargetVelocity = 67;
 // Instant multiply, same rising-edge kind of target as Divide. 68 keeps
 // every previously saved target id meaning what it did.
 static const int kTargetMultiply = 68;
+// Fixed divide and multiply factors. 69 and up keep every earlier CV id.
+static const int kTargetDivide2 = 69;
+static const int kTargetDivide3 = 70;
+static const int kTargetDivide4 = 71;
+static const int kTargetMultiply2 = 72;
+static const int kTargetMultiply3 = 73;
+static const int kTargetMultiply4 = 74;
 
 struct SamplerZone {
 	int enabled;

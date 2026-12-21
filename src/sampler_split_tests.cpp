@@ -1513,6 +1513,62 @@ int samplerCheckAll(const char* pluginDir) {
 			}
 		}
 	}
+	{
+		Module::ProcessArgs pargs;
+		pargs.sampleRate = 48000.f;
+		pargs.sampleTime = 1.f / 48000.f;
+		XFXLooperModule* savedMod = new XFXLooperModule;
+		savedMod->multiplyRatio = 4;
+		savedMod->divideRatio = 3;
+		json_t* blob = savedMod->dataToJson();
+		XFXLooperModule* loadedMod = new XFXLooperModule;
+		loadedMod->dataFromJson(blob);
+		splitFail(loadedMod->multiplyRatio == 4 && loadedMod->divideRatio == 3, "multiply and divide factors survive a patch save");
+		json_object_del(blob, "multiplyRatio");
+		json_object_del(blob, "divideRatio");
+		XFXLooperModule* oldMod = new XFXLooperModule;
+		oldMod->multiplyRatio = 4;
+		oldMod->divideRatio = 4;
+		oldMod->dataFromJson(blob);
+		splitFail(oldMod->multiplyRatio == 2 && oldMod->divideRatio == 2, "a patch without factor keys keeps multiply and divide at 2");
+		json_decref(blob);
+		savedMod->onReset({});
+		splitFail(savedMod->multiplyRatio == 2 && savedMod->divideRatio == 2, "reset restores multiply 2x and divide 1/2");
+		delete oldMod;
+		delete loadedMod;
+		delete savedMod;
+
+		const int targets[] = {kTargetDivide2, kTargetDivide3, kTargetDivide4, kTargetMultiply2, kTargetMultiply3, kTargetMultiply4};
+		const int expect[] = {40, 26, 20, 160, 240, 320};
+		for (int t = 0; t < 6; t++) {
+			XFXLooperModule* cv = new XFXLooperModule;
+			cv->params[XFXSampleCore::PLAY_MODE].setValue(2.f);
+			cv->params[XFXSampleCore::LOOP_MIX].setValue(1.f);
+			cv->multiplyRatio = 4;
+			cv->divideRatio = 4;
+			cv->store.setLength(0, 80);
+			for (int i = 0; i < 80; i++)
+				cv->store.write(0, i, 0.2f, 0.2f);
+			cv->setCvTarget(0, targets[t]);
+			cv->inputs[XFXSampleCore::CV1_INPUT].channels = 1;
+			cv->inputs[XFXSampleCore::CV1_INPUT].setVoltage(0.f, 0);
+			cv->outputs[XFXSampleCore::OUT_L_OUTPUT].channels = 1;
+			cv->process(pargs);
+			cv->inputs[XFXSampleCore::CV1_INPUT].setVoltage(5.f, 0);
+			cv->process(pargs);
+			char msg[120];
+			std::snprintf(msg, sizeof msg, "CV target %d applies its own factor", targets[t]);
+			splitFail(cv->store.length(0) == expect[t], msg);
+			splitFail(cv->multiplyRatio == 4 && cv->divideRatio == 4, "a fixed CV factor leaves the menu selection alone");
+			json_t* cvJson = cv->dataToJson();
+			XFXLooperModule* cvBack = new XFXLooperModule;
+			cvBack->dataFromJson(cvJson);
+			splitFail(cvBack->cvAssign[0] == targets[t], "a fixed divide or multiply CV target round-trips");
+			json_decref(cvJson);
+			delete cvBack;
+			delete cv;
+		}
+	}
 
 	if (!gSplitFails)
 		std::printf("sampler, looper, and granular checks ok\n");
