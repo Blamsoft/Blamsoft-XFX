@@ -1,6 +1,6 @@
 # XFX Sampler, XFX Looper, and XFX Granular
 
-This manual describes version 2.0.7-beta3. The former all-in-one sampler is three 24 HP modules in the Blamsoft XFX plugin:
+This manual describes version 2.0.7-beta4. The former all-in-one sampler is three 24 HP modules in the Blamsoft XFX plugin:
 
 - XFX Sampler, slug `Sampler`
 - XFX Looper, slug `Looper`
@@ -14,7 +14,7 @@ Audio is stored in pages of 16384 stereo frames. The page table addresses 120 se
 
 A worker thread keeps spare pages ready. The audio thread never allocates. If the spare pool is empty, recording stops and the module reports NO MEMORY.
 
-SLOT A on Sampler and Granular, and A/B SWAP on Looper, select the buffer that is playing. Load WAV into A, Load WAV into B, Save A as WAV, and Save B as WAV are on the right-click menu. Files are 32-bit float. A mono file is copied to both channels, and extra channels keep the first two. If the file rate differs from the host, the buffer is resampled before the 120 second cap. The same resampler runs when the host sample rate changes. The patch stores each buffer in the module JSON, so deleting the module and undoing that delete restores the audio.
+SLOT A on Sampler and Granular, and A/B SWAP on Looper, select the buffer that is playing. Load WAV into A, Load WAV into B, Save A as WAV, and Save B as WAV are on the right-click menu. Files are 32-bit float. A mono file is copied to both channels, and extra channels keep the first two. Metadata before the format chunk is skipped, so a Broadcast WAV from Pro Tools opens. If the file rate differs from the host, the buffer is resampled before the 120 second cap. The same resampler runs when the host sample rate changes. The patch stores each buffer in the module JSON, so deleting the module and undoing that delete restores the audio.
 
 Rack's Edit > Undo and Redo restore a user edit: the end of a recording or overdub, a file load, a crop, a swap, or a clear. Opening a patch does not add another undo step.
 
@@ -30,7 +30,7 @@ The upper jacks are V/OCT, GATE, START, LEN, SLICE, REV, REC, and CLEAR. The low
 
 One-shot plays the Start to Length region, or the selected slice, once from the trigger. Gate low is ignored.
 
-Gated plays that same region once. A falling gate starts the RELEASE envelope instead of waiting for the end.
+Gated plays that same region once. A falling gate starts the RELEASE envelope instead of waiting for the end. ATTACK and RELEASE shape that rise and fall. A retrigger during the release keeps the level already sounding.
 
 Loop keeps cycling until the next trigger, stop, or a mode change. With nothing plugged into GATE, PLAY is a manual key for voice 1.
 
@@ -99,7 +99,7 @@ When outputs are summed to mono, EOC is one channel.
 
 ## XFX Looper
 
-The knobs are SPEED, FEEDBACK, START, and LENGTH, then XFADE, MIX, LEVEL A, and LEVEL B.
+The knobs are SPEED, FEEDBACK, START, and LENGTH, then XFADE, MIX, LEVEL A, and LEVEL B. XFADE sets the wrap crossfade as well as the slot swap. A shrinking loop keeps that crossfade, and a length of zero stays on a two-sample window at Start.
 
 The LCD strip is PLAY, REC/DUB, A/B SWAP, REV, 2X, /2, UNDO, CLEAR, and SYNC.
 

@@ -192,6 +192,11 @@ struct XFXSampleCore : Module {
 	int seamBuffer;
 	int lastWinOrigin;
 	int lastWinLen;
+	int loopDeclick[kSamplerVoices];
+	int loopDeclickN[kSamplerVoices];
+	float loopDeclickL[kSamplerVoices];
+	float loopDeclickR[kSamplerVoices];
+	int loopHeard[kSamplerVoices];
 	int lastSlice;
 	int voctSliceMode;
 	int sliceRoot;
@@ -787,6 +792,13 @@ struct XFXSampleCore : Module {
 		seamBuffer = 0;
 		lastWinOrigin = -1;
 		lastWinLen = -1;
+		for (int c = 0; c < kSamplerVoices; c++) {
+			loopDeclick[c] = 0;
+			loopDeclickN[c] = 0;
+			loopDeclickL[c] = 0.f;
+			loopDeclickR[c] = 0.f;
+			loopHeard[c] = 0;
+		}
 		lastSlice = -1;
 		voctSliceMode = 0;
 		sliceRoot = 0;
@@ -1400,6 +1412,24 @@ struct XFXSampleCore : Module {
 			end = 1.f;
 	}
 
+	// A length of zero used to snap the window back to the whole buffer.
+	// That jump is the dropout at the bottom of a length sweep. The shortest
+	// loop the reader can play is two samples, still sitting on Start.
+	void clampTinyWindow(int len, int& origin, int& win) {
+		if (win >= 2)
+			return;
+		if (len < 2) {
+			origin = 0;
+			win = len;
+			return;
+		}
+		win = 2;
+		if (origin > len - 2)
+			origin = len - 2;
+		if (origin < 0)
+			origin = 0;
+	}
+
 	void playbackWindow(int len, int& origin, int& win) {
 		float startKnob = 0.f;
 		float endKnob = 1.f;
@@ -1415,10 +1445,7 @@ struct XFXSampleCore : Module {
 		if (endFrame > len)
 			endFrame = len;
 		win = endFrame - origin;
-		if (win < 2) {
-			origin = 0;
-			win = len;
-		}
+		clampTinyWindow(len, origin, win);
 		int sliceCount = autoSliceCount(store.active);
 		if ((sliceCount > 1 || hasSliceEdits(store.active)) && win >= 2) {
 			int bounds[65];
@@ -1523,10 +1550,7 @@ struct XFXSampleCore : Module {
 		origin = (int)std::floor((double)start * (double)len + 0.5);
 		int endFrame = (int)std::floor((double)end * (double)len + 0.5);
 		win = endFrame - origin;
-		if (win < 2) {
-			origin = 0;
-			win = len;
-		}
+		clampTinyWindow(len, origin, win);
 		return len;
 	}
 
@@ -1731,10 +1755,7 @@ struct XFXSampleCore : Module {
 		int origin = (int)std::floor((double)start * (double)len + 0.5);
 		int endFrame = (int)std::floor((double)end * (double)len + 0.5);
 		int win = endFrame - origin;
-		if (win < 2) {
-			origin = 0;
-			win = len;
-		}
+		clampTinyWindow(len, origin, win);
 		int sliceCount = sliceBase[buffer] < 1 ? 1 : sliceBase[buffer];
 		int n = sliceCount;
 		if (hasSliceEdits(buffer)) {
@@ -3175,12 +3196,18 @@ struct XFXSampleCore : Module {
 			if (!left)
 				continue;
 			wrapped = true;
-			voices[c].stretchHasPrev = 0;
-			voices[c].stretchAge = 0;
-			voices[c].alignOn = 0;
-			voices[c].alignReady = 0;
-			for (int g = 0; g < kSamplerGrains; g++)
-				voices[c].grainAge[g] = voices[c].grainLen[g];
+			voices[c].loopSeam = 0;
+			voices[c].loopLen = 0;
+			// A looping voice that fell off the shrinking end keeps its grains
+			// and its stretch frame. Clearing them here is the dropout.
+			if (!looping) {
+				voices[c].stretchHasPrev = 0;
+				voices[c].stretchAge = 0;
+				voices[c].alignOn = 0;
+				voices[c].alignReady = 0;
+				for (int g = 0; g < kSamplerGrains; g++)
+					voices[c].grainAge[g] = voices[c].grainLen[g];
+			}
 		}
 		return wrapped;
 	}
@@ -4200,6 +4227,12 @@ struct XFXSampleCore : Module {
 		int sliceNow = sliceIndexNow(effectiveSliceCount(store.active));
 		bool sliceJumped = lastSlice >= 0 && sliceNow != lastSlice;
 		bool windowMoved = lastWinOrigin >= 0 && lastWinLen >= 2 && (lastWinOrigin != origin || lastWinLen != win);
+		if (windowMoved && lastWinOrigin != origin) {
+			for (int c = 0; c < kSamplerVoices; c++) {
+				voices[c].loopSeam = 0;
+				voices[c].loopLen = 0;
+			}
+		}
 		// Fit keeps the phase in window units, because the region is the
 		// timeline. Fit off keeps the absolute sample, so a moving Start or
 		// Length does not drag the sound. A slice change is a real jump.
@@ -4230,11 +4263,11 @@ struct XFXSampleCore : Module {
 			// A seam that is still fading must finish. Re-arming it every
 			// sample while the knob moves keeps the old audio alive.
 			if (wrapped && audible && !wantRec && seamLeft <= 0) {
-				int fade = (int)(0.008f * args.sampleRate + 0.5f);
-				if (fade < 8)
-					fade = 8;
-				if (fade > win / 4)
-					fade = win / 4;
+				int fade = fadeFrames;
+				if (fade > win / 2)
+					fade = win / 2;
+				if (fade < 2)
+					fade = 2;
 				armSeam(fade);
 				for (int c = 0; c < kSamplerVoices; c++)
 					seamPhase[c] = oldAbs[c];
@@ -4250,8 +4283,14 @@ struct XFXSampleCore : Module {
 					}
 				}
 			}
-			if (audible)
-				armSeam(32);
+			if (audible) {
+				int fade = fadeFrames;
+				if (fade > win / 2)
+					fade = win / 2;
+				if (fade < 2)
+					fade = 2;
+				armSeam(fade);
+			}
 		}
 		lastWinOrigin = origin;
 		lastWinLen = win;
@@ -4573,7 +4612,11 @@ struct XFXSampleCore : Module {
 					}
 					voices[c].seek = 1;
 					voices[c].played = 0.0;
-					voices[c].env = 0.f;
+					// A retrigger on this voice keeps the level it already has.
+					// Snapping to 0 clicks, and the attack then rises from there.
+					// A parked release is a different voice, so this one starts at 0.
+					if (parked >= 0 || voices[c].envStage == 0)
+						voices[c].env = 0.f;
 					voices[c].envStage = 1;
 					voices[c].endRelease = 0;
 					voices[c].releaseLeft = 0;
@@ -4764,13 +4807,15 @@ struct XFXSampleCore : Module {
 			render.holdPhase = 0;
 			render.loopFade = 0;
 			render.looping = (playMode == kModeLoop || playMode == kModeLoopGate) ? 1 : 0;
-			if ((playMode == kModeLoop || playMode == kModeLoopGate) && win > 16) {
-				int fade = (int)(0.008f * args.sampleRate + 0.5f);
-				if (fade < 8)
-					fade = 8;
-				if (fade > win / 4)
-					fade = win / 4;
-				render.loopFade = fade;
+			// Loop Fade is the wrap crossfade. It used to be a fixed 8 ms, so
+			// the knob changed the bank swap and nothing else. A window shorter
+			// than the fade uses half the window, including a slice at full length.
+			if ((playMode == kModeLoop || playMode == kModeLoopGate) && win >= 4) {
+				int fade = fadeFrames;
+				if (fade > win / 2)
+					fade = win / 2;
+				if (fade >= 2)
+					render.loopFade = fade;
 			}
 			int voiceWinNow = win;
 			if (sliceKeyMode() && voiceWin[c] >= 2)
@@ -4916,6 +4961,35 @@ struct XFXSampleCore : Module {
 				sampleR = orr * fadeOut + sampleR * fadeIn;
 			}
 			int endWin = (sliceKeyMode() && voiceWin[c] >= 2) ? voiceWin[c] : win;
+			if (playMode == kModeLoopGate && windowMoved && loopHeard[c] && voices[c].readValid && loopDeclick[c] <= 0) {
+				float jump = std::fabs(sampleL - voices[c].lastL);
+				float jumpR = std::fabs(sampleR - voices[c].lastR);
+				if (jumpR > jump)
+					jump = jumpR;
+				if (jump > 0.15f) {
+					int fade = fadeFrames;
+					if (fade < 16)
+						fade = 16;
+					if (fade > 64)
+						fade = 64;
+					loopDeclickN[c] = fade;
+					loopDeclick[c] = fade;
+					loopDeclickL[c] = voices[c].lastL;
+					loopDeclickR[c] = voices[c].lastR;
+				}
+			}
+			if (playMode == kModeLoopGate && loopDeclick[c] > 0) {
+				int n = loopDeclickN[c] > 1 ? loopDeclickN[c] : 1;
+				float u = 1.f - (float)loopDeclick[c] / (float)n;
+				if (u < 0.f)
+					u = 0.f;
+				if (u > 1.f)
+					u = 1.f;
+				float w = u * u * (3.f - 2.f * u);
+				sampleL = loopDeclickL[c] * (1.f - w) + sampleL * w;
+				sampleR = loopDeclickR[c] * (1.f - w) + sampleR * w;
+				loopDeclick[c]--;
+			}
 			if (playMode != kModeLoop && voices[c].envStage != 0 && endWin >= 2) {
 				// The end point is the rate the reader just used. Keep-pitch plays
 				// through the RESAMPLE reader while the engine param stays OFF
@@ -5061,6 +5135,39 @@ struct XFXSampleCore : Module {
 				sampleL *= voices[c].env;
 				sampleR *= voices[c].env;
 			}
+			// A shrinking loop can change the wrap slip while the playhead is
+			// inside the fade. The read then jumps. Crossfade that jump from
+			// the sample that was just sounding.
+			if (playMode == kModeLoop && windowMoved && loopHeard[c] && voices[c].readValid && loopDeclick[c] <= 0) {
+				float jump = std::fabs(sampleL - voices[c].lastL);
+				float jumpR = std::fabs(sampleR - voices[c].lastR);
+				if (jumpR > jump)
+					jump = jumpR;
+				if (jump > 0.15f) {
+					int fade = fadeFrames;
+					if (fade < 16)
+						fade = 16;
+					if (fade > 64)
+						fade = 64;
+					loopDeclickN[c] = fade;
+					loopDeclick[c] = fade;
+					loopDeclickL[c] = voices[c].lastL;
+					loopDeclickR[c] = voices[c].lastR;
+				}
+			}
+			if (playMode == kModeLoop && loopDeclick[c] > 0) {
+				int n = loopDeclickN[c] > 1 ? loopDeclickN[c] : 1;
+				float u = 1.f - (float)loopDeclick[c] / (float)n;
+				if (u < 0.f)
+					u = 0.f;
+				if (u > 1.f)
+					u = 1.f;
+				float w = u * u * (3.f - 2.f * u);
+				sampleL = loopDeclickL[c] * (1.f - w) + sampleL * w;
+				sampleR = loopDeclickR[c] * (1.f - w) + sampleR * w;
+				loopDeclick[c]--;
+			}
+			loopHeard[c] = voices[c].readValid ? 1 : 0;
 			voices[c].lastL = sampleL;
 			voices[c].lastR = sampleR;
 			if (!samplerFinite(sampleL))

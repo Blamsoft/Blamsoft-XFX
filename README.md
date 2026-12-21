@@ -12,7 +12,7 @@ Poly cables on IN L, IN R, SIDE, and the CV inputs are summed to one channel; th
 
 ## XFX Sampler, XFX Looper, and XFX Granular
 
-This branch is version 2.0.7-beta3. The former all-in-one sampler is now three 24 HP modules. They share the recorder, WAV, and 16-voice engine. There are no panel tabs.
+This branch is version 2.0.7-beta4. The former all-in-one sampler is now three 24 HP modules. They share the recorder, WAV, and 16-voice engine. There are no panel tabs.
 
 - **XFX Sampler** (`Sampler`) plays slices, one-shots, gated notes, and loops from V/OCT and GATE.
 - **XFX Looper** (`Looper`) records, overdubs, swaps, and syncs two loop slots.
@@ -24,7 +24,7 @@ XFX Looper records and overdubs two slots. Turning overdub off leaves the playhe
 
 XFX Granular plays grains from POSITION, SCAN, SIZE, DENSITY, and SPRAY. FREEZE holds the cloud. The display marks the grain start from POSITION and the POS input. VEL shapes the note.
 
-Each module records into paged stereo buffers A and B, up to 120 seconds. LOAD and the right-click menu put a WAV in a slot. Buffer edits are undone from Rack's Edit menu. V/OCT uses `60 + 12 * volts` in Pitch mode, so 0 V is unity pitch. The right-click menu can sum Sampler and Granular outputs to one stereo pair.
+Each module records into paged stereo buffers A and B, up to 120 seconds. LOAD and the right-click menu put a WAV in a slot. Broadcast WAVs with metadata before the format chunk, including Pro Tools files, load. A shrinking loop keeps its wrap crossfade, and Loop Fade sets that crossfade. Attack and release shape gated notes, and a gated retrigger keeps the level already sounding. Buffer edits are undone from Rack's Edit menu. V/OCT uses `60 + 12 * volts` in Pitch mode, so 0 V is unity pitch. The right-click menu can sum Sampler and Granular outputs to one stereo pair.
 
 Product manual: [docs/XFX-Sampler-manual.md](docs/XFX-Sampler-manual.md).
 

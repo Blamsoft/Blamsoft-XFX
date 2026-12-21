@@ -133,7 +133,6 @@ static void mixLaw(float a, float b, float t, int law, float& o) {
 // the way out. n is long enough that the momentary rate stays within about
 // 8 percent of 1, which keeps the step under 1.1x and the level flat.
 static void selectInLoopSeam(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, int wantN, float sampleRate) {
-	(void)wantN;
 	(void)sampleRate;
 	float nat = 1e-5f;
 	int scan = length - 1;
@@ -228,6 +227,10 @@ static void selectInLoopSeam(SamplerVoice& voice, SamplerStore& store, int buffe
 	int n = (int)(1.5f * ad / 0.08f + 8.5f);
 	if (n < 16)
 		n = 16;
+	// Loop Fade sets the wrap window. The slip still needs enough samples
+	// that the momentary rate stays near 1, so the knob can only lengthen it.
+	if (wantN > n)
+		n = wantN;
 	int cap = length / 2;
 	if (cap > 8192)
 		cap = 8192;
@@ -244,9 +247,51 @@ static void selectInLoopSeam(SamplerVoice& voice, SamplerStore& store, int buffe
 }
 
 // 1 pre-roll, 2 post-roll, 3 in-loop crossfade, 4 leave the join alone.
-static void prepareLoopSeam(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, int wantN, float sampleRate) {
-	if (voice.loopSeam != 0 || length < 4)
+static void prepareLoopSeam(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, int wantN, float sampleRate, double playhead) {
+	if (length < 4) {
+		voice.loopSeam = 4;
+		voice.loopFadeN = 0;
+		voice.loopLen = length;
 		return;
+	}
+	int half = length / 2;
+	if (wantN > half)
+		wantN = half;
+	if (wantN < 2) {
+		voice.loopSeam = 4;
+		voice.loopFadeN = 0;
+		voice.loopLen = length;
+		return;
+	}
+	// Keep a prepared seam while the window still holds its fade. A slow
+	// length sweep changes the window every sample; rescanning the join on
+	// each of those samples is what made a short loop crackle and stall.
+	if (voice.loopSeam != 0 && voice.loopLen > 0 && voice.loopFadeN <= half) {
+		int delta = length - voice.loopLen;
+		if (delta < 0)
+			delta = -delta;
+		// The slip is only valid for the length it was measured on. A fade-
+		// length tolerance left a short loop wrapping on a stale slip.
+		if (delta <= 4)
+			return;
+	}
+	// A new slip applied while the playhead is already inside the fade jumps
+	// the read. Keep the seam that is sounding until this cycle wraps.
+	if (voice.loopSeam != 0 && voice.loopFadeN > 1 && length >= 4) {
+		double phase = playhead;
+		double span = (double)length;
+		while (phase >= span)
+			phase -= span;
+		while (phase < 0.0)
+			phase += span;
+		int fade = voice.loopFadeN;
+		if (fade > length / 2)
+			fade = length / 2;
+		if (fade > 1 && phase >= (double)(length - fade))
+			return;
+	}
+	voice.loopSeam = 0;
+	voice.loopFadeN = 0;
 	float a, b, c, d, ar, br, cr, dr;
 	readAt(store, buffer, origin, length, length - 2, a, ar);
 	readAt(store, buffer, origin, length, length - 1, b, br);
@@ -260,64 +305,16 @@ static void prepareLoopSeam(SamplerVoice& voice, SamplerStore& store, int buffer
 	if (!(jump > step * 2.f + 1e-4f)) {
 		voice.loopSeam = 4;
 		voice.loopFadeN = 0;
+		voice.loopLen = length;
 		return;
 	}
-	int total = store.length(buffer);
-	int pre = origin;
-	if (pre < 0)
-		pre = 0;
-	int post = total - (origin + length);
-	if (post < 0)
-		post = 0;
-	int n = wantN;
-	if (n > length / 2)
-		n = length / 2;
-	if (pre > 0) {
-		if (n > pre)
-			n = pre;
-		if (n >= 2) {
-			voice.loopFadeN = n;
-			voice.loopSeam = 1;
-		}
-	}
-	if (voice.loopSeam == 0 && post > 0) {
-		n = wantN;
-		if (n > length / 2)
-			n = length / 2;
-		if (n > post)
-			n = post;
-		if (n >= 2) {
-			voice.loopFadeN = n;
-			voice.loopSeam = 2;
-		}
-	}
-	if (voice.loopSeam == 0) {
-		selectInLoopSeam(voice, store, buffer, origin, length, wantN, sampleRate);
-		return;
-	}
-	n = voice.loopFadeN;
-	double dot = 0.0;
-	double ea = 0.0;
-	double eb = 0.0;
-	int stride = n > 64 ? n / 64 : 1;
-	if (stride < 1)
-		stride = 1;
-	for (int i = 0; i < n; i += stride) {
-		float al, ar2, bl, br2;
-		if (voice.loopSeam == 1) {
-			store.read(buffer, origin + length - n + i, al, ar2);
-			store.read(buffer, origin - n + i, bl, br2);
-		}
-		else {
-			store.read(buffer, origin + i, al, ar2);
-			store.read(buffer, origin + length + i, bl, br2);
-		}
-		dot += (double)al * bl + (double)ar2 * br2;
-		ea += (double)al * al + (double)ar2 * ar2;
-		eb += (double)bl * bl + (double)br2 * br2;
-	}
-	float corr = (float)(dot / sqrt(ea * eb + 1e-20));
-	voice.loopLaw = corr > 0.25f ? 0 : 1;
+	// The wrap the listener hears is the tail of this window into its own
+	// head. Audio before Start or after End is a different slice, so a
+	// post-roll mix jumps at the boundary of a sliced loop.
+	selectInLoopSeam(voice, store, buffer, origin, length, wantN, sampleRate);
+	if (voice.loopFadeN > half)
+		voice.loopFadeN = half;
+	voice.loopLen = length;
 }
 
 static void readLoop(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, double pos, int interp, int forward, float& l, float& r) {
@@ -334,6 +331,9 @@ static void readLoop(SamplerVoice& voice, SamplerStore& store, int buffer, int o
 		local += len;
 	int mode = voice.loopSeam;
 	int n = voice.loopFadeN;
+	// A fade prepared for a longer window must not cover the whole short loop.
+	if (n > length / 2)
+		n = length / 2;
 	if (n > 1 && (mode == 1 || mode == 2 || mode == 3)) {
 		if (mode == 1 && forward && local >= len - (double)n) {
 			double i = local - (len - (double)n);
@@ -429,6 +429,7 @@ void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse, int grainPha
 	voice.loopFadeN = 0;
 	voice.loopLaw = 0;
 	voice.loopSlip = 0.f;
+	voice.loopLen = 0;
 	voice.grainTimer = 1000000;
 	voice.grainScanPos = start;
 	voice.blurDryE = 0.f;
@@ -492,7 +493,7 @@ static void renderTape(SamplerVoice& voice, SamplerStore& store, int buffer, int
 	voice.readValid = 1;
 	float l, r;
 	if (render.loopFade > 1)
-		prepareLoopSeam(voice, store, buffer, origin, length, render.loopFade, render.sampleRate);
+		prepareLoopSeam(voice, store, buffer, origin, length, render.loopFade, render.sampleRate, voice.phase);
 	int forward = rate >= 0.f ? 1 : 0;
 	readLoop(voice, store, buffer, origin, length, voice.phase, render.interp, forward, l, r);
 	if (!render.holdPhase) {
@@ -1273,6 +1274,15 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 		double nominal = voice.analysis;
 		double step = (double)pitch * dir;
 		int frame = stretchFrameFor(pitch);
+		// A loop shorter than the stretch grain wraps many times inside one
+		// frame, and the correlation search then splices unrelated cycles.
+		// Fit the grain to the loop so a length sweep stays continuous.
+		if (render.looping && length >= 4 && length < frame) {
+			int fit = length & ~1;
+			if (fit < 4)
+				fit = 4;
+			frame = fit;
+		}
 		int hop = frame / 2;
 		int prevHop = voice.stretchHop;
 		int prevFrame = voice.stretchFrame;
@@ -1324,7 +1334,7 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 			voice.stretchDry = 1;
 		}
 		if (render.loopFade > 1)
-			prepareLoopSeam(voice, store, buffer, origin, length, render.loopFade, render.sampleRate);
+			prepareLoopSeam(voice, store, buffer, origin, length, render.loopFade, render.sampleRate, voice.analysis);
 		int forward = step >= 0.0 ? 1 : 0;
 		double cursor = frameStart;
 		for (int i = 0; i < frame; i++) {
@@ -1519,7 +1529,7 @@ static void renderGrain(SamplerVoice& voice, SamplerStore& store, int buffer, in
 	{
 		float scanRate = render.grainScan;
 		if (render.loopFade > 1)
-			prepareLoopSeam(voice, store, buffer, origin, length, render.loopFade, render.sampleRate);
+			prepareLoopSeam(voice, store, buffer, origin, length, render.loopFade, render.sampleRate, voice.grainScanPos);
 		// The playhead crosses the region at Speed times Scan. Pitch only
 		// changes how fast a grain reads, so it cannot make one-shot loop.
 		double scanStep = (double)render.timeRate * (double)scanRate;
@@ -1744,6 +1754,8 @@ void samplerVoiceRender(SamplerVoice& voice, SamplerStore& store, int buffer, in
 	// Phasor (and any other held position) is the playhead on every engine.
 	// The sample under that position is what plays, so the line and the sound
 	// stay on the same frame instead of a transport or a grain walking off it.
+	if (render.loopFade <= 1)
+		voice.loopSeam = 0;
 	if (render.holdPhase && length >= 2) {
 		double pos = voice.phase;
 		float l = 0.f;

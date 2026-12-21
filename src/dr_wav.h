@@ -896,32 +896,29 @@ static drwav_bool32 drwav__seek_forward(drwav_seek_proc onSeek, drwav_uint64 off
 
 static drwav_bool32 drwav__read_fmt(drwav_read_proc onRead, drwav_seek_proc onSeek, void* pUserData, drwav_container container, drwav_uint64* pRunningBytesReadOut, drwav_fmt* fmtOut)
 {
+    // Broadcast and DAW files put JUNK, bext, and other metadata in front of
+    // "fmt ". Skip every chunk that is not the format chunk. The old reader
+    // skipped only JUNK, so a bext chunk made the file fail to open.
     drwav__chunk_header header;
-    if (!drwav__read_chunk_header(onRead, pUserData, container, pRunningBytesReadOut, &header)) {
-        return DRWAV_FALSE;
-    }
-
-
-    // Skip junk chunks.
-    if ((container == drwav_container_riff && drwav__fourcc_equal(header.id.fourcc, "JUNK")) || (container == drwav_container_w64 && drwav__guid_equal(header.id.guid, drwavGUID_W64_JUNK))) {
+    int skipped = 0;
+    for (;;) {
+        if (!drwav__read_chunk_header(onRead, pUserData, container, pRunningBytesReadOut, &header)) {
+            return DRWAV_FALSE;
+        }
+        int isFmt = 0;
+        if (container == drwav_container_riff)
+            isFmt = drwav__fourcc_equal(header.id.fourcc, "fmt ");
+        else
+            isFmt = drwav__guid_equal(header.id.guid, drwavGUID_W64_FMT);
+        if (isFmt)
+            break;
+        if (skipped >= 64)
+            return DRWAV_FALSE;
         if (!drwav__seek_forward(onSeek, header.sizeInBytes + header.paddingSize, pUserData)) {
             return DRWAV_FALSE;
         }
         *pRunningBytesReadOut += header.sizeInBytes + header.paddingSize;
-
-        return drwav__read_fmt(onRead, onSeek, pUserData, container, pRunningBytesReadOut, fmtOut);
-    }
-
-
-    // Validation.
-    if (container == drwav_container_riff) {
-        if (!drwav__fourcc_equal(header.id.fourcc, "fmt ")) {
-            return DRWAV_FALSE;
-        }
-    } else {
-        if (!drwav__guid_equal(header.id.guid, drwavGUID_W64_FMT)) {
-            return DRWAV_FALSE;
-        }
+        skipped++;
     }
 
 
