@@ -12,7 +12,7 @@ Poly cables on IN L, IN R, SIDE, and the CV inputs are summed to one channel; th
 
 ## XFX Sampler, XFX Looper, and XFX Granular
 
-This branch is version 2.0.7-beta2. The former all-in-one sampler is now three 24 HP modules. They share the recorder, WAV, and 16-voice engine. There are no panel tabs.
+This branch is version 2.0.7-beta3. The former all-in-one sampler is now three 24 HP modules. They share the recorder, WAV, and 16-voice engine. There are no panel tabs.
 
 - **XFX Sampler** (`Sampler`) plays slices, one-shots, gated notes, and loops from V/OCT and GATE.
 - **XFX Looper** (`Looper`) records, overdubs, swaps, and syncs two loop slots.

@@ -1,6 +1,6 @@
 # XFX Sampler, XFX Looper, and XFX Granular
 
-This manual describes version 2.0.7-beta2. The former all-in-one sampler is three 24 HP modules in the Blamsoft XFX plugin:
+This manual describes version 2.0.7-beta3. The former all-in-one sampler is three 24 HP modules in the Blamsoft XFX plugin:
 
 - XFX Sampler, slug `Sampler`
 - XFX Looper, slug `Looper`
@@ -50,7 +50,7 @@ REV on the LCD strip flips the current direction. Reverse and Direction reverse 
 
 Sampler playback uses the wider of V/OCT and GATE, at least 1 channel, and at most 16. Each input channel is one voice. A release tail that is still sounding when the next note arrives is parked in a spare internal voice. Those spare voices are not extra output channels.
 
-Audio outputs use the voice count while a release tail is still sounding, and otherwise the input channel count. The right-click item "Sum outputs to mono" adds the voices into one stereo pair. The recorder sums polyphonic cables on IN L and IN R.
+One-shot outputs stay at the input channel count. A parked release tail is summed onto the channel that started the note. The right-click item "Sum outputs to mono" adds the voices into one stereo pair. The recorder sums polyphonic cables on IN L and IN R.
 
 In V/Oct Mode Pitch, 0 V on V/OCT is MIDI note 60. Playback ratio is `2^(note / 12)` from that root, plus PITCH. With V/OCT unplugged, every voice is 0 V, so the buffer plays at the pitch it was recorded.
 

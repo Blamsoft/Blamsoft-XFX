@@ -815,6 +815,117 @@ int samplerCheckAll(const char* pluginDir) {
 		splitFail(loopBad == 0 && loopFired > 0, "loop slice EOC stays mono and still fires");
 		delete loopEoc;
 	}
+	{
+		Module::ProcessArgs pargs;
+		pargs.sampleRate = 48000.f;
+		pargs.sampleTime = 1.f / 48000.f;
+		const int frames = 4800;
+		for (int engine = 0; engine < 3; engine++) {
+			for (int mode = 0; mode < 4; mode++) {
+				if (mode == 2)
+					continue;
+				XFXSamplerPanelModule* shot = new XFXSamplerPanelModule;
+				shot->params[XFXSampleCore::PLAY_MODE].setValue((float)mode);
+				shot->params[XFXSampleCore::PLAY_ENGINE].setValue((float)engine);
+				shot->params[XFXSampleCore::SAMPLE_ATTACK].setValue(0.f);
+				shot->params[XFXSampleCore::SAMPLE_RELEASE].setValue(1.f);
+				shot->params[XFXSampleCore::GRAIN_SIZE].setValue(0.2f);
+				shot->params[XFXSampleCore::GRAIN_DENSITY].setValue(0.5f);
+				shot->params[XFXSampleCore::LOOP_MIX].setValue(1.f);
+				shot->store.setLength(0, frames);
+				for (int i = 0; i < frames; i++)
+					shot->store.write(0, i, 0.45f, 0.45f);
+				shot->inputs[XFXSampleCore::VOCT_INPUT].channels = 1;
+				shot->inputs[XFXSampleCore::GATE_INPUT].channels = 1;
+				shot->outputs[XFXSampleCore::OUT_L_OUTPUT].channels = 1;
+				shot->outputs[XFXSampleCore::OUT_R_OUTPUT].channels = 1;
+				shot->outputs[XFXSampleCore::TRIG_OUTPUT].channels = 1;
+				int badCh = 0;
+				auto step = [&](float gate, int n) {
+					shot->inputs[XFXSampleCore::GATE_INPUT].setVoltage(gate, 0);
+					for (int i = 0; i < n; i++) {
+						shot->process(pargs);
+						if (shot->outputs[XFXSampleCore::OUT_L_OUTPUT].getChannels() != 1)
+							badCh++;
+						if (shot->outputs[XFXSampleCore::OUT_R_OUTPUT].getChannels() != 1)
+							badCh++;
+						if (shot->outputs[XFXSampleCore::TRIG_OUTPUT].getChannels() != 1)
+							badCh++;
+					}
+				};
+				step(0.f, 8);
+				step(5.f, 8);
+				step(mode == 0 ? 0.f : 5.f, 400);
+				float before = std::fabs(shot->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage(0));
+				step(0.f, 4);
+				step(5.f, 8);
+				step(mode == 0 ? 0.f : 5.f, 2);
+				float after = std::fabs(shot->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage(0));
+				int tails = 0;
+				for (int v = 1; v < kSamplerVoices; v++) {
+					if (shot->voices[v].envStage != 0)
+						tails++;
+				}
+				char msg[140];
+				std::snprintf(msg, sizeof msg, "mono overlap stays on channel 0, engine %d mode %d", engine, mode);
+				splitFail(badCh == 0 && tails > 0 && before > 0.2f && after > 0.15f, msg);
+				delete shot;
+			}
+		}
+		XFXSamplerPanelModule* poly = new XFXSamplerPanelModule;
+		poly->params[XFXSampleCore::PLAY_MODE].setValue(0.f);
+		poly->params[XFXSampleCore::PLAY_ENGINE].setValue(0.f);
+		poly->params[XFXSampleCore::SAMPLE_ATTACK].setValue(0.f);
+		poly->params[XFXSampleCore::SAMPLE_RELEASE].setValue(1.f);
+		poly->store.setLength(0, frames);
+		for (int i = 0; i < frames; i++)
+			poly->store.write(0, i, 0.4f, 0.4f);
+		poly->inputs[XFXSampleCore::VOCT_INPUT].channels = 4;
+		poly->inputs[XFXSampleCore::GATE_INPUT].channels = 4;
+		poly->outputs[XFXSampleCore::OUT_L_OUTPUT].channels = 4;
+		int badPoly = 0;
+		auto stepPoly = [&](int mask, int n) {
+			for (int ch = 0; ch < 4; ch++)
+				poly->inputs[XFXSampleCore::GATE_INPUT].setVoltage((mask & (1 << ch)) ? 5.f : 0.f, ch);
+			for (int i = 0; i < n; i++) {
+				poly->process(pargs);
+				if (poly->outputs[XFXSampleCore::OUT_L_OUTPUT].getChannels() != 4)
+					badPoly++;
+			}
+		};
+		stepPoly(0, 4);
+		stepPoly(0xf, 8);
+		stepPoly(0, 300);
+		stepPoly(1, 8);
+		stepPoly(0, 2);
+		int parked = 0;
+		for (int v = 4; v < kSamplerVoices; v++) {
+			if (poly->voices[v].envStage != 0)
+				parked++;
+		}
+		float ch0 = std::fabs(poly->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage(0));
+		splitFail(badPoly == 0 && parked > 0 && ch0 > 0.1f, "4-channel overlap stays on 4 channels and keeps the tail");
+		delete poly;
+
+		XFXSamplerPanelModule* loopOut = new XFXSamplerPanelModule;
+		loopOut->params[XFXSampleCore::PLAY_MODE].setValue(2.f);
+		loopOut->params[XFXSampleCore::PLAY_ENGINE].setValue(1.f);
+		loopOut->params[XFXSampleCore::LOOP_MIX].setValue(1.f);
+		loopOut->store.setLength(0, frames);
+		for (int i = 0; i < frames; i++)
+			loopOut->store.write(0, i, 0.3f, 0.3f);
+		loopOut->params[XFXSampleCore::FN_PLAY].setValue(1.f);
+		loopOut->outputs[XFXSampleCore::OUT_L_OUTPUT].channels = 1;
+		loopOut->outputs[XFXSampleCore::OUT_R_OUTPUT].channels = 1;
+		int loopCh = 0;
+		for (int i = 0; i < 64; i++) {
+			loopOut->process(pargs);
+			if (loopOut->outputs[XFXSampleCore::OUT_L_OUTPUT].getChannels() != 1)
+				loopCh++;
+		}
+		splitFail(loopCh == 0, "loop output stays mono");
+		delete loopOut;
+	}
 
 	if (!gSplitFails)
 		std::printf("sampler, looper, and granular checks ok\n");

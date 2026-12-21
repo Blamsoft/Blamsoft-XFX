@@ -396,6 +396,26 @@ struct XFXSampleCore : Module {
 	float inGain;
 	float inGainKnob;
 	int inGainValid;
+	float envAtkP;
+	float envRelP;
+	int envRate;
+	int envAtkN;
+	int envRelN;
+	float fadeKnob;
+	int fadeRate;
+	int fadeFramesHeld;
+	int winCacheLen;
+	int winCacheBuf;
+	int winCacheOrigin;
+	int winCacheWin;
+	int winCacheEdit;
+	unsigned winCacheGen;
+	float winCacheStart;
+	float winCacheLength;
+	float winCacheSlice;
+	float winCacheSlices;
+	float winCacheMode;
+	float winCacheCv;
 	float preL[960];
 	float preR[960];
 	int prePos;
@@ -830,6 +850,26 @@ struct XFXSampleCore : Module {
 		inGain = 1.f;
 		inGainKnob = 0.f;
 		inGainValid = 0;
+		envAtkP = -1.f;
+		envRelP = -1.f;
+		envRate = 0;
+		envAtkN = 1;
+		envRelN = 1;
+		fadeKnob = -1.f;
+		fadeRate = 0;
+		fadeFramesHeld = 1;
+		winCacheLen = -1;
+		winCacheBuf = -1;
+		winCacheOrigin = 0;
+		winCacheWin = 0;
+		winCacheEdit = -1;
+		winCacheGen = 0;
+		winCacheStart = -1.f;
+		winCacheLength = -1.f;
+		winCacheSlice = -1.f;
+		winCacheSlices = -1.f;
+		winCacheMode = -1.f;
+		winCacheCv = -1.f;
 		store.active = 0;
 		prePos = 0;
 		for (int c = 0; c < kSamplerVoices; c++) {
@@ -2311,7 +2351,7 @@ struct XFXSampleCore : Module {
 	float cvOffset(int paramId, float span) {
 		float add = 0.f;
 		for (int i = 0; i < kCvCount; i++) {
-			if (cvAssign[i] != paramId || !inputs[CV1_INPUT + i].isConnected())
+			if (cvAssign[i].load(std::memory_order_relaxed) != paramId || !inputs[CV1_INPUT + i].isConnected())
 				continue;
 			float volts = inputs[CV1_INPUT + i].getVoltageSum();
 			if (!samplerFinite(volts))
@@ -2386,6 +2426,18 @@ struct XFXSampleCore : Module {
 		return true;
 	}
 
+	float sliceCvKey() {
+		float key = 0.f;
+		for (int i = 0; i < kCvCount; i++) {
+			if (cvAssign[i].load(std::memory_order_relaxed) != PLAY_SLICE || !inputs[CV1_INPUT + i].isConnected())
+				continue;
+			key += (float)(i + 1) * 100.f + inputs[CV1_INPUT + i].getVoltageSum() + params[CV_ATTEN1 + i].getValue();
+		}
+		if (inputs[SLICE_CV_INPUT].isConnected())
+			key += 400.f + inputs[SLICE_CV_INPUT].getVoltageSum();
+		return key;
+	}
+
 	// Play - Slice CV stays on 0..10 V. The active slice count only subdivides
 	// that range: floor(norm * N), clamped to the last slice.
 	int sliceIndexNow(int sliceCount) {
@@ -2394,7 +2446,7 @@ struct XFXSampleCore : Module {
 		int index = (int)(params[PLAY_SLICE].getValue() + 0.5f);
 		float norm = 0.f;
 		for (int i = 0; i < kCvCount; i++) {
-			if (cvAssign[i] != PLAY_SLICE || !inputs[CV1_INPUT + i].isConnected())
+			if (cvAssign[i].load(std::memory_order_relaxed) != PLAY_SLICE || !inputs[CV1_INPUT + i].isConnected())
 				continue;
 			float volts = inputs[CV1_INPUT + i].getVoltageSum();
 			if (!samplerFinite(volts))
@@ -3888,8 +3940,37 @@ struct XFXSampleCore : Module {
 			len = insertBase;
 		int origin = 0;
 		int win = len;
-		if (len >= 2)
-			playbackWindow(len, origin, win);
+		if (len >= 2) {
+			float startNow = params[PLAY_START].getValue() + cvOffset(PLAY_START, 1.f);
+			float lengthNow = params[PLAY_LENGTH].getValue() + cvOffset(PLAY_LENGTH, 1.f);
+			float sliceNowKnob = params[PLAY_SLICE].getValue();
+			float slicesNow = params[PLAY_SLICES].getValue();
+			float sliceModeNow = params[SLICE_MODE].getValue();
+			unsigned genNow = store.gen[store.active].load(std::memory_order_relaxed);
+			int editNow = hasSliceEdits(store.active) ? 1 : 0;
+			bool windowSame = winCacheLen == len && winCacheBuf == store.active && winCacheGen == genNow && winCacheEdit == editNow
+				&& winCacheStart == startNow && winCacheLength == lengthNow && winCacheSlice == sliceNowKnob
+				&& winCacheSlices == slicesNow && winCacheMode == sliceModeNow && winCacheCv == sliceCvKey();
+			if (windowSame) {
+				origin = winCacheOrigin;
+				win = winCacheWin;
+			}
+			else {
+				playbackWindow(len, origin, win);
+				winCacheLen = len;
+				winCacheBuf = store.active;
+				winCacheGen = genNow;
+				winCacheEdit = editNow;
+				winCacheStart = startNow;
+				winCacheLength = lengthNow;
+				winCacheSlice = sliceNowKnob;
+				winCacheSlices = slicesNow;
+				winCacheMode = sliceModeNow;
+				winCacheCv = sliceCvKey();
+				winCacheOrigin = origin;
+				winCacheWin = win;
+			}
+		}
 		bool wrapped = false;
 		int direction = (int)(params[PLAY_DIRECTION].getValue() + 0.5f);
 		// Leaving ping-pong forgets the reverse leg. The next ping-pong starts forward.
@@ -4004,12 +4085,21 @@ struct XFXSampleCore : Module {
 		if (trigLeft < 0)
 			trigLeft = 0;
 
-		float fadeMs = std::pow(50.f, params[LOOP_FADE].getValue());
-		if (fadeMs < 1.f)
-			fadeMs = 1.f;
-		if (fadeMs > 50.f)
-			fadeMs = 50.f;
-		int fadeFrames = (int)(fadeMs * 0.001f * args.sampleRate);
+		float fadeNow = params[LOOP_FADE].getValue();
+		int rateNow = (int)(args.sampleRate + 0.5f);
+		if (fadeNow != fadeKnob || rateNow != fadeRate) {
+			fadeKnob = fadeNow;
+			fadeRate = rateNow;
+			float fadeMs = std::pow(50.f, fadeNow);
+			if (fadeMs < 1.f)
+				fadeMs = 1.f;
+			if (fadeMs > 50.f)
+				fadeMs = 50.f;
+			fadeFramesHeld = (int)(fadeMs * 0.001f * args.sampleRate);
+			if (fadeFramesHeld < 1)
+				fadeFramesHeld = 1;
+		}
+		int fadeFrames = fadeFramesHeld;
 		if (fadeFrames < 1)
 			fadeFrames = 1;
 		int picked = bankPick.exchange(0, std::memory_order_acq_rel);
@@ -4329,14 +4419,21 @@ struct XFXSampleCore : Module {
 			relP = 0.f;
 		if (relP > 1.f)
 			relP = 1.f;
-		float atkSec = 0.001f * std::pow(2000.f, atkP);
-		float relSec = 0.002f * std::pow(2500.f, relP);
-		int atkN = (int)(atkSec * args.sampleRate);
-		int relN = (int)(relSec * args.sampleRate);
-		if (atkN < 1)
-			atkN = 1;
-		if (relN < 1)
-			relN = 1;
+		if (atkP != envAtkP || relP != envRelP || rateNow != envRate) {
+			envAtkP = atkP;
+			envRelP = relP;
+			envRate = rateNow;
+			float atkSec = 0.001f * std::pow(2000.f, atkP);
+			float relSec = 0.002f * std::pow(2500.f, relP);
+			envAtkN = (int)(atkSec * args.sampleRate);
+			envRelN = (int)(relSec * args.sampleRate);
+			if (envAtkN < 1)
+				envAtkN = 1;
+			if (envRelN < 1)
+				envRelN = 1;
+		}
+		int atkN = envAtkN;
+		int relN = envRelN;
 		// A polyphonic Loop release uses the Release knob, and never shorter
 		// than the 15 ms declick used by the monitor crossfade.
 		int polyRelN = relN;
@@ -4383,6 +4480,14 @@ struct XFXSampleCore : Module {
 			jobL[c] = 0.f;
 			jobR[c] = 0.f;
 		}
+		float grainSizeNow = params[GRAIN_SIZE].getValue() + cvOffset(GRAIN_SIZE, 1.f);
+		float grainDensityNow = params[GRAIN_DENSITY].getValue() + cvOffset(GRAIN_DENSITY, 1.f);
+		float grainPositionNow = grainStartNow();
+		float grainSprayNow = params[GRAIN_SPRAY].getValue() + cvOffset(GRAIN_SPRAY, 1.f);
+		float grainScanNow = params[GRAIN_SCAN].getValue() + cvOffset(GRAIN_SCAN, 4.f);
+		float grainShapeNow = params[GRAIN_SHAPE].getValue();
+		float grainDetuneNow = params[GRAIN_DETUNE].getValue();
+		float grainSpreadNow = params[GRAIN_SPREAD].getValue();
 		for (int c = 0; c < voiceLimit; c++) {
 			if (c < numChannels)
 				voices[c].srcCh = c;
@@ -4522,6 +4627,13 @@ struct XFXSampleCore : Module {
 				voices[c].ratioPitch = pitchKnob;
 			}
 			float ratio = voices[c].cachedRatio;
+			// Idle voices still track V/Oct, but they do not need reader setup
+			// until a note or a loop is sounding.
+			bool loopSounding = (playMode == kModeLoop || playMode == kModeLoopGate) && play;
+			if (polyLoop)
+				loopSounding = gate || voices[c].envStage == 3;
+			if (!loopSounding && voices[c].envStage == 0 && voices[c].tailLeft <= 0 && swapLeft <= 0 && seamLeft <= 0)
+				continue;
 			float velGain = 1.f - velAmt * (1.f - vel / 10.f);
 			if (velGain < 0.f)
 				velGain = 0.f;
@@ -4622,11 +4734,11 @@ struct XFXSampleCore : Module {
 			render.interp = interp;
 			render.sampleRate = args.sampleRate;
 			render.blur = blur;
-			render.grainSize = params[GRAIN_SIZE].getValue() + cvOffset(GRAIN_SIZE, 1.f);
-			render.grainDensity = params[GRAIN_DENSITY].getValue() + cvOffset(GRAIN_DENSITY, 1.f);
-			render.grainPosition = grainStartNow();
-			render.grainSpray = params[GRAIN_SPRAY].getValue() + cvOffset(GRAIN_SPRAY, 1.f);
-			render.grainScan = params[GRAIN_SCAN].getValue() + cvOffset(GRAIN_SCAN, 4.f);
+			render.grainSize = grainSizeNow;
+			render.grainDensity = grainDensityNow;
+			render.grainPosition = grainPositionNow;
+			render.grainSpray = grainSprayNow;
+			render.grainScan = grainScanNow;
 			if (render.grainSize < 0.f) render.grainSize = 0.f;
 			if (render.grainSize > 1.f) render.grainSize = 1.f;
 			if (render.grainDensity < 0.f) render.grainDensity = 0.f;
@@ -4635,10 +4747,10 @@ struct XFXSampleCore : Module {
 			if (render.grainPosition > 1.f) render.grainPosition = 1.f;
 			if (render.grainSpray < 0.f) render.grainSpray = 0.f;
 			if (render.grainSpray > 1.f) render.grainSpray = 1.f;
-			render.grainShape = params[GRAIN_SHAPE].getValue();
+			render.grainShape = grainShapeNow;
 			render.grainWindow = personality == 3 ? (int)(params[GRAIN_WINDOW].getValue() + 0.5f) : 0;
-			render.grainDetune = params[GRAIN_DETUNE].getValue();
-			render.grainSpread = params[GRAIN_SPREAD].getValue();
+			render.grainDetune = grainDetuneNow;
+			render.grainSpread = grainSpreadNow;
 			render.holdPhase = 0;
 			render.loopFade = 0;
 			render.looping = (playMode == kModeLoop || playMode == kModeLoopGate) ? 1 : 0;
@@ -5094,7 +5206,42 @@ struct XFXSampleCore : Module {
 		else if (monitorMix > monitorTarget)
 			monitorMix = std::max(monitorTarget, monitorMix - monitorStep);
 		float dryG = monitorMix;
-		int outCount = playMode == kModeLoop ? numChannels : voiceLimit;
+		// Release tails stay on the input channel that started the note.
+		// Spare voice slots are an allocation detail, not extra output channels.
+		int outCount = numChannels;
+		if (outCount < 1)
+			outCount = 1;
+		if (playMode != kModeLoop) {
+			float mixL[kSamplerVoices];
+			float mixR[kSamplerVoices];
+			for (int c = 0; c < kSamplerVoices; c++) {
+				mixL[c] = 0.f;
+				mixR[c] = 0.f;
+			}
+			for (int v = 0; v < voiceLimit; v++) {
+				int src = voices[v].srcCh;
+				if (src < 0 || src >= outCount)
+					src = 0;
+				mixL[src] += outL[v];
+				mixR[src] += outR[v];
+			}
+			for (int c = 0; c < outCount; c++) {
+				if (mixL[c] > 11.f) mixL[c] = 11.f;
+				if (mixL[c] < -11.f) mixL[c] = -11.f;
+				if (mixR[c] > 11.f) mixR[c] = 11.f;
+				if (mixR[c] < -11.f) mixR[c] = -11.f;
+				outL[c] = mixL[c];
+				outR[c] = mixR[c];
+			}
+			float mixedL = 0.f;
+			float mixedR = 0.f;
+			for (int c = 0; c < outCount; c++) {
+				mixedL += outL[c];
+				mixedR += outR[c];
+			}
+			sumL = mixedL;
+			sumR = mixedR;
+		}
 		if (sumMono) {
 			float trigMono = trigV;
 			if (playMode != kModeLoop) {
@@ -5119,9 +5266,7 @@ struct XFXSampleCore : Module {
 			outputs[OUT_L_OUTPUT].setChannels(outCount);
 			outputs[OUT_R_OUTPUT].setChannels(outCount);
 			// EOC follows the input cable, not the spare release-tail slots.
-			int eocCount = playMode == kModeLoop ? outCount : numChannels;
-			if (eocCount < 1)
-				eocCount = 1;
+			int eocCount = outCount;
 			outputs[TRIG_OUTPUT].setChannels(eocCount);
 			for (int c = 0; c < outCount; c++) {
 				float dryHere = c == 0 ? dryG : 0.f;

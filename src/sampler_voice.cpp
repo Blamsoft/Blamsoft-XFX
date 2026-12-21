@@ -1279,7 +1279,12 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 		double cursor = frameStart;
 		for (int i = 0; i < frame; i++) {
 			float l, r;
-			readLoop(voice, store, buffer, origin, length, cursor, render.interp, forward, l, r);
+			// A seam crossfade still goes through readLoop. Away from the
+			// seam the stretch frame is an ordinary interpolated read.
+			if (voice.loopSeam == 0)
+				readWrapped(store, buffer, origin, length, cursor, render.interp, l, r);
+			else
+				readLoop(voice, store, buffer, origin, length, cursor, render.interp, forward, l, r);
 			voice.stretchL[i] = l;
 			voice.stretchR[i] = r;
 			cursor += step;
