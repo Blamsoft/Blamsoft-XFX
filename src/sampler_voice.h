@@ -64,6 +64,9 @@ struct SamplerVoice {
 	int loopFadeN;
 	int loopLaw;
 	float loopSlip;
+	// Window length the seam was prepared for. A shrinking loop has to
+	// rebuild the crossfade, or the old fade length reads past the new end.
+	int loopLen;
 	int seek;
 	float stretchL[kStretchFrame];
 	float stretchR[kStretchFrame];
@@ -179,6 +182,7 @@ struct SamplerVoice {
 		loopFadeN = 0;
 		loopLaw = 0;
 		loopSlip = 0.f;
+		loopLen = 0;
 		seek = 0;
 		grainTimer = 0;
 		grainScanPos = 0.0;

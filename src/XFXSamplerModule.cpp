@@ -436,6 +436,11 @@ struct XFXSamplerModule : Module {
 	int seamBuffer;
 	int lastWinOrigin;
 	int lastWinLen;
+	int loopDeclick[kSamplerVoices];
+	int loopDeclickN[kSamplerVoices];
+	float loopDeclickL[kSamplerVoices];
+	float loopDeclickR[kSamplerVoices];
+	int loopHeard[kSamplerVoices];
 	int lastSlice;
 	int voctSliceMode;
 	int sliceRoot;
@@ -1015,6 +1020,13 @@ struct XFXSamplerModule : Module {
 		seamBuffer = 0;
 		lastWinOrigin = -1;
 		lastWinLen = -1;
+		for (int c = 0; c < kSamplerVoices; c++) {
+			loopDeclick[c] = 0;
+			loopDeclickN[c] = 0;
+			loopDeclickL[c] = 0.f;
+			loopDeclickR[c] = 0.f;
+			loopHeard[c] = 0;
+		}
 		lastSlice = -1;
 		lastEngine = -1;
 		lastPlayMode = -1;
@@ -1604,6 +1616,24 @@ struct XFXSamplerModule : Module {
 		return choice;
 	}
 
+	// A length of zero used to snap the window back to the whole buffer.
+	// That jump is the dropout at the bottom of a length sweep. The shortest
+	// loop the reader can play is two samples, still sitting on Start.
+	void clampTinyWindow(int len, int& origin, int& win) {
+		if (win >= 2)
+			return;
+		if (len < 2) {
+			origin = 0;
+			win = len;
+			return;
+		}
+		win = 2;
+		if (origin > len - 2)
+			origin = len - 2;
+		if (origin < 0)
+			origin = 0;
+	}
+
 	// Knob plus CV, clamped. End is start plus length as a fraction of what
 	// remains, the same fraction the yellow markers draw.
 	void regionNorms(float& start, float& end) {
@@ -1640,10 +1670,7 @@ struct XFXSamplerModule : Module {
 		if (endFrame > len)
 			endFrame = len;
 		win = endFrame - origin;
-		if (win < 2) {
-			origin = 0;
-			win = len;
-		}
+		clampTinyWindow(len, origin, win);
 		int sliceCount = autoSliceCount(store.active);
 		if ((sliceCount > 1 || hasSliceEdits(store.active)) && win >= 2) {
 			int bounds[65];
@@ -1748,10 +1775,7 @@ struct XFXSamplerModule : Module {
 		origin = (int)std::floor((double)start * (double)len + 0.5);
 		int endFrame = (int)std::floor((double)end * (double)len + 0.5);
 		win = endFrame - origin;
-		if (win < 2) {
-			origin = 0;
-			win = len;
-		}
+		clampTinyWindow(len, origin, win);
 		return len;
 	}
 
@@ -1956,10 +1980,7 @@ struct XFXSamplerModule : Module {
 		int origin = (int)std::floor((double)start * (double)len + 0.5);
 		int endFrame = (int)std::floor((double)end * (double)len + 0.5);
 		int win = endFrame - origin;
-		if (win < 2) {
-			origin = 0;
-			win = len;
-		}
+		clampTinyWindow(len, origin, win);
 		int sliceCount = sliceBase[buffer] < 1 ? 1 : sliceBase[buffer];
 		int n = sliceCount;
 		if (hasSliceEdits(buffer)) {
@@ -3265,12 +3286,18 @@ struct XFXSamplerModule : Module {
 			if (!left)
 				continue;
 			wrapped = true;
-			voices[c].stretchHasPrev = 0;
-			voices[c].stretchAge = 0;
-			voices[c].alignOn = 0;
-			voices[c].alignReady = 0;
-			for (int g = 0; g < kSamplerGrains; g++)
-				voices[c].grainAge[g] = voices[c].grainLen[g];
+			voices[c].loopSeam = 0;
+			voices[c].loopLen = 0;
+			// A looping voice that fell off the shrinking end keeps its grains
+			// and its stretch frame. Clearing them here is the dropout.
+			if (!looping) {
+				voices[c].stretchHasPrev = 0;
+				voices[c].stretchAge = 0;
+				voices[c].alignOn = 0;
+				voices[c].alignReady = 0;
+				for (int g = 0; g < kSamplerGrains; g++)
+					voices[c].grainAge[g] = voices[c].grainLen[g];
+			}
 		}
 		return wrapped;
 	}
@@ -4342,6 +4369,12 @@ struct XFXSamplerModule : Module {
 		int sliceNow = sliceIndexNow(effectiveSliceCount(store.active));
 		bool sliceJumped = lastSlice >= 0 && sliceNow != lastSlice;
 		bool windowMoved = lastWinOrigin >= 0 && lastWinLen >= 2 && (lastWinOrigin != origin || lastWinLen != win);
+		if (windowMoved && lastWinOrigin != origin) {
+			for (int c = 0; c < kSamplerVoices; c++) {
+				voices[c].loopSeam = 0;
+				voices[c].loopLen = 0;
+			}
+		}
 		// Fit keeps the phase in window units, because the region is the
 		// timeline. Fit off keeps the absolute sample, so a moving Start or
 		// Length does not drag the sound. A slice change is a real jump.
@@ -4372,11 +4405,11 @@ struct XFXSamplerModule : Module {
 			// A seam that is still fading must finish. Re-arming it every
 			// sample while the knob moves keeps the old audio alive.
 			if (wrapped && audible && !wantRec && seamLeft <= 0) {
-				int fade = (int)(0.008f * args.sampleRate + 0.5f);
-				if (fade < 8)
-					fade = 8;
-				if (fade > win / 4)
-					fade = win / 4;
+				int fade = fadeFrames;
+				if (fade > win / 2)
+					fade = win / 2;
+				if (fade < 2)
+					fade = 2;
 				armSeam(fade);
 				for (int c = 0; c < kSamplerVoices; c++)
 					seamPhase[c] = oldAbs[c];
@@ -4392,8 +4425,14 @@ struct XFXSamplerModule : Module {
 					}
 				}
 			}
-			if (audible)
-				armSeam(32);
+			if (audible) {
+				int fade = fadeFrames;
+				if (fade > win / 2)
+					fade = win / 2;
+				if (fade < 2)
+					fade = 2;
+				armSeam(fade);
+			}
 		}
 		lastWinOrigin = origin;
 		lastWinLen = win;
@@ -4715,7 +4754,11 @@ struct XFXSamplerModule : Module {
 					}
 					voices[c].seek = 1;
 					voices[c].played = 0.0;
-					voices[c].env = 0.f;
+					// A retrigger on this voice keeps the level it already has.
+					// Snapping to 0 clicks, and the attack then rises from there.
+					// A parked release is a different voice, so this one starts at 0.
+					if (parked >= 0 || voices[c].envStage == 0)
+						voices[c].env = 0.f;
 					voices[c].envStage = 1;
 					voices[c].endRelease = 0;
 					voices[c].releaseLeft = 0;
@@ -4897,13 +4940,15 @@ struct XFXSamplerModule : Module {
 			render.holdPhase = 0;
 			render.loopFade = 0;
 			render.looping = (playMode == kModeLoop || playMode == kModeLoopGate) ? 1 : 0;
-			if ((playMode == kModeLoop || playMode == kModeLoopGate) && win > 16) {
-				int fade = (int)(0.008f * args.sampleRate + 0.5f);
-				if (fade < 8)
-					fade = 8;
-				if (fade > win / 4)
-					fade = win / 4;
-				render.loopFade = fade;
+			// Loop Fade is the wrap crossfade. It used to be a fixed 8 ms, so
+			// the knob changed the bank swap and nothing else. A window shorter
+			// than the fade uses half the window, including a slice at full length.
+			if ((playMode == kModeLoop || playMode == kModeLoopGate) && win >= 4) {
+				int fade = fadeFrames;
+				if (fade > win / 2)
+					fade = win / 2;
+				if (fade >= 2)
+					render.loopFade = fade;
 			}
 			int voiceWinNow = win;
 			if (sliceKeyMode() && voiceWin[c] >= 2)
@@ -5049,6 +5094,35 @@ struct XFXSamplerModule : Module {
 				sampleR = orr * fadeOut + sampleR * fadeIn;
 			}
 			int endWin = (sliceKeyMode() && voiceWin[c] >= 2) ? voiceWin[c] : win;
+			if (playMode == kModeLoopGate && windowMoved && loopHeard[c] && voices[c].readValid && loopDeclick[c] <= 0) {
+				float jump = std::fabs(sampleL - voices[c].lastL);
+				float jumpR = std::fabs(sampleR - voices[c].lastR);
+				if (jumpR > jump)
+					jump = jumpR;
+				if (jump > 0.15f) {
+					int fade = fadeFrames;
+					if (fade < 16)
+						fade = 16;
+					if (fade > 64)
+						fade = 64;
+					loopDeclickN[c] = fade;
+					loopDeclick[c] = fade;
+					loopDeclickL[c] = voices[c].lastL;
+					loopDeclickR[c] = voices[c].lastR;
+				}
+			}
+			if (playMode == kModeLoopGate && loopDeclick[c] > 0) {
+				int n = loopDeclickN[c] > 1 ? loopDeclickN[c] : 1;
+				float u = 1.f - (float)loopDeclick[c] / (float)n;
+				if (u < 0.f)
+					u = 0.f;
+				if (u > 1.f)
+					u = 1.f;
+				float w = u * u * (3.f - 2.f * u);
+				sampleL = loopDeclickL[c] * (1.f - w) + sampleL * w;
+				sampleR = loopDeclickR[c] * (1.f - w) + sampleR * w;
+				loopDeclick[c]--;
+			}
 			if (playMode != kModeLoop && voices[c].envStage != 0 && endWin >= 2) {
 				// The end point is the rate the reader just used. Keep-pitch plays
 				// through the RESAMPLE reader while the engine param stays OFF
@@ -5194,6 +5268,39 @@ struct XFXSamplerModule : Module {
 				sampleL *= voices[c].env;
 				sampleR *= voices[c].env;
 			}
+			// A shrinking loop can change the wrap slip while the playhead is
+			// inside the fade. The read then jumps. Crossfade that jump from
+			// the sample that was just sounding.
+			if (playMode == kModeLoop && windowMoved && loopHeard[c] && voices[c].readValid && loopDeclick[c] <= 0) {
+				float jump = std::fabs(sampleL - voices[c].lastL);
+				float jumpR = std::fabs(sampleR - voices[c].lastR);
+				if (jumpR > jump)
+					jump = jumpR;
+				if (jump > 0.15f) {
+					int fade = fadeFrames;
+					if (fade < 16)
+						fade = 16;
+					if (fade > 64)
+						fade = 64;
+					loopDeclickN[c] = fade;
+					loopDeclick[c] = fade;
+					loopDeclickL[c] = voices[c].lastL;
+					loopDeclickR[c] = voices[c].lastR;
+				}
+			}
+			if (playMode == kModeLoop && loopDeclick[c] > 0) {
+				int n = loopDeclickN[c] > 1 ? loopDeclickN[c] : 1;
+				float u = 1.f - (float)loopDeclick[c] / (float)n;
+				if (u < 0.f)
+					u = 0.f;
+				if (u > 1.f)
+					u = 1.f;
+				float w = u * u * (3.f - 2.f * u);
+				sampleL = loopDeclickL[c] * (1.f - w) + sampleL * w;
+				sampleR = loopDeclickR[c] * (1.f - w) + sampleR * w;
+				loopDeclick[c]--;
+			}
+			loopHeard[c] = voices[c].readValid ? 1 : 0;
 			voices[c].lastL = sampleL;
 			voices[c].lastR = sampleR;
 			if (!samplerFinite(sampleL))
@@ -6523,6 +6630,12 @@ struct XFXSamplerWidget : ModuleWidget {
 		const int nKnobs = (int)(sizeof(kSamplerKnobs) / sizeof(kSamplerKnobs[0]));
 		for (int i = 0; i < nKnobs; i++) {
 			XFXSamplerKnob* k = createParamCentered<XFXSamplerKnob>(Vec(kSamplerKnobs[i].cx, kSamplerKnobs[i].cy), module, kSamplerKnobs[i].param);
+			// A 3- or 4-position knob at the default drag rate needs about a
+			// hundred pixels to cross one detent. Four times that rate lands
+			// a detent in a short drag. The art and the snap points stay put.
+			int knobParam = kSamplerKnobs[i].param;
+			if (knobParam == XFXSamplerModule::PLAY_MODE || knobParam == XFXSamplerModule::LOOP_QUANTIZE || knobParam == XFXSamplerModule::LOOP_REC_MODE || knobParam == XFXSamplerModule::LOOP_BARS)
+				k->speed = 4.f;
 			k->visible = kSamplerKnobs[i].tab == initial;
 			addParam(k);
 			knobs[knobCount] = k;
@@ -15226,6 +15339,369 @@ int samplerCheckAll(const char* pluginDir) {
 		}
 		fails += samplerFail(loopCh == 0, "loop output stays mono");
 		delete loopOut;
+	}
+	{
+		// Synthetic Broadcast WAV with the Pro Tools chunk order: metadata
+		// before fmt, a 40-byte PCM fmt, an odd trailing chunk, and a RIFF
+		// size one byte past the end of the file.
+		auto put32 = [](std::vector<unsigned char>& b, unsigned v) {
+			b.push_back((unsigned char)(v & 255));
+			b.push_back((unsigned char)((v >> 8) & 255));
+			b.push_back((unsigned char)((v >> 16) & 255));
+			b.push_back((unsigned char)((v >> 24) & 255));
+		};
+		auto put16 = [](std::vector<unsigned char>& b, unsigned v) {
+			b.push_back((unsigned char)(v & 255));
+			b.push_back((unsigned char)((v >> 8) & 255));
+		};
+		auto putTag = [](std::vector<unsigned char>& b, const char* tag) {
+			b.push_back((unsigned char)tag[0]);
+			b.push_back((unsigned char)tag[1]);
+			b.push_back((unsigned char)tag[2]);
+			b.push_back((unsigned char)tag[3]);
+		};
+		auto putChunk = [&](std::vector<unsigned char>& b, const char* tag, int size, unsigned char fill) {
+			putTag(b, tag);
+			put32(b, (unsigned)size);
+			for (int i = 0; i < size; i++)
+				b.push_back(fill);
+			if (size & 1)
+				b.push_back(0);
+		};
+		const int frames = 64;
+		std::vector<unsigned char> wav;
+		putTag(wav, "RIFF");
+		put32(wav, 0);
+		putTag(wav, "WAVE");
+		putChunk(wav, "JUNK", 92, 0);
+		putChunk(wav, "bext", 602, 0);
+		putTag(wav, "fmt ");
+		put32(wav, 40);
+		put16(wav, 1);
+		put16(wav, 2);
+		put32(wav, 44100);
+		put32(wav, 44100 * 2 * 3);
+		put16(wav, 6);
+		put16(wav, 24);
+		for (int i = 0; i < 24; i++)
+			wav.push_back(0);
+		putChunk(wav, "minf", 16, 0);
+		putChunk(wav, "elm1", 214, 0);
+		putTag(wav, "data");
+		put32(wav, (unsigned)(frames * 2 * 3));
+		for (int i = 0; i < frames; i++) {
+			float s = 0.5f * std::sin(2.f * 3.14159265f * (float)i / 16.f);
+			int v = (int)std::lrint(s * 8388607.f);
+			for (int ch = 0; ch < 2; ch++) {
+				wav.push_back((unsigned char)(v & 255));
+				wav.push_back((unsigned char)((v >> 8) & 255));
+				wav.push_back((unsigned char)((v >> 16) & 255));
+			}
+		}
+		putChunk(wav, "regn", 92, 0);
+		putChunk(wav, "umid", 24, 0);
+		putChunk(wav, "DGDA", 15701, 0);
+		putChunk(wav, "ID3 ", 1462, 0);
+		unsigned riff = (unsigned)wav.size() - 8 + 1;
+		wav[4] = (unsigned char)(riff & 255);
+		wav[5] = (unsigned char)((riff >> 8) & 255);
+		wav[6] = (unsigned char)((riff >> 16) & 255);
+		wav[7] = (unsigned char)((riff >> 24) & 255);
+		const char* path = "/tmp/xfx-sampler-protools.wav";
+		FILE* out = std::fopen(path, "wb");
+		bool wrote = out && std::fwrite(wav.data(), 1, wav.size(), out) == wav.size();
+		if (out)
+			std::fclose(out);
+		fails += samplerFail(wrote, "write the synthetic Pro Tools Broadcast WAV");
+		std::vector<float> left, right;
+		bool loaded = wrote && samplerDecodeWav(path, 44100, 0, left, right);
+		fails += samplerFail(loaded && (int)left.size() == frames, "Pro Tools Broadcast WAV loads");
+		float peak = 0.f;
+		if (loaded) {
+			for (int i = 0; i < frames; i++)
+				peak = std::max(peak, std::fabs(left[(size_t)i]));
+		}
+		fails += samplerFail(peak > 0.4f && peak < 0.6f, "Pro Tools Broadcast WAV keeps the 24-bit sine");
+		// RIFF size one byte short of the file still has to load.
+		if (wrote) {
+			unsigned shortRiff = (unsigned)wav.size() - 8 - 1;
+			wav[4] = (unsigned char)(shortRiff & 255);
+			wav[5] = (unsigned char)((shortRiff >> 8) & 255);
+			wav[6] = (unsigned char)((shortRiff >> 16) & 255);
+			wav[7] = (unsigned char)((shortRiff >> 24) & 255);
+			FILE* again = std::fopen(path, "wb");
+			if (again) {
+				std::fwrite(wav.data(), 1, wav.size(), again);
+				std::fclose(again);
+			}
+			left.clear();
+			right.clear();
+			fails += samplerFail(samplerDecodeWav(path, 44100, 0, left, right) && (int)left.size() == frames, "RIFF size one byte short still loads");
+		}
+		auto writeExt = [&](const char* extPath, unsigned tag, int bits, int floatFmt) {
+			std::vector<unsigned char> b;
+			int bytes = bits / 8;
+			int dataBytes = frames * 2 * bytes;
+			putTag(b, "RIFF");
+			put32(b, 0);
+			putTag(b, "WAVE");
+			putTag(b, "fmt ");
+			put32(b, 40);
+			put16(b, 0xFFFE);
+			put16(b, 2);
+			put32(b, 48000);
+			put32(b, (unsigned)(48000 * 2 * bytes));
+			put16(b, (unsigned)(2 * bytes));
+			put16(b, (unsigned)bits);
+			put16(b, 22);
+			put16(b, (unsigned)bits);
+			put32(b, 3);
+			put16(b, tag);
+			put16(b, 0);
+			put32(b, 0x00100000);
+			put32(b, 0xAA000080);
+			put32(b, 0x719B3800);
+			putTag(b, "data");
+			put32(b, (unsigned)dataBytes);
+			for (int i = 0; i < frames; i++) {
+				float s = 0.25f;
+				for (int ch = 0; ch < 2; ch++) {
+					if (floatFmt) {
+						unsigned u = 0;
+						std::memcpy(&u, &s, 4);
+						put32(b, u);
+					}
+					else if (bits == 16) {
+						put16(b, (unsigned)(int)std::lrint(s * 32767.f) & 0xffff);
+					}
+					else if (bits == 24) {
+						int v = (int)std::lrint(s * 8388607.f);
+						b.push_back((unsigned char)(v & 255));
+						b.push_back((unsigned char)((v >> 8) & 255));
+						b.push_back((unsigned char)((v >> 16) & 255));
+					}
+					else {
+						int v = (int)std::lrint(s * 2147483647.f);
+						put32(b, (unsigned)v);
+					}
+				}
+			}
+			unsigned sz = (unsigned)b.size() - 8;
+			b[4] = (unsigned char)(sz & 255);
+			b[5] = (unsigned char)((sz >> 8) & 255);
+			b[6] = (unsigned char)((sz >> 16) & 255);
+			b[7] = (unsigned char)((sz >> 24) & 255);
+			FILE* f = std::fopen(extPath, "wb");
+			bool ok = f && std::fwrite(b.data(), 1, b.size(), f) == b.size();
+			if (f)
+				std::fclose(f);
+			return ok;
+		};
+		const int extBits[] = {16, 24, 32};
+		for (int kind = 0; kind < 2; kind++) {
+			for (int bi = 0; bi < 3; bi++) {
+				if (kind == 1 && extBits[bi] != 32)
+					continue;
+				const char* extPath = "/tmp/xfx-sampler-ext.wav";
+				bool ok = writeExt(extPath, kind == 0 ? 1u : 3u, extBits[bi], kind);
+				left.clear();
+				right.clear();
+				bool got = ok && samplerDecodeWav(extPath, 48000, 0, left, right) && !left.empty();
+				float mid = got ? left[left.size() / 2] : 0.f;
+				char msg[96];
+				std::snprintf(msg, sizeof msg, "WAVE_FORMAT_EXTENSIBLE %s %d-bit loads", kind ? "float" : "PCM", extBits[bi]);
+				fails += samplerFail(got && std::fabs(mid - 0.25f) < 0.02f, msg);
+			}
+		}
+	}
+	{
+		const char* eng[] = {"OFF", "RESAMPLE", "GRANULAR"};
+		for (int mode = 2; mode <= 3; mode++) {
+			for (int engine = 0; engine < 3; engine++) {
+				XFXSamplerModule* m = new XFXSamplerModule;
+				m->params[XFXSamplerModule::PLAY_MODE].setValue((float)mode);
+				m->params[XFXSamplerModule::PLAY_ENGINE].setValue((float)engine);
+				m->params[XFXSamplerModule::PLAY_PITCH].setValue(engine == 1 ? 5.f : 0.f);
+				m->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+				m->params[XFXSamplerModule::LOOP_FADE].setValue(0.5f);
+				m->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+				m->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+				m->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+				m->params[XFXSamplerModule::GRAIN_SPRAY].setValue(0.f);
+				m->params[XFXSamplerModule::GRAIN_DETUNE].setValue(0.f);
+				m->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+				m->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+				m->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+				const int n = 8000;
+				for (int i = 0; i < n; i++) {
+					float s = 0.6f * std::sin(2.f * 3.14159265f * 180.f * (float)i / 48000.f);
+					m->store.write(0, i, s, s);
+				}
+				for (int i = 0; i < 400; i++)
+					m->process(pargs);
+				int silent = 0;
+				int silentRun = 0;
+				int bad = 0;
+				float maxStep = 0.f;
+				float prev = m->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+				for (int i = 0; i < 6000; i++) {
+					float lenKnob = 1.f - (float)i / 5999.f;
+					m->params[XFXSamplerModule::PLAY_LENGTH].setValue(lenKnob);
+					m->process(pargs);
+					float y = m->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+					if (!samplerFinite(y))
+						bad++;
+					float step = std::fabs(y - prev);
+					if (step > maxStep)
+						maxStep = step;
+					prev = y;
+					if (std::fabs(y) < 1e-4f) {
+						silentRun++;
+						if (silentRun > silent)
+							silent = silentRun;
+					}
+					else
+						silentRun = 0;
+				}
+				char msg[140];
+				std::snprintf(msg, sizeof msg, "%s %s length sweep stays finite", mode == 2 ? "loop" : "loop gated", eng[engine]);
+				fails += samplerFail(bad == 0, msg);
+				std::snprintf(msg, sizeof msg, "%s %s length sweep does not drop out", mode == 2 ? "loop" : "loop gated", eng[engine]);
+				fails += samplerFail(silent < 64, msg);
+				std::snprintf(msg, sizeof msg, "%s %s length sweep does not click", mode == 2 ? "loop" : "loop gated", eng[engine]);
+				fails += samplerFail(maxStep < 1.2f, msg);
+				delete m;
+			}
+		}
+	}
+	{
+		auto gateRun = [&](int mode, float attack, float release, int& riseAt, int& fallTail) {
+			XFXSamplerModule* m = new XFXSamplerModule;
+			m->params[XFXSamplerModule::PLAY_MODE].setValue((float)mode);
+			m->params[XFXSamplerModule::PLAY_ENGINE].setValue(0.f);
+			m->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+			m->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(attack);
+			m->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(release);
+			m->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+			m->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+			m->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+			for (int i = 0; i < 4800; i++)
+				m->store.write(0, i, 0.5f, 0.5f);
+			m->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+			for (int i = 0; i < 8; i++)
+				m->process(pargs);
+			m->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+			riseAt = -1;
+			for (int i = 0; i < 4000; i++) {
+				m->process(pargs);
+				float y = std::fabs(m->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+				if (riseAt < 0 && y > 2.2f)
+					riseAt = i;
+			}
+			m->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+			fallTail = 0;
+			for (int i = 0; i < 8000; i++) {
+				m->process(pargs);
+				float y = std::fabs(m->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+				if (y > 0.05f)
+					fallTail = i + 1;
+			}
+			delete m;
+		};
+		for (int mode = 1; mode <= 3; mode += 2) {
+			int fastRise = 0, slowRise = 0, shortTail = 0, longTail = 0;
+			gateRun(mode, 0.f, 0.f, fastRise, shortTail);
+			gateRun(mode, 0.45f, 0.45f, slowRise, longTail);
+			char msg[120];
+			std::snprintf(msg, sizeof msg, "%s attack lengthens the gate rise", mode == 1 ? "one-shot gated" : "loop gated");
+			fails += samplerFail(fastRise >= 0 && slowRise > fastRise + 20, msg);
+			std::snprintf(msg, sizeof msg, "%s release lengthens the gate fall", mode == 1 ? "one-shot gated" : "loop gated");
+			fails += samplerFail(longTail > shortTail + 20, msg);
+		}
+		XFXSamplerModule* retrig = new XFXSamplerModule;
+		retrig->params[XFXSamplerModule::PLAY_MODE].setValue(1.f);
+		retrig->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		retrig->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.4f);
+		retrig->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.5f);
+		retrig->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		retrig->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		retrig->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+		for (int i = 0; i < 8000; i++)
+			retrig->store.write(0, i, 0.5f, 0.5f);
+		retrig->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		for (int i = 0; i < 3000; i++)
+			retrig->process(pargs);
+		retrig->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		for (int i = 0; i < 40; i++)
+			retrig->process(pargs);
+		float before = std::fabs(retrig->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+		retrig->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		retrig->process(pargs);
+		float after = std::fabs(retrig->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+		fails += samplerFail(before > 0.2f && after > before * 0.4f, "gated retrigger does not snap the envelope to zero");
+		delete retrig;
+	}
+	{
+		XFXSamplerModule* slice = new XFXSamplerModule;
+		slice->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		slice->params[XFXSamplerModule::PLAY_ENGINE].setValue(0.f);
+		slice->params[XFXSamplerModule::SLICE_MODE].setValue(0.f);
+		slice->params[XFXSamplerModule::PLAY_SLICES].setValue(4.f);
+		slice->params[XFXSamplerModule::PLAY_SLICE].setValue(0.f);
+		slice->params[XFXSamplerModule::PLAY_LENGTH].setValue(1.f);
+		slice->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		slice->params[XFXSamplerModule::LOOP_FADE].setValue(1.f);
+		slice->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		slice->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		const int n = 8000;
+		for (int i = 0; i < n; i++) {
+			float s = 0.6f * std::sin(2.f * 3.14159265f * 220.f * (float)i / 48000.f);
+			slice->store.write(0, i, s, s);
+		}
+		float wrapStep = 0.f;
+		float prev = 0.f;
+		float prevHead = 1.f;
+		for (int i = 0; i < 6000; i++) {
+			slice->process(pargs);
+			float y = slice->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+			float head = slice->playheadNorm.load(std::memory_order_acquire);
+			if (i > 100 && head < prevHead - 0.05f)
+				wrapStep = std::max(wrapStep, std::fabs(y - prev));
+			prev = y;
+			prevHead = head;
+		}
+		fails += samplerFail(wrapStep < 0.8f, "slice loop at full length crossfades the wrap");
+		slice->params[XFXSamplerModule::LOOP_FADE].setValue(0.f);
+		float shortWrap = 0.f;
+		prevHead = 1.f;
+		for (int i = 0; i < 6000; i++) {
+			slice->process(pargs);
+			float y = slice->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+			float head = slice->playheadNorm.load(std::memory_order_acquire);
+			if (i > 100 && head < prevHead - 0.05f)
+				shortWrap = std::max(shortWrap, std::fabs(y - prev));
+			prev = y;
+			prevHead = head;
+		}
+		fails += samplerFail(shortWrap < 1.2f, "slice loop wrap stays bounded with the shortest fade");
+		slice->cvAssign[0] = XFXSamplerModule::PLAY_SLICE;
+		slice->inputs[XFXSamplerModule::CV1_INPUT].channels = 1;
+		slice->params[XFXSamplerModule::CV_ATTEN1].setValue(1.f);
+		slice->params[XFXSamplerModule::LOOP_FADE].setValue(1.f);
+		slice->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(0.f, 0);
+		for (int i = 0; i < 200; i++)
+			slice->process(pargs);
+		float jump = 0.f;
+		prev = slice->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+		slice->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(6.f, 0);
+		for (int i = 0; i < 80; i++) {
+			slice->process(pargs);
+			float y = slice->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+			jump = std::max(jump, std::fabs(y - prev));
+			prev = y;
+		}
+		fails += samplerFail(jump < 0.8f, "slice CV change mid-slice crossfades");
+		delete slice;
 	}
 	releaseSamplerWidget(live);
 	delete preview;
