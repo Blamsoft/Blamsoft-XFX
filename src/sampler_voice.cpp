@@ -831,10 +831,14 @@ static void alignScoreRows(SamplerVoice& voice, const float* tgtL, const float* 
 	const float* L = voice.alignScratchL;
 	const float* R = voice.alignScratchR;
 	for (int k = k0; k < k1; k++) {
-		float tl = tgtL[k];
-		float tr = tgtR[k];
-		int origin = voice.alignBase[k] - win0 - radius;
 		int stride = voice.alignStride > 1 ? voice.alignStride : 1;
+		// The coarse pass scores every fourth template sample. The fine pass
+		// rescoring around the winner still uses the whole template.
+		if (stride > 1 && (k & 3) != 0)
+			continue;
+		float tl = 0.5f * (tgtL[k] + tgtR[k]);
+		float tr = tl;
+		int origin = voice.alignBase[k] - win0 - radius;
 		if (voice.alignLinear) {
 			float frac = voice.alignW2[k];
 			for (int n = 0; n < nd; n += stride) {
@@ -845,8 +849,9 @@ static void alignScoreRows(SamplerVoice& voice, const float* tgtL, const float* 
 				float r1 = R[i + 1];
 				float sl = l0 + (l1 - l0) * frac;
 				float sr = r0 + (r1 - r0) * frac;
-				voice.alignCorr[n] += (double)sl * tl + (double)sr * tr;
-				voice.alignEner[n] += (double)sl * sl + (double)sr * sr;
+				float sm = 0.5f * (sl + sr);
+				voice.alignCorr[n] += (double)sm * tl;
+				voice.alignEner[n] += (double)sm * sm;
 			}
 		}
 		else {
@@ -858,8 +863,9 @@ static void alignScoreRows(SamplerVoice& voice, const float* tgtL, const float* 
 				int i = origin + n;
 				float sl = h0 * L[i - 1] + h1 * L[i] + h2 * L[i + 1] + h3 * L[i + 2];
 				float sr = h0 * R[i - 1] + h1 * R[i] + h2 * R[i + 1] + h3 * R[i + 2];
-				voice.alignCorr[n] += (double)sl * tl + (double)sr * tr;
-				voice.alignEner[n] += (double)sl * sl + (double)sr * sr;
+				float sm = 0.5f * (sl + sr);
+				voice.alignCorr[n] += (double)sm * tl;
+				voice.alignEner[n] += (double)sm * sm;
 			}
 		}
 	}
@@ -1117,9 +1123,10 @@ static void alignBegin(SamplerVoice& voice, SamplerAlignMemo* memo, SamplerStore
 	voice.alignOrigin = origin;
 	voice.alignLength = length;
 	voice.alignGen = store.gen[buffer].load();
-	voice.alignStride = radius > 512 ? 4 : 1;
-	if (memo && memo->polyVoices > 1 && voice.alignStride < 8)
-		voice.alignStride = 8;
+	// Coarse pass every 8 samples, then the existing ±stride refine.
+	// A stride of 1 cannot finish a full-radius search inside one hop, and
+	// the miss falls back to a synchronous search on the rebuild sample.
+	voice.alignStride = radius < 8 ? 1 : 8;
 	voice.alignBest = -1e300;
 	voice.alignBestD = 0.0;
 	voice.alignETgt = targetEnergy(tgtL, tgtR, hop);
@@ -1150,8 +1157,15 @@ static void alignAdvance(SamplerVoice& voice, SamplerAlignMemo* memo, double rat
 		// score every voice's offsets on the same sample.
 		const float* tgtL = voice.stretchL + voice.alignHop;
 		const float* tgtR = voice.stretchR + voice.alignHop;
-		if (voice.alignRows)
-			alignConsumeRows(voice, tgtL, tgtR, 1);
+		if (voice.alignRows) {
+			// Finish the prepared search inside the hop. One template row per
+			// sample left the result late, and the rebuild fell back to a
+			// synchronous search.
+			int budget = 16;
+			if (memo && memo->polyVoices > 1)
+				budget = 4;
+			alignConsumeRows(voice, tgtL, tgtR, budget);
+		}
 		else
 			alignConsume(voice, tgtL, tgtR, 2);
 	}
@@ -1695,9 +1709,10 @@ void samplerVoiceRender(SamplerVoice& voice, SamplerStore& store, int buffer, in
 		applyBlur(voice, render.blur, dryL, dryR, outL, outR);
 		return;
 	}
-	if (render.engine == 3) {
-		// Keep-pitch tempo fit still uses the stretch reader. RESAMPLE itself
-		// is a direct read: the playhead advances by pitch times speed.
+	if (render.engine == 1) {
+		// RESAMPLE is the stretch reader. Pitch and V/Oct only change the
+		// grain spacing. The playhead is the Speed clock, the same position
+		// the display already used, and the next grain is placed on it.
 		double timePos = voice.analysis;
 		renderStretch(voice, store, buffer, origin, length, render, dryL, dryR);
 		if (!render.holdPhase) {
