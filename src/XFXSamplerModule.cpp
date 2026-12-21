@@ -3215,9 +3215,7 @@ struct XFXSamplerModule : Module {
 			// Tape follows phase. Resample follows its time cursor. Granular
 			// follows the scan, which is what the display reads back.
 			double oldPhase = voices[c].phase;
-			if (engine == 1)
-				oldPhase = voices[c].analysis;
-			else if (engine == 2)
+			if (engine == 2)
 				oldPhase = voices[c].grainScanPos;
 			oldPhase = norm(oldPhase, oldWin);
 			double abs = (double)oldOrigin + oldPhase;
@@ -4622,14 +4620,24 @@ struct XFXSamplerModule : Module {
 			jobL[c] = 0.f;
 			jobR[c] = 0.f;
 		}
-		float grainSizeNow = params[GRAIN_SIZE].getValue();
-		float grainDensityNow = params[GRAIN_DENSITY].getValue();
-		float grainPositionNow = grainStartNow();
-		float grainSprayNow = params[GRAIN_SPRAY].getValue();
-		float grainScanNow = params[GRAIN_SCAN].getValue() + cvOffset(GRAIN_SCAN, 4.f);
-		float grainShapeNow = params[GRAIN_SHAPE].getValue();
-		float grainDetuneNow = params[GRAIN_DETUNE].getValue();
-		float grainSpreadNow = params[GRAIN_SPREAD].getValue();
+		float grainSizeNow = 0.f;
+		float grainDensityNow = 0.f;
+		float grainPositionNow = 0.f;
+		float grainSprayNow = 0.f;
+		float grainScanNow = 1.f;
+		float grainShapeNow = 0.f;
+		float grainDetuneNow = 0.f;
+		float grainSpreadNow = 0.f;
+		if (engine == 2) {
+			grainSizeNow = params[GRAIN_SIZE].getValue();
+			grainDensityNow = params[GRAIN_DENSITY].getValue();
+			grainPositionNow = grainStartNow();
+			grainSprayNow = params[GRAIN_SPRAY].getValue();
+			grainScanNow = params[GRAIN_SCAN].getValue() + cvOffset(GRAIN_SCAN, 4.f);
+			grainShapeNow = params[GRAIN_SHAPE].getValue();
+			grainDetuneNow = params[GRAIN_DETUNE].getValue();
+			grainSpreadNow = params[GRAIN_SPREAD].getValue();
+		}
 		for (int c = 0; c < voiceLimit; c++) {
 			if (c < numChannels)
 				voices[c].srcCh = c;
@@ -4830,8 +4838,8 @@ struct XFXSamplerModule : Module {
 					render.pitchRatio = pitched;
 				}
 				else if (keepPitch) {
-					// OFF and GRANULAR keep-pitch use the RESAMPLE reader.
-					render.engine = 1;
+					// OFF and GRANULAR keep-pitch use the stretch reader.
+					render.engine = 3;
 					render.timeRate = usedSpeed * fitTime;
 					render.pitchRatio = musical;
 				}
@@ -5045,7 +5053,7 @@ struct XFXSamplerModule : Module {
 				// or GRANULAR, so the param is not the reader. RESAMPLE's rate
 				// is Speed, or Speed times the clock fit, and never Pitch.
 				int readEngine = jobRender[c].engine;
-				float step = readEngine == 1 ? jobTime[c] : (readEngine == 0 ? std::fabs(usedRate) : std::fabs(usedSpeed));
+				float step = readEngine == 3 ? jobTime[c] : (readEngine == 0 || readEngine == 1 ? std::fabs(usedRate) : std::fabs(usedSpeed));
 				if (readEngine == 2) {
 					// One pass at the scan rate. Pitch is not part of the count,
 					// so +24 does not play the region four times.
@@ -5207,6 +5215,11 @@ struct XFXSamplerModule : Module {
 				float norm = -1.f;
 				int headOrigin = (sliceKeyMode() && voiceWin[c] >= 2) ? voiceOrigin[c] : origin;
 				int headWin = (sliceKeyMode() && voiceWin[c] >= 2) ? voiceWin[c] : win;
+				if (c >= voiceLimit) {
+					if (playheadCh[c].load(std::memory_order_relaxed) >= 0.f)
+						playheadCh[c].store(-1.f, std::memory_order_relaxed);
+					continue;
+				}
 				if (c < voiceLimit && voices[c].readValid && headWin >= 2) {
 					double pos = voices[c].readPos;
 					double span = (double)headWin;
