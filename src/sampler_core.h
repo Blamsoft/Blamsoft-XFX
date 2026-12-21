@@ -4010,6 +4010,17 @@ struct XFXSampleCore : Module {
 			playSign = -playSign;
 		if (direction == 2)
 			playSign *= pongSign;
+		// Negative Speed is reverse even when the Reverse latch is off.
+		// EOC, the loop clock, and SWAP all follow this signed rate.
+		float speed = params[PLAY_SPEED].getValue() + cvOffset(PLAY_SPEED, 4.f);
+		if (std::fabs(speed - 1.f) < 0.02f)
+			speed = 1.f;
+		speed *= (float)playSign;
+		if (speed > 8.f)
+			speed = 8.f;
+		if (speed < -8.f)
+			speed = -8.f;
+		int motionSign = speed < 0.f ? -1 : 1;
 		// Tempo fit is the choice of patching SYNC. It follows Loop and Loop
 		// gated, including the PLAY transport. One-shot notes keep their pitch.
 		bool fitLoop = playMode == kModeLoop || playMode == kModeLoopGate;
@@ -4059,8 +4070,10 @@ struct XFXSampleCore : Module {
 		int loopSpan = len;
 		if (fitActive && win >= 2)
 			loopSpan = win;
+		if (playStarted && motionSign < 0 && win >= 2)
+			loopClock = (double)win;
 		if (playMode == kModeLoop && play && len >= 2 && !mult) {
-			double clockStep = (double)playSign;
+			double clockStep = (double)motionSign;
 			if (fitActive)
 				clockStep *= fitMul;
 			loopClock += clockStep;
@@ -4090,9 +4103,20 @@ struct XFXSampleCore : Module {
 				}
 			}
 		}
-		if (playSign != transportSign) {
+		// Ping-pong flips playSign on the bounce. The reader on that same
+		// sample follows the new direction, matching the previous transport.
+		speed = params[PLAY_SPEED].getValue() + cvOffset(PLAY_SPEED, 4.f);
+		if (std::fabs(speed - 1.f) < 0.02f)
+			speed = 1.f;
+		speed *= (float)playSign;
+		if (speed > 8.f)
+			speed = 8.f;
+		if (speed < -8.f)
+			speed = -8.f;
+		motionSign = speed < 0.f ? -1 : 1;
+		if (motionSign != transportSign) {
 			// A grain or stretch frame built on the old leg would keep playing that way.
-			transportSign = playSign;
+			transportSign = motionSign;
 			for (int c = 0; c < kSamplerVoices; c++) {
 				voices[c].stretchHasPrev = 0;
 				voices[c].stretchAge = 0;
@@ -4102,13 +4126,6 @@ struct XFXSampleCore : Module {
 					voices[c].grainAge[g] = voices[c].grainLen[g];
 			}
 		}
-		// A sliced loop wraps inside the slice. The full-buffer clock is not
-		// the cycle the listener hears, so EOC waits for the slice wrap.
-		bool sliceCycle = playMode == kModeLoop && play && win >= 2 && win < len;
-		if (sliceKeyMode() && voiceWin[0] >= 2 && voiceWin[0] < len)
-			sliceCycle = playMode == kModeLoop && play;
-		if (wrapped && !sliceCycle)
-			trigLeft = (int)(0.005f * args.sampleRate);
 		if (trigLeft < 0)
 			trigLeft = 0;
 
@@ -4179,14 +4196,6 @@ struct XFXSampleCore : Module {
 			swapPrevValid = 0;
 			len = store.length(store.active);
 		}
-		float speed = params[PLAY_SPEED].getValue() + cvOffset(PLAY_SPEED, 4.f);
-		if (std::fabs(speed - 1.f) < 0.02f)
-			speed = 1.f;
-		speed *= (float)playSign;
-		if (speed > 8.f)
-			speed = 8.f;
-		if (speed < -8.f)
-			speed = -8.f;
 		float pitchKnob = params[PLAY_PITCH].getValue() + cvOffset(PLAY_PITCH, 48.f);
 
 		float velCable[kSamplerVoices];
@@ -4237,7 +4246,7 @@ struct XFXSampleCore : Module {
 		// timeline. Fit off keeps the absolute sample, so a moving Start or
 		// Length does not drag the sound. A slice change is a real jump.
 		if (windowMoved && !sliceJumped && !fitActive && !armSeek && win >= 2) {
-			bool reverse = playSign < 0;
+			bool reverse = motionSign < 0;
 			bool looping = playMode == kModeLoop || playMode == kModeLoopGate;
 			int oldOrigin = lastWinOrigin;
 			double oldAbs[kSamplerVoices];
@@ -4833,7 +4842,7 @@ struct XFXSampleCore : Module {
 					voices[c].tailL = voices[c].lastL;
 					voices[c].tailR = voices[c].lastR;
 				}
-				samplerVoiceSeek(voices[c], voiceWinNow, playSign < 0, (c / 2) * 128);
+				samplerVoiceSeek(voices[c], voiceWinNow, motionSign < 0, (c / 2) * 128);
 			}
 			// The clock phase keeps counting while the voice is idle. A gate
 			// rise or PLAY starts at Start. The fit rate, not that phase,
@@ -5233,9 +5242,9 @@ struct XFXSampleCore : Module {
 					pos += span;
 				// Forward playback only jumps backward when the region wraps.
 				// Reverse only jumps forward. A seek clears the previous sample.
-				if (playSign > 0 && swapPrevPos - pos > 1.0)
+				if (motionSign > 0 && swapPrevPos - pos > 1.0)
 					heardWrap = 1;
-				if (playSign < 0 && pos - swapPrevPos > 1.0)
+				if (motionSign < 0 && pos - swapPrevPos > 1.0)
 					heardWrap = 1;
 			}
 			if (voices[0].readValid && wrapWin >= 2) {
@@ -5251,7 +5260,7 @@ struct XFXSampleCore : Module {
 			else {
 				swapPrevValid = 0;
 			}
-			if (sliceCycle && heardWrap)
+			if (playMode == kModeLoop && play && heardWrap)
 				trigLeft = (int)(0.005f * args.sampleRate);
 		}
 		armSeek = 0;

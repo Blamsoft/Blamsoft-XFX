@@ -1305,6 +1305,165 @@ int samplerCheckAll(const char* pluginDir) {
 		splitFail(jump < 0.8f, "slice CV change mid-slice crossfades");
 		delete slice;
 	}
+	{
+		Module::ProcessArgs pargs;
+		pargs.sampleRate = 48000.f;
+		pargs.sampleTime = 1.f / 48000.f;
+		const char* eng[] = {"OFF", "RESAMPLE", "GRANULAR"};
+		const int modeId[] = {0, 1, 2, 3};
+		const char* modeName[] = {"one-shot", "one-shot gated", "loop", "loop gated"};
+		for (int mi = 0; mi < 4; mi++) {
+			for (int engine = 0; engine < 3; engine++) {
+				for (int viaCv = 0; viaCv < 2; viaCv++) {
+					XFXSampleCore* m = new XFXSampleCore;
+					m->params[XFXSampleCore::PLAY_MODE].setValue((float)modeId[mi]);
+					m->params[XFXSampleCore::PLAY_ENGINE].setValue((float)engine);
+					m->params[XFXSampleCore::PLAY_SLICES].setValue(1.f);
+					m->params[XFXSampleCore::LOOP_MIX].setValue(1.f);
+					m->params[XFXSampleCore::SAMPLE_ATTACK].setValue(0.f);
+					m->params[XFXSampleCore::SAMPLE_RELEASE].setValue(0.f);
+					m->params[XFXSampleCore::FN_PLAY].setValue(1.f);
+					m->outputs[XFXSampleCore::OUT_L_OUTPUT].channels = 1;
+					m->outputs[XFXSampleCore::TRIG_OUTPUT].channels = 1;
+					m->inputs[XFXSampleCore::GATE_INPUT].channels = 1;
+					m->inputs[XFXSampleCore::GATE_INPUT].setVoltage(10.f, 0);
+					const int n = 2000;
+					m->store.setLength(0, n);
+					for (int i = 0; i < n; i++)
+						m->store.write(0, i, 0.4f, 0.4f);
+					if (viaCv) {
+						m->inputs[XFXSampleCore::CV1_INPUT].channels = 1;
+						m->cvAssign[0] = XFXSampleCore::PLAY_SPEED;
+						m->params[XFXSampleCore::CV_ATTEN1].setValue(-1.f);
+						m->params[XFXSampleCore::PLAY_SPEED].setValue(0.f);
+						m->inputs[XFXSampleCore::CV1_INPUT].setVoltage(4.f, 0);
+					}
+					else
+						m->params[XFXSampleCore::PLAY_SPEED].setValue(-1.f);
+					int pulses = 0;
+					int prev = 0;
+					int first = -1;
+					float headAt = -1.f;
+					for (int i = 0; i < n * 3; i++) {
+						m->process(pargs);
+						int hi = m->outputs[XFXSampleCore::TRIG_OUTPUT].getVoltage(0) > 1.f;
+						if (hi && !prev) {
+							pulses++;
+							if (first < 0) {
+								first = i;
+								headAt = m->playheadNorm.load(std::memory_order_acquire);
+							}
+						}
+						prev = hi;
+					}
+					char msg[160];
+					std::snprintf(msg, sizeof msg, "%s %s reverse %s fires EOC", modeName[mi], eng[engine], viaCv ? "speed CV" : "speed knob");
+					int want = modeId[mi] >= 2 ? 2 : 1;
+					splitFail(pulses >= want && first > n / 2, msg);
+					if (modeId[mi] >= 2) {
+						std::snprintf(msg, sizeof msg, "%s %s reverse EOC lands at the start of the window", modeName[mi], eng[engine]);
+						splitFail(headAt >= 0.f && (headAt < 0.08f || headAt > 0.92f), msg);
+					}
+					delete m;
+				}
+			}
+		}
+		for (int engine = 0; engine < 3; engine++) {
+			XFXSampleCore* sw = new XFXSampleCore;
+			sw->params[XFXSampleCore::PLAY_MODE].setValue(2.f);
+			sw->params[XFXSampleCore::PLAY_ENGINE].setValue((float)engine);
+			sw->params[XFXSampleCore::PLAY_SLICES].setValue(1.f);
+			sw->params[XFXSampleCore::PLAY_SPEED].setValue(-1.f);
+			sw->params[XFXSampleCore::LOOP_MIX].setValue(1.f);
+			sw->params[XFXSampleCore::FN_PLAY].setValue(1.f);
+			sw->outputs[XFXSampleCore::OUT_L_OUTPUT].channels = 1;
+			sw->outputs[XFXSampleCore::TRIG_OUTPUT].channels = 1;
+			sw->inputs[XFXSampleCore::CV1_INPUT].channels = 1;
+			sw->cvAssign[0] = XFXSampleCore::FN_SWAP;
+			const int n = 1500;
+			sw->store.setLength(0, n);
+			sw->store.setLength(1, n);
+			for (int i = 0; i < n; i++) {
+				sw->store.write(0, i, 0.4f, 0.4f);
+				sw->store.write(1, i, -0.4f, -0.4f);
+			}
+			float eoc = 0.f;
+			int swapped = 0;
+			float maxStep = 0.f;
+			float prevY = 0.f;
+			for (int i = 0; i < n * 4; i++) {
+				sw->inputs[XFXSampleCore::CV1_INPUT].setVoltage(eoc, 0);
+				sw->process(pargs);
+				eoc = sw->outputs[XFXSampleCore::TRIG_OUTPUT].getVoltage(0);
+				float y = sw->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage(0);
+				if (i > 10)
+					maxStep = std::max(maxStep, std::fabs(y - prevY));
+				prevY = y;
+				if (y < -0.5f)
+					swapped = 1;
+			}
+			char msg[120];
+			std::snprintf(msg, sizeof msg, "%s reverse EOC into SWAP changes slot", eng[engine]);
+			splitFail(swapped, msg);
+			std::snprintf(msg, sizeof msg, "%s reverse swap stays free of a hard click", eng[engine]);
+			splitFail(maxStep < 1.5f, msg);
+			delete sw;
+		}
+		XFXSampleCore* poly = new XFXSampleCore;
+		poly->params[XFXSampleCore::PLAY_MODE].setValue(1.f);
+		poly->params[XFXSampleCore::PLAY_SLICES].setValue(1.f);
+		poly->params[XFXSampleCore::PLAY_SPEED].setValue(-1.f);
+		poly->params[XFXSampleCore::LOOP_MIX].setValue(1.f);
+		poly->params[XFXSampleCore::FN_PLAY].setValue(1.f);
+		poly->inputs[XFXSampleCore::GATE_INPUT].channels = 2;
+		poly->outputs[XFXSampleCore::TRIG_OUTPUT].channels = 1;
+		poly->store.setLength(0, 1200);
+		for (int i = 0; i < 1200; i++)
+			poly->store.write(0, i, 0.3f, 0.3f);
+		poly->inputs[XFXSampleCore::GATE_INPUT].setVoltage(10.f, 0);
+		poly->inputs[XFXSampleCore::GATE_INPUT].setVoltage(10.f, 1);
+		int badCh = 0;
+		int eocCh = 0;
+		for (int i = 0; i < 2000; i++) {
+			poly->process(pargs);
+			if (poly->outputs[XFXSampleCore::TRIG_OUTPUT].getChannels() != 2)
+				badCh++;
+			if (poly->outputs[XFXSampleCore::TRIG_OUTPUT].getVoltage(0) > 1.f || poly->outputs[XFXSampleCore::TRIG_OUTPUT].getVoltage(1) > 1.f)
+				eocCh++;
+		}
+		splitFail(badCh == 0, "reverse poly EOC stays at the input channel count");
+		splitFail(eocCh > 0, "reverse poly EOC fires");
+		delete poly;
+
+		XFXLooperModule* loop = new XFXLooperModule;
+		loop->params[XFXSampleCore::PLAY_SPEED].setValue(-1.f);
+		loop->params[XFXSampleCore::LOOP_MIX].setValue(1.f);
+		loop->params[XFXSampleCore::FN_PLAY].setValue(1.f);
+		loop->outputs[XFXSampleCore::OUT_L_OUTPUT].channels = 1;
+		loop->outputs[XFXSampleCore::TRIG_OUTPUT].channels = 1;
+		loop->store.setLength(0, 2000);
+		for (int i = 0; i < 2000; i++)
+			loop->store.write(0, i, 0.4f, 0.4f);
+		int pulses = 0;
+		int prev = 0;
+		int first = -1;
+		float headAt = -1.f;
+		for (int i = 0; i < 6000; i++) {
+			loop->process(pargs);
+			int hi = loop->outputs[XFXSampleCore::TRIG_OUTPUT].getVoltage(0) > 1.f;
+			if (hi && !prev) {
+				pulses++;
+				if (first < 0) {
+					first = i;
+					headAt = loop->playheadNorm.load(std::memory_order_acquire);
+				}
+			}
+			prev = hi;
+		}
+		splitFail(pulses >= 2 && first > 1000, "looper reverse speed fires EOC");
+		splitFail(headAt >= 0.f && (headAt < 0.08f || headAt > 0.92f), "looper reverse EOC lands at the start of the window");
+		delete loop;
+	}
 
 	if (!gSplitFails)
 		std::printf("sampler, looper, and granular checks ok\n");

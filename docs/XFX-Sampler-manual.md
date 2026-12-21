@@ -1,6 +1,6 @@
 # XFX Sampler, XFX Looper, and XFX Granular
 
-This manual describes version 2.0.7-beta4. The former all-in-one sampler is three 24 HP modules in the Blamsoft XFX plugin:
+This manual describes version 2.0.7-beta5. The former all-in-one sampler is three 24 HP modules in the Blamsoft XFX plugin:
 
 - XFX Sampler, slug `Sampler`
 - XFX Looper, slug `Looper`
@@ -44,7 +44,7 @@ Direction is on the right-click menu. The active choice shows a checkmark.
 - Reverse plays from the end toward the start.
 - Ping-pong reverses at each end of the region. Leaving ping-pong forgets the reverse leg, and the next ping-pong starts forward.
 
-REV on the LCD strip flips the current direction. Reverse and Direction reverse together play forward again.
+REV on the LCD strip flips the current direction. Reverse and Direction reverse together play forward again. Negative Speed plays reverse even when Reverse is off, and playback starts at the end of the window.
 
 ### Polyphony
 
@@ -91,7 +91,7 @@ REC captures into the active buffer. LOAD opens a WAV into the slot that is play
 
 EOC sends a 10 V pulse, 5 ms long.
 
-In Loop, EOC fires when the played region wraps. If slices are in use, that wrap is the end of the slice being played, not the end of the whole buffer. This holds for Equal slices, Transient slices, custom or dragged slices, and V/Oct Slice mode.
+In Loop, EOC fires when the played region wraps. Reverse playback wraps at the start of the window, and EOC fires there. If slices are in use, that wrap is the end of the slice being played, not the end of the whole buffer. This holds for Equal slices, Transient slices, custom or dragged slices, and V/Oct Slice mode. A queued A/B swap follows the same wrap.
 
 In One-shot and Gated, EOC fires when a voice reaches the end of its region or slice. The EOC channel count matches the input channel count: 1 for a mono V/OCT and GATE, and N for an N-channel polyphonic input. A release tail parked in a spare voice still fires EOC on the input channel that started that note. Two endings from the same input channel combine on that channel. EOC does not jump to a spare voice channel because a release tail used that slot.
 
@@ -117,7 +117,7 @@ SYNC follows a clock on CLK. With CLK patched, the loop locks to that clock. Dyn
 
 Direction is on the right-click menu, and the active choice shows a checkmark. REV flips the current direction.
 
-EOC fires when the loop wraps.
+EOC fires when the loop wraps. Reverse playback wraps at the start of the loop, and a queued A/B swap follows that wrap.
 
 ## XFX Granular
 
