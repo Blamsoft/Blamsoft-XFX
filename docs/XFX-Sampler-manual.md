@@ -1,6 +1,6 @@
 # XFX Sampler, XFX Looper, and XFX Granular
 
-This manual describes version 2.0.7-beta5. The former all-in-one sampler is three 24 HP modules in the Blamsoft XFX plugin:
+This manual describes version 2.0.7-beta6. The former all-in-one sampler is three 24 HP modules in the Blamsoft XFX plugin:
 
 - XFX Sampler, slug `Sampler`
 - XFX Looper, slug `Looper`
@@ -107,7 +107,7 @@ The upper jacks are REC, PLAY, DUB, SWAP, REV, 2X, /2, and CLEAR. The lower jack
 
 The display stacks the A and B waveforms and shows which slot is active, standing by, or recording.
 
-REC/DUB records a new take, then overdubs the loop that is playing. Overdub mixes the input with the existing audio. FEEDBACK is how much of the existing loop is kept. Turning overdub off leaves playback where it is. The playhead does not jump back to the start.
+REC/DUB records a new take, then overdubs the loop that is playing. Overdub mixes the input with the existing audio. FEEDBACK is how much of the existing loop is kept. Turning overdub off leaves playback where it is. The playhead does not jump back to the start. Finishing an insert flattens that same take, and the playhead stays where it is.
 
 A/B SWAP arms a switch to the other slot when the sounding loop wraps. Pressing it again cancels the wait. Quantized auto-swap on record end is on the right-click menu.
 

@@ -212,6 +212,7 @@ struct XFXSampleCore : Module {
 	int lastEngine;
 	int lastPlayMode;
 	unsigned heardGen;
+	unsigned heardFlatten;
 	int armSeek;
 	std::atomic<int> statusCode;
 	std::string patchDir;
@@ -893,6 +894,7 @@ struct XFXSampleCore : Module {
 		lastEngine = -1;
 		lastPlayMode = -1;
 		heardGen = 0;
+		heardFlatten = 0;
 		armSeek = 0;
 		statusCode.store(0);
 		for (int i = 0; i < kCvCount; i++)
@@ -4310,12 +4312,16 @@ struct XFXSampleCore : Module {
 			lastPlayMode = playMode;
 		}
 		unsigned genNow = store.gen[store.active].load();
+		unsigned flatNow = store.flattenSerial[store.active].load();
+		bool flattenEdit = flatNow != heardFlatten;
+		heardFlatten = flatNow;
 		if (genNow != heardGen) {
 			heardGen = genNow;
 			// Overdub, multiply, and punch-in write the buffer they are playing.
 			// That bumps the edit counter. It is not a new take, so the playhead
-			// stays where it is. A load or a clear still restarts.
-			bool selfEdit = odubLive || odubHold || multOn || (wantRec && !recAway) || bufferEdit || ins;
+			// stays where it is. Flattening a finished insert is the same take.
+			// A load or a clear still restarts.
+			bool selfEdit = odubLive || odubHold || multOn || (wantRec && !recAway) || bufferEdit || ins || flattenEdit;
 			if (!selfEdit)
 				armSeek = 1;
 		}

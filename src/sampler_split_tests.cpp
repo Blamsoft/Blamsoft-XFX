@@ -1464,6 +1464,55 @@ int samplerCheckAll(const char* pluginDir) {
 		splitFail(headAt >= 0.f && (headAt < 0.08f || headAt > 0.92f), "looper reverse EOC lands at the start of the window");
 		delete loop;
 	}
+	{
+		Module::ProcessArgs pargs;
+		pargs.sampleRate = 48000.f;
+		pargs.sampleTime = 1.f / 48000.f;
+		const char* modeName[] = {"one-shot", "one-shot gated", "loop", "loop gated"};
+		const char* engName[] = {"OFF", "RESAMPLE", "GRANULAR"};
+		for (int mode = 0; mode < 4; mode++) {
+			for (int eng = 0; eng < 3; eng++) {
+				XFXSampleCore* m = new XFXSampleCore;
+				m->params[XFXSampleCore::PLAY_MODE].setValue((float)mode);
+				m->params[XFXSampleCore::PLAY_ENGINE].setValue((float)eng);
+				m->params[XFXSampleCore::PLAY_SLICES].setValue(1.f);
+				m->params[XFXSampleCore::LOOP_MIX].setValue(1.f);
+				m->params[XFXSampleCore::SAMPLE_ATTACK].setValue(0.f);
+				m->params[XFXSampleCore::SAMPLE_RELEASE].setValue(0.f);
+				m->params[XFXSampleCore::FN_PLAY].setValue(1.f);
+				m->outputs[XFXSampleCore::OUT_L_OUTPUT].channels = 1;
+				m->inputs[XFXSampleCore::GATE_INPUT].channels = 1;
+				m->inputs[XFXSampleCore::GATE_INPUT].setVoltage(10.f, 0);
+				m->inputs[XFXSampleCore::IN_L_INPUT].channels = 1;
+				m->store.setLength(0, 4800);
+				for (int i = 0; i < 4800; i++)
+					m->store.write(0, i, 0.25f, 0.25f);
+				for (int i = 0; i < 600; i++)
+					m->process(pargs);
+				m->params[XFXSampleCore::FN_INS].setValue(1.f);
+				m->inputs[XFXSampleCore::IN_L_INPUT].setVoltage(1.f, 0);
+				for (int i = 0; i < 300; i++)
+					m->process(pargs);
+				double before = m->voices[0].readPos;
+				m->params[XFXSampleCore::FN_INS].setValue(0.f);
+				int snapped = 0;
+				double prev = before;
+				for (int i = 0; i < 24000; i++) {
+					m->process(pargs);
+					double now = m->voices[0].readPos;
+					// A loop wrap moves backward by most of the window. A seek
+					// to Start moves backward from the middle of the window.
+					if (now + 40.0 < prev && prev < 2000.0)
+						snapped = 1;
+					prev = now;
+				}
+				char msg[140];
+				std::snprintf(msg, sizeof msg, "%s %s keeps the playhead after insert turns off", modeName[mode], engName[eng]);
+				splitFail(!snapped && m->store.length(0) > 4800, msg);
+				delete m;
+			}
+		}
+	}
 
 	if (!gSplitFails)
 		std::printf("sampler, looper, and granular checks ok\n");
