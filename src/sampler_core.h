@@ -3125,7 +3125,9 @@ struct XFXSampleCore : Module {
 			// Tape follows phase. Resample follows its time cursor. Granular
 			// follows the scan, which is what the display reads back.
 			double oldPhase = voices[c].phase;
-			if (engine == 2)
+			if (engine == 1)
+				oldPhase = voices[c].analysis;
+			else if (engine == 2)
 				oldPhase = voices[c].grainScanPos;
 			oldPhase = norm(oldPhase, oldWin);
 			double abs = (double)oldOrigin + oldPhase;
@@ -4696,8 +4698,8 @@ struct XFXSampleCore : Module {
 					render.pitchRatio = pitched;
 				}
 				else if (keepPitch) {
-					// OFF and GRANULAR keep-pitch use the stretch reader.
-					render.engine = 3;
+					// OFF and GRANULAR keep-pitch use the RESAMPLE reader.
+					render.engine = 1;
 					render.timeRate = usedSpeed * fitTime;
 					render.pitchRatio = musical;
 				}
@@ -4920,7 +4922,7 @@ struct XFXSampleCore : Module {
 				// or GRANULAR, so the param is not the reader. RESAMPLE's rate
 				// is Speed, or Speed times the clock fit, and never Pitch.
 				int readEngine = jobRender[c].engine;
-				float step = readEngine == 3 ? jobTime[c] : (readEngine == 0 || readEngine == 1 ? std::fabs(usedRate) : std::fabs(usedSpeed));
+				float step = readEngine == 1 ? jobTime[c] : (readEngine == 0 ? std::fabs(usedRate) : std::fabs(usedSpeed));
 				if (readEngine == 2) {
 					// One pass at the scan rate. Pitch is not part of the count,
 					// so +24 does not play the region four times.
