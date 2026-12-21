@@ -371,6 +371,22 @@ static void readLoop(SamplerVoice& voice, SamplerStore& store, int buffer, int o
 			readWrapped(store, buffer, origin, length, p, interp, l, r);
 			return;
 		}
+		// Reverse reaches the cycle end at the start of the window. Ease the
+		// read onto the same slip the forward wrap uses, so the join matches.
+		if (mode == 3 && !forward && local < (double)n) {
+			double denom = (double)n;
+			if (denom < 1.0)
+				denom = 1.0;
+			double u = ((double)n - local) / denom;
+			if (u < 0.0)
+				u = 0.0;
+			if (u > 1.0)
+				u = 1.0;
+			double s = u * u * (3.0 - 2.0 * u);
+			double p = (double)n - (double)n * u + (double)voice.loopSlip * s;
+			readWrapped(store, buffer, origin, length, p, interp, l, r);
+			return;
+		}
 	}
 	readWrapped(store, buffer, origin, length, local, interp, l, r);
 }
