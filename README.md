@@ -14,7 +14,7 @@ Poly cables on IN L, IN R, SIDE, and the CV inputs are summed to one channel; th
 
 ## XFX Sampler
 
-XFX Sampler is the second module in Blamsoft XFX. The module slug is `Sampler` and the display name stays XFX Sampler. This branch is version 2.0.7-beta7. It is a 24 HP sampler. PLAY, LOOP, and GRAIN are tabs on one module. They show different knobs. They are not separate modes.
+XFX Sampler is the second module in Blamsoft XFX. The module slug is `Sampler` and the display name stays XFX Sampler. This branch is version 2.0.7. It is a 24 HP sampler. PLAY, LOOP, and GRAIN are tabs on one module. They show different knobs. They are not separate modes.
 
 MODE is One-shot, One-shot gated, Loop, and Loop gated. A new module opens in One-shot. One-shot, One-shot gated, and Loop gated play one voice per input channel, up to 16, pitched from ROOT. The channel count is the widest of V/OCT, GATE, and VEL. VEL is a dedicated velocity jack. ATTACK, RELEASE, and the VEL trim shape the note. LISTEN, in the audio row between IN II and SYNC, passes the input through to the output in every play mode.
 

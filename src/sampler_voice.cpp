@@ -853,8 +853,10 @@ static void alignScoreRows(SamplerVoice& voice, const float* tgtL, const float* 
 		// rescoring around the winner still uses the whole template.
 		if (stride > 1 && (k & 3) != 0)
 			continue;
-		float tl = 0.5f * (tgtL[k] + tgtR[k]);
-		float tr = tl;
+		// Same stereo correlation and energy as the scalar search. A mono
+		// mix can pick a different offset when the two channels disagree.
+		float tl = tgtL[k];
+		float tr = tgtR[k];
 		int origin = voice.alignBase[k] - win0 - radius;
 		if (voice.alignLinear) {
 			float frac = voice.alignW2[k];
@@ -866,9 +868,8 @@ static void alignScoreRows(SamplerVoice& voice, const float* tgtL, const float* 
 				float r1 = R[i + 1];
 				float sl = l0 + (l1 - l0) * frac;
 				float sr = r0 + (r1 - r0) * frac;
-				float sm = 0.5f * (sl + sr);
-				voice.alignCorr[n] += (double)sm * tl;
-				voice.alignEner[n] += (double)sm * sm;
+				voice.alignCorr[n] += (double)sl * tl + (double)sr * tr;
+				voice.alignEner[n] += (double)sl * sl + (double)sr * sr;
 			}
 		}
 		else {
@@ -880,9 +881,8 @@ static void alignScoreRows(SamplerVoice& voice, const float* tgtL, const float* 
 				int i = origin + n;
 				float sl = h0 * L[i - 1] + h1 * L[i] + h2 * L[i + 1] + h3 * L[i + 2];
 				float sr = h0 * R[i - 1] + h1 * R[i] + h2 * R[i + 1] + h3 * R[i + 2];
-				float sm = 0.5f * (sl + sr);
-				voice.alignCorr[n] += (double)sm * tl;
-				voice.alignEner[n] += (double)sm * sm;
+				voice.alignCorr[n] += (double)sl * tl + (double)sr * tr;
+				voice.alignEner[n] += (double)sl * sl + (double)sr * sr;
 			}
 		}
 	}

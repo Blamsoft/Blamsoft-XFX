@@ -1,6 +1,6 @@
 # XFX Chain User Manual
 
-XFX Chain is a 21 HP multi-effect in the Blamsoft XFX plugin for VCV Rack 2. This manual describes version 2.0.7-beta7. The module slug is Chain.
+XFX Chain is a 21 HP multi-effect in the Blamsoft XFX plugin for VCV Rack 2. This manual describes version 2.0.7. The module slug is Chain.
 
 A downloadable copy of this manual is [XFX-Chain-manual.pdf](XFX-Chain-manual.pdf).
 
