@@ -6,6 +6,8 @@ Product page: https://blamsoft.com/vcv-rack/xfx-chain/
 
 Manual: https://blamsoft.com/vcv-rack/xfx-chain/manual/
 
+Product manual: [docs/XFX-Chain-manual.md](docs/XFX-Chain-manual.md). PDF: [docs/XFX-Chain-manual.pdf](docs/XFX-Chain-manual.pdf).
+
 The effect code is Blamsoft's own, brought over from Expanse (compressor, EQ, phaser, distortion, delay, reverb), VK-2 (chorus) and Zero (delay width). It is adapted to Rack's sample rate and to ±5 V audio.
 
 Poly cables on IN L, IN R, SIDE, and the CV inputs are summed to one channel; the module is not polyphonic.
@@ -29,6 +31,8 @@ V/OCT uses `60 + 12 * volts` in Pitch mode, so 0 V is unity pitch. The right-cli
 RESAMPLE is the time-stretch reader: Pitch and V/Oct change pitch only, and Speed and tempo-fit change timing only. The playhead stays on that Speed clock.
 
 Product manual: [docs/XFX-Sampler-manual.md](docs/XFX-Sampler-manual.md). PDF: [docs/XFX-Sampler-manual.pdf](docs/XFX-Sampler-manual.pdf).
+
+XFX Chain manual: [docs/XFX-Chain-manual.md](docs/XFX-Chain-manual.md). PDF: [docs/XFX-Chain-manual.pdf](docs/XFX-Chain-manual.pdf).
 
 Headless checks, including the Chain checks:
 
