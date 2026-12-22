@@ -1,6 +1,6 @@
 # XFX Sampler, XFX Looper, and XFX Granular
 
-This manual describes version 2.0.7-beta7. The former all-in-one sampler is three 24 HP modules in the Blamsoft XFX plugin for VCV Rack 2:
+This manual describes version 2.0.7. The former all-in-one sampler is three 24 HP modules in the Blamsoft XFX plugin for VCV Rack 2:
 
 - XFX Sampler, slug `Sampler`
 - XFX Looper, slug `Looper`

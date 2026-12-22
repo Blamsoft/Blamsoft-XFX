@@ -614,10 +614,6 @@ static void alignScalar(SamplerStore& store, int buffer, int origin, int length,
 	best = -1e300;
 	bestD = 0.0;
 	int stride = radius > 512 ? 4 : 1;
-	// The row search scores a mono template. The fallback search, used when
-	// the radius does not fit the row buffers, still scores both channels.
-	int mono = alignRowsFit(radius, hop);
-	double eTgt = targetEnergy(tgtL, tgtR, hop);
 	for (int pass = 0; pass < 2; pass++) {
 		int d0 = pass == 0 ? -radius : (int)bestD - stride;
 		int d1 = pass == 0 ? radius : (int)bestD + stride;
@@ -629,38 +625,7 @@ static void alignScalar(SamplerStore& store, int buffer, int origin, int length,
 		for (int d = d0; d <= d1; d += stepD) {
 			double corr = 0.0;
 			double eCand = 0.0;
-			double at = nominal + (double)d;
-			for (int k = 0; k < hop; k++) {
-				if (mono && stride > 1 && (k & 3) != 0)
-					continue;
-				float sl, sr;
-				readWrapped(store, buffer, origin, length, at + (double)k * step, interp, sl, sr);
-				if (mono) {
-					float tl = 0.5f * (tgtL[k] + tgtR[k]);
-					float sm = 0.5f * (sl + sr);
-					corr += (double)sm * tl;
-					eCand += (double)sm * sm;
-				}
-				else {
-					float tl = tgtL[k];
-					float tr = tgtR[k];
-					corr += (double)sl * tl + (double)sr * tr;
-					eCand += (double)sl * sl + (double)sr * sr;
-				}
-			}
-			double ncc = corr / sqrt(eCand * eTgt + 1e-20);
-			considerAlign(ncc, d, best, bestD);
-		}
-		if (mono)
-			break;
-	}
-	if (mono && stride > 1) {
-		int center = (int)bestD;
-		for (int d = center - stride; d <= center + stride; d++) {
-			if (d < -radius || d > radius)
-				continue;
-			double corr = 0.0;
-			double eCand = 0.0;
+			double eTgt = 0.0;
 			double at = nominal + (double)d;
 			for (int k = 0; k < hop; k++) {
 				float sl, sr;
@@ -669,6 +634,7 @@ static void alignScalar(SamplerStore& store, int buffer, int origin, int length,
 				float tr = tgtR[k];
 				corr += (double)sl * tl + (double)sr * tr;
 				eCand += (double)sl * sl + (double)sr * sr;
+				eTgt += (double)tl * tl + (double)tr * tr;
 			}
 			double ncc = corr / sqrt(eCand * eTgt + 1e-20);
 			considerAlign(ncc, d, best, bestD);
@@ -889,8 +855,10 @@ static void alignScoreRows(SamplerVoice& voice, const float* tgtL, const float* 
 		// rescoring around the winner still uses the whole template.
 		if (stride > 1 && (k & 3) != 0)
 			continue;
-		float tl = 0.5f * (tgtL[k] + tgtR[k]);
-		float tr = tl;
+		// Same stereo correlation and energy as the scalar search. A mono
+		// mix can pick a different offset when the two channels disagree.
+		float tl = tgtL[k];
+		float tr = tgtR[k];
 		int origin = voice.alignBase[k] - win0 - radius;
 		if (voice.alignLinear) {
 			float frac = voice.alignW2[k];
@@ -902,9 +870,8 @@ static void alignScoreRows(SamplerVoice& voice, const float* tgtL, const float* 
 				float r1 = R[i + 1];
 				float sl = l0 + (l1 - l0) * frac;
 				float sr = r0 + (r1 - r0) * frac;
-				float sm = 0.5f * (sl + sr);
-				voice.alignCorr[n] += (double)sm * tl;
-				voice.alignEner[n] += (double)sm * sm;
+				voice.alignCorr[n] += (double)sl * tl + (double)sr * tr;
+				voice.alignEner[n] += (double)sl * sl + (double)sr * sr;
 			}
 		}
 		else {
@@ -916,9 +883,8 @@ static void alignScoreRows(SamplerVoice& voice, const float* tgtL, const float* 
 				int i = origin + n;
 				float sl = h0 * L[i - 1] + h1 * L[i] + h2 * L[i + 1] + h3 * L[i + 2];
 				float sr = h0 * R[i - 1] + h1 * R[i] + h2 * R[i + 1] + h3 * R[i + 2];
-				float sm = 0.5f * (sl + sr);
-				voice.alignCorr[n] += (double)sm * tl;
-				voice.alignEner[n] += (double)sm * sm;
+				voice.alignCorr[n] += (double)sl * tl + (double)sr * tr;
+				voice.alignEner[n] += (double)sl * sl + (double)sr * sr;
 			}
 		}
 	}
