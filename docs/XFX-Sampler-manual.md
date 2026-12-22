@@ -12,6 +12,12 @@ A downloadable copy of this manual is [XFX-Sampler-manual.pdf](XFX-Sampler-manua
 
 ## Overview
 
+![XFX Sampler panel](images/xfx-sampler/full-panel.png)
+
+![XFX Looper panel](images/xfx-looper/full-panel.png)
+
+![XFX Granular panel](images/xfx-granular/full-panel.png)
+
 - XFX Sampler is a keyboard sampler. One-shot and Gated notes play one voice per GATE and V/OCT channel, up to 16. Loop cycles the Start to Length region, or the selected slice.
 - XFX Looper records, overdubs, multiplies, divides, and swaps two loop slots. SPEED, FEEDBACK, and clock sync stay on the panel.
 - XFX Granular plays a polyphonic grain cloud from POSITION, SCAN, SIZE, DENSITY, and SPRAY. FREEZE holds the cloud.
@@ -19,6 +25,8 @@ A downloadable copy of this manual is [XFX-Sampler-manual.pdf](XFX-Sampler-manua
 A new Sampler opens in One-shot, with slot A active and an empty sample. A new Looper opens in Loop. A new Granular opens in Loop, with the Hann window.
 
 ## Quick Start
+
+![XFX Sampler header](images/xfx-sampler/header.png)
 
 Load or record a sample
 
@@ -65,20 +73,26 @@ One patched audio input is copied to both channels. Polyphonic cables on IN L an
 
 ## XFX Sampler
 
+![XFX Sampler panel and jacks](images/xfx-sampler/full-panel.png)
+
 From the top, the panel has the waveform, two rows of knobs, the LCD strip, a row of control inputs, and a row of audio inputs and outputs.
 
-The knobs are PITCH, START, LENGTH, and MIX, then SLICES, SLICE, ATTACK, and RELEASE.
+![XFX Sampler knobs](images/xfx-sampler/knobs.png)
+
+The knobs are PITCH, START, LENGTH, and LEVEL, then SLICES, SLICE, ATTACK, and RELEASE.
 
 | Control | Range | Default | Description |
 | --- | --- | --- | --- |
 | PITCH | -24 to +24 semitones | 0 | Pitch offset added to the played note. |
 | START | 0 to 100% | 0% | Start of the played region. |
 | LENGTH | 0 to 100% | 100% | Length of the played region, as a fraction of the sample after START. |
-| MIX | 0 to 100% | 100% | Level of the sample in the output. |
+| LEVEL | 0 to 100% | 100% | Level of the sample in the output. |
 | SLICES | 0 to 63 | 8 | Number of slices in the Start to Length region. 0 plays the whole region. |
 | SLICE | 0 to 63 | 0 | Which slice plays, counting from 0. |
 | ATTACK | 1 ms to 2 s | 1 ms | Fade-in of a note. The minimum stays on when the knob is at zero. |
 | RELEASE | 2 ms to 5 s | 2 ms | Fade-out of a note. The minimum stays on when the knob is at zero. |
+
+![XFX Sampler LCD strip](images/xfx-sampler/lcd-strip.png)
 
 The LCD strip is PLAY, REC, REV, the play-mode cell, SLOT A, LOAD, and CLEAR. The play-mode cell cycles ONE-SHOT, GATED, and LOOP. A cell lights while it is on.
 
@@ -91,6 +105,10 @@ The LCD strip is PLAY, REC, REV, the play-mode cell, SLOT A, LOAD, and CLEAR. Th
 | SLOT A | Button | Selects the other slot. The label shows SLOT A or SLOT B. |
 | LOAD | Button | Opens a WAV file into the slot that is playing. |
 | CLEAR | Button | Clears the slot that is playing. |
+
+![XFX Sampler control inputs](images/xfx-sampler/control-inputs.png)
+
+![XFX Sampler audio inputs and outputs](images/xfx-sampler/audio-io.png)
 
 | Port | Type | Description |
 | --- | --- | --- |
@@ -110,11 +128,15 @@ Hovering a knob or an LCD cell shows its name and value.
 
 ### Waveform
 
+![XFX Sampler waveform with slice boundaries](images/xfx-sampler/waveform.png)
+
 The waveform shows the sample in the slot that is playing. Start and end lines mark START and the end of the played region. Each sounding voice has a playhead. Interior slice boundaries are drawn, and the slice that is playing is highlighted. Hovering a boundary shows a resize cursor, and dragging it moves that boundary.
 
 Right-click the waveform for Add slice here, Remove nearest slice, and Reset custom slices.
 
 ### Play modes
+
+![Play-mode cell on the XFX Sampler LCD strip](images/xfx-sampler/lcd-strip.png)
 
 - One-shot: each rising gate plays the region, or the selected slice, once. Gate low does not stop it. The note fades out over the RELEASE time at the end.
 - Gated: like One-shot, but a falling gate starts RELEASE. ATTACK and RELEASE shape that rise and fall.
@@ -128,6 +150,8 @@ Sampler playback is varispeed. PITCH and V/OCT change pitch and time together.
 
 ### Direction
 
+![REV on the XFX Sampler LCD strip](images/xfx-sampler/lcd-strip.png)
+
 Direction is on the right-click menu. The active choice shows a checkmark.
 
 - Forward plays from the start of the region toward the end.
@@ -138,6 +162,8 @@ REV on the LCD strip flips the current direction. Reverse and Direction reverse 
 
 ### Polyphony
 
+![V/OCT and GATE on XFX Sampler](images/xfx-sampler/control-inputs.png)
+
 Sampler playback uses the wider of V/OCT and GATE, at least 1 channel, and at most 16. Each input channel is one voice. A release tail that is still sounding when the next note arrives is parked in a spare internal voice. Those spare voices are not extra output channels.
 
 One-shot outputs stay at the input channel count. A parked release tail is summed onto the channel that started the note. The right-click item "Sum outputs to mono" adds the voices into one stereo pair.
@@ -147,6 +173,8 @@ A cable with fewer channels than the voice count uses its channel 0 for the miss
 In V/Oct Mode Pitch, 0 V on V/OCT is MIDI note 60. Playback ratio is `2^(note / 12)` from that root, plus PITCH. With V/OCT unplugged, every voice is 0 V, so the buffer plays at the pitch it was recorded.
 
 ### V/Oct Mode
+
+![V/OCT input on XFX Sampler](images/xfx-sampler/control-inputs.png)
 
 V/Oct Mode is on the right-click menu. The default is Pitch. The active choice shows a checkmark.
 
@@ -167,6 +195,8 @@ Slice mode uses the current slice boundaries, including Equal slices, Transient 
 
 ### Slices
 
+![Waveform with slice boundaries and the selected slice highlighted](images/xfx-sampler/waveform.png)
+
 SLICES sets how many slices divide the Start to Length region. SLICE selects which slice plays. The SLICE jack stays on 0 to 10 V. The slice count only subdivides that range.
 
 Slice mode is on the right-click menu. Transient is the default. Transient places boundaries on the strongest hits inside the region, and raising SLICES adds the next strongest hit. A steady tone with no hits falls back to equal slices. Equal divides the region evenly.
@@ -177,11 +207,15 @@ Adding or removing a slice updates SLICES to the new count and keeps the other c
 
 ### Recording
 
+![REC and the audio inputs on XFX Sampler](images/xfx-sampler/audio-io.png)
+
 REC captures into the active buffer. If a loop is already playing, the new take is recorded into the other slot. LOAD opens a WAV into the slot that is playing. CLEAR clears that slot.
 
 Crop silence is on the right-click menu. If START or LENGTH is away from its default, Crop keeps the region between the start and end lines and resets START and LENGTH. Otherwise Crop removes leading and trailing silence below -60 dBFS and keeps a 5 ms fade.
 
 ### End of cycle
+
+![EOC output on XFX Sampler](images/xfx-sampler/audio-io.png)
 
 EOC sends a 10 V pulse, 5 ms long.
 
@@ -204,6 +238,10 @@ Besides the standard Rack options, Sampler contains:
 
 ## XFX Looper
 
+![XFX Looper panel and jacks](images/xfx-looper/full-panel.png)
+
+![XFX Looper knobs](images/xfx-looper/knobs.png)
+
 The knobs are SPEED, FEEDBACK, START, and LENGTH, then XFADE, MIX, LEVEL A, and LEVEL B.
 
 | Control | Range | Default | Description |
@@ -216,6 +254,8 @@ The knobs are SPEED, FEEDBACK, START, and LENGTH, then XFADE, MIX, LEVEL A, and 
 | MIX | 0 to 100% | 100% | Level of the loop in the output. |
 | LEVEL A | 0 to 100% | 100% | Level of slot A. |
 | LEVEL B | 0 to 100% | 100% | Level of slot B. |
+
+![XFX Looper LCD strip](images/xfx-looper/lcd-strip.png)
 
 The LCD strip is PLAY, REC/DUB, A/B SWAP, REV, 2X, /2, UNDO, CLEAR, and SYNC.
 
@@ -231,6 +271,10 @@ The LCD strip is PLAY, REC/DUB, A/B SWAP, REV, 2X, /2, UNDO, CLEAR, and SYNC.
 | CLEAR | Button | Clears the slot that is playing. |
 | SYNC | Toggle | Turns beat quantize on. With CLK patched, record and overdub wait for the next beat. |
 
+![XFX Looper control inputs](images/xfx-looper/control-inputs.png)
+
+![XFX Looper audio inputs, clock, and outputs](images/xfx-looper/audio-io.png)
+
 The upper jacks are REC, PLAY, DUB, SWAP, REV, 2X, /2, and CLEAR. Each rising edge is the same action as the matching LCD cell. The lower jacks are CLR ALL, CLK, SPEED, IN L, IN R, OUT L, OUT R, and EOC.
 
 | Port | Type | Description |
@@ -242,9 +286,13 @@ The upper jacks are REC, PLAY, DUB, SWAP, REV, 2X, /2, and CLEAR. Each rising ed
 | OUT L, OUT R | Outputs | Left and right audio. |
 | EOC | Output | End of cycle. A 10 V pulse, 5 ms long, when the loop wraps. |
 
+![XFX Looper waveform display](images/xfx-looper/waveform.png)
+
 The display stacks the A and B waveforms and shows which slot is active, standing by, playing, or recording. The caption shows SYNC CLK or SYNC OFF. A take recorded against the clock remembers its beat length, and the caption shows SYNC for that take.
 
 ### Recording and overdub
+
+![REC/DUB on the XFX Looper LCD strip](images/xfx-looper/lcd-strip.png)
 
 REC/DUB records a new take when the slot is empty or playback is stopped. Clicking it again stops the take and starts playback. While a loop is playing, REC/DUB overdubs.
 
@@ -256,6 +304,8 @@ Dynamic threshold recording is on the right-click menu. Dynamic waits until the 
 
 ### Multiply and divide
 
+![2X and /2 on the XFX Looper LCD strip](images/xfx-looper/lcd-strip.png)
+
 2X doubles the loop. /2 halves it. The right-click menu selects multiply 2X, 3X, or 4X and divide 1/2, 1/3, or 1/4. Choosing a factor applies it and stores that selection in the patch. The 2X and /2 cells and jacks always use 2X and 1/2.
 
 Multiply repeats the current buffer in place, up to the 120-second limit, with a short crossfade at each join. Divide keeps the slice of the buffer that contains the playhead.
@@ -263,6 +313,8 @@ Multiply repeats the current buffer in place, up to the 120-second limit, with a
 UNDO restores the last overdub or other buffer edit. CLEAR clears the active slot. CLR ALL clears both slots.
 
 ### Direction and end of cycle
+
+![REV and EOC on XFX Looper](images/xfx-looper/audio-io.png)
 
 Direction is on the right-click menu, and the active choice shows a checkmark. REV flips the current direction. Negative SPEED plays reverse even when Reverse is off, and playback starts at the end of the window.
 
@@ -282,6 +334,10 @@ Besides the standard Rack options, Looper contains:
 
 ## XFX Granular
 
+![XFX Granular panel and jacks](images/xfx-granular/full-panel.png)
+
+![XFX Granular knobs](images/xfx-granular/knobs.png)
+
 The knobs are POSITION, SCAN, SIZE, DENSITY, and SPRAY, then PITCH, DETUNE, SPREAD, and MIX.
 
 | Control | Range | Default | Description |
@@ -296,7 +352,13 @@ The knobs are POSITION, SCAN, SIZE, DENSITY, and SPRAY, then PITCH, DETUNE, SPRE
 | SPREAD | 0 to 100% | 50% | 0% keeps grains centered. 100% pans each grain at random. |
 | MIX | 0 to 100% | 100% | Level of the grain output. |
 
+![XFX Granular LCD strip](images/xfx-granular/lcd-strip.png)
+
 The LCD strip is FREEZE, PLAY, REC, REV, the window cell, SLOT A, LOAD, and CLEAR. The window cell cycles HANN, GAUSS, TRI, and RECT.
+
+![XFX Granular control inputs](images/xfx-granular/control-inputs.png)
+
+![XFX Granular audio inputs and outputs](images/xfx-granular/audio-io.png)
 
 The upper jacks are V/OCT, GATE, POS, SCAN, SIZE, DENS, SPRAY, and FREEZE. The lower jacks are VEL, REC, IN L, IN R, OUT L, and OUT R.
 
@@ -310,6 +372,8 @@ The upper jacks are V/OCT, GATE, POS, SCAN, SIZE, DENS, SPRAY, and FREEZE. The l
 | REC | Input | Each rising edge toggles REC. |
 | IN L, IN R | Inputs | Left and right audio, used for recording. |
 | OUT L, OUT R | Outputs | Left and right audio. Polyphonic, one channel per voice, unless Sum outputs to mono is on. |
+
+![XFX Granular waveform and grain start marker](images/xfx-granular/waveform.png)
 
 Granular playback uses the widest of V/OCT, GATE, and VEL, at least 1 channel, and at most 16. Each voice can overlap up to 16 grains.
 
