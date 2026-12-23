@@ -1570,6 +1570,175 @@ int samplerCheckAll(const char* pluginDir) {
 		}
 	}
 
+	{
+		Module::ProcessArgs pargs;
+		pargs.sampleRate = 48000.f;
+		pargs.sampleTime = 1.f / 48000.f;
+		XFXSampleCore* rt = new XFXSampleCore;
+		rt->params[XFXSampleCore::LOOP_MIX].setValue(1.f);
+		rt->params[XFXSampleCore::PLAY_SPEED].setValue(1.f);
+		rt->params[XFXSampleCore::PLAY_PITCH].setValue(0.f);
+		rt->params[XFXSampleCore::PLAY_START].setValue(0.f);
+		rt->params[XFXSampleCore::PLAY_LENGTH].setValue(1.f);
+		rt->params[XFXSampleCore::GRAIN_POSITION].setValue(0.f);
+		rt->params[XFXSampleCore::GRAIN_SPRAY].setValue(0.f);
+		rt->params[XFXSampleCore::GRAIN_SHAPE].setValue(1.f);
+		rt->params[XFXSampleCore::GRAIN_SIZE].setValue(0.25f);
+		rt->params[XFXSampleCore::GRAIN_DENSITY].setValue(0.5f);
+		rt->params[XFXSampleCore::GRAIN_SCAN].setValue(1.f);
+		rt->params[XFXSampleCore::GRAIN_BLUR].setValue(0.f);
+		rt->params[XFXSampleCore::SAMPLE_VEL].setValue(0.f);
+		rt->outputs[XFXSampleCore::OUT_L_OUTPUT].channels = 1;
+		const int nBuf = 2000;
+		rt->store.setLength(0, nBuf);
+		// The restart declick lasts 3 ms. Keep the start marker longer than
+		// that, and read the level after the declick has finished.
+		for (int i = 0; i < nBuf; i++)
+			rt->store.write(0, i, i < 800 ? 0.25f : -0.35f, 0.f);
+		const char* engines[] = {"OFF", "RESAMPLE", "GRANULAR"};
+		const char* modes[] = {"one-shot", "one-shot gated", "loop", "loop gated"};
+		for (int eng = 0; eng < 3; eng++) {
+			for (int mode = 0; mode < 4; mode++) {
+				rt->resetTransport();
+				for (int c = 0; c < kSamplerVoices; c++)
+					rt->voices[c].reset();
+				rt->params[XFXSampleCore::PLAY_ENGINE].setValue((float)eng);
+				rt->params[XFXSampleCore::PLAY_MODE].setValue((float)mode);
+				rt->params[XFXSampleCore::FN_PLAY].setValue(0.f);
+				rt->inputs[XFXSampleCore::GATE_INPUT].channels = 1;
+				rt->inputs[XFXSampleCore::GATE_INPUT].setVoltage(0.f, 0);
+				if (mode == 2) {
+					rt->params[XFXSampleCore::FN_PLAY].setValue(1.f);
+					for (int i = 0; i < 500; i++)
+						rt->process(pargs);
+					rt->params[XFXSampleCore::FN_PLAY].setValue(0.f);
+					rt->process(pargs);
+					rt->params[XFXSampleCore::FN_PLAY].setValue(1.f);
+				}
+				else {
+					rt->inputs[XFXSampleCore::GATE_INPUT].setVoltage(10.f, 0);
+					for (int i = 0; i < 500; i++)
+						rt->process(pargs);
+					rt->inputs[XFXSampleCore::GATE_INPUT].setVoltage(0.f, 0);
+					rt->process(pargs);
+					rt->inputs[XFXSampleCore::GATE_INPUT].setVoltage(10.f, 0);
+				}
+				rt->process(pargs);
+				float head = rt->playheadNorm.load(std::memory_order_acquire);
+				int declick = (int)(0.003f * 48000.f + 0.5f) + 8;
+				for (int i = 0; i < declick; i++)
+					rt->process(pargs);
+				float y = rt->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage(0);
+				char msg[160];
+				std::snprintf(msg, sizeof msg, "%s %s restarts at the slice start (head %.3f out %.3f)", engines[eng], modes[mode], head, y);
+				bool headOk = head >= 0.f && head < 0.04f;
+				bool levelOk = y > 0.4f;
+				splitFail(headOk && levelOk, msg);
+			}
+		}
+		rt->params[XFXSampleCore::PLAY_DIRECTION].setValue(1.f);
+		rt->params[XFXSampleCore::PLAY_MODE].setValue(2.f);
+		for (int eng = 0; eng < 3; eng++) {
+			rt->resetTransport();
+			for (int c = 0; c < kSamplerVoices; c++)
+				rt->voices[c].reset();
+			rt->params[XFXSampleCore::PLAY_ENGINE].setValue((float)eng);
+			rt->params[XFXSampleCore::FN_PLAY].setValue(0.f);
+			rt->process(pargs);
+			rt->params[XFXSampleCore::FN_PLAY].setValue(1.f);
+			rt->process(pargs);
+			float head = rt->playheadNorm.load(std::memory_order_acquire);
+			char msg[120];
+			std::snprintf(msg, sizeof msg, "%s reverse starts at the end of the slice (head %.3f)", engines[eng], head);
+			splitFail(head > 0.9f, msg);
+		}
+		delete rt;
+	}
+	{
+		Module::ProcessArgs pargs;
+		pargs.sampleRate = 48000.f;
+		pargs.sampleTime = 1.f / 48000.f;
+		const int full = 20000;
+		const int spacing = 3000;
+		const int idle = spacing * 5 + 2500;
+		auto square = [&](XFXSampleCore* g, int i) {
+			float sync = ((i % spacing) < (spacing / 2)) ? 10.f : 0.f;
+			g->inputs[XFXSampleCore::SYNC_INPUT].setVoltage(sync, 0);
+		};
+		auto lateRise = [&](float lenK, const char* msg) {
+			int win = (int)(lenK * (float)full);
+			if (lenK < 0.999f)
+				win = (int)(lenK * (float)full);
+			int decoy = idle % win;
+			if (decoy < 800)
+				decoy = 800;
+			XFXSampleCore* g = new XFXSampleCore;
+			g->store.setLength(0, full);
+			for (int i = 0; i < full; i++) {
+				float s = 0.f;
+				if (i < 250)
+					s = 0.8f;
+				else if (i >= decoy && i < decoy + 250)
+					s = 0.22f;
+				g->store.write(0, i, s, s);
+			}
+			g->params[XFXSampleCore::PLAY_MODE].setValue(2.f);
+			g->params[XFXSampleCore::PLAY_ENGINE].setValue(1.f);
+			g->params[XFXSampleCore::PLAY_SPEED].setValue(1.f);
+			g->params[XFXSampleCore::PLAY_PITCH].setValue(0.f);
+			g->params[XFXSampleCore::PLAY_START].setValue(0.f);
+			g->params[XFXSampleCore::PLAY_LENGTH].setValue(lenK);
+			g->params[XFXSampleCore::LOOP_MIX].setValue(1.f);
+			g->params[XFXSampleCore::SAMPLE_ATTACK].setValue(0.f);
+			g->fitLength.store(8);
+			g->fitMode.store(1);
+			g->inputs[XFXSampleCore::SYNC_INPUT].channels = 1;
+			g->inputs[XFXSampleCore::GATE_INPUT].channels = 1;
+			g->inputs[XFXSampleCore::VOCT_INPUT].channels = 1;
+			g->inputs[XFXSampleCore::VOCT_INPUT].setVoltage(0.f, 0);
+			g->inputs[XFXSampleCore::GATE_INPUT].setVoltage(0.f, 0);
+			g->outputs[XFXSampleCore::OUT_L_OUTPUT].channels = 1;
+			float idlePeak = 0.f;
+			for (int i = 0; i < idle; i++) {
+				square(g, i);
+				g->process(pargs);
+				float v = std::fabs(g->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage(0));
+				if (v > idlePeak)
+					idlePeak = v;
+			}
+			splitFail(idlePeak < 0.01f, msg);
+			splitFail(std::fabs(g->voices[0].analysis) < 1.0, msg);
+			g->inputs[XFXSampleCore::GATE_INPUT].setVoltage(10.f, 0);
+			float peak = 0.f;
+			double pos = -1.0;
+			double analysis = -1.0;
+			double clock = -1.0;
+			for (int i = 0; i < 400; i++) {
+				square(g, idle + i);
+				g->process(pargs);
+				if (pos < 0.0) {
+					pos = g->voices[0].readPos;
+					analysis = g->voices[0].analysis;
+					clock = g->loopClock;
+				}
+				float v = std::fabs(g->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage(0));
+				if (v > peak)
+					peak = v;
+			}
+			std::printf("%s late gate read %.1f analysis %.1f loopClock %.1f peak %.3f\n", msg, pos, analysis, clock, peak);
+			splitFail(g->params[XFXSampleCore::FN_PLAY].getValue() > 0.5f, msg);
+			splitFail(pos >= 0.0 && pos < 40.0, msg);
+			// The RESAMPLE playhead starts at Start. The first samples stay
+			// inside the opening of the region.
+			splitFail(analysis >= 0.0 && analysis < 40.0, msg);
+			splitFail(clock >= 0.0 && clock < 5.0, msg);
+			splitFail(peak > 2.5f, msg);
+			delete g;
+		};
+		lateRise(0.25f, "a late gate rise starts a partial region at Start");
+		lateRise(1.f, "a late gate rise starts a full region at Start");
+	}
+
 	if (!gSplitFails)
 		std::printf("sampler, looper, and granular checks ok\n");
 	return gSplitFails;
