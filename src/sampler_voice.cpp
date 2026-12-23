@@ -484,6 +484,7 @@ void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse, int grainPha
 	voice.stretchScan = start;
 	voice.stretchOnset = -1.0;
 	voice.stretchEnergy = 0.f;
+	voice.stretchSnap = 0;
 	voice.ringWrote = 0;
 	voice.ringFilled = 0;
 	voice.ringGen++;
@@ -1276,6 +1277,7 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 		voice.stretchScan = voice.analysis;
 		voice.stretchOnset = -1.0;
 		voice.stretchEnergy = 0.f;
+		voice.stretchSnap = 0;
 		voice.ringRead = 0.0;
 		voice.ringComp = 0.0;
 		voice.ringCompHold = 0;
@@ -1306,19 +1308,6 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 	voice.ringRead += (double)pitch;
 	voice.readPos = voice.stretchSrc;
 	voice.readValid = 1;
-	// The last grain stops on the Speed timeline. A short fade keeps the
-	// end from clicking, and nothing past that point is part of the note.
-	if (!render.looping) {
-		double end = dir >= 0.0 ? (double)(length - 1) : 0.0;
-		double past = (voice.stretchSrc - end) * dir;
-		if (past > 0.0) {
-			float fade = 1.f - (float)(past / 64.0);
-			if (fade < 0.f)
-				fade = 0.f;
-			l *= fade;
-			r *= fade;
-		}
-	}
 	outL = l * voice.level;
 	outR = r * voice.level;
 }
@@ -1450,7 +1439,7 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 		// Incremental onset scan. A grain that is still before the transient
 		// must not contain any of it.
 		double scanTo = nominal + (dir >= 0.0 ? (double)frame : -(double)frame);
-		if (dir >= 0.0) {
+		if (dir >= 0.0 && voice.stretchHasPrev) {
 			if (voice.stretchScan < 0.0)
 				voice.stretchScan = 0.0;
 			while (voice.stretchOnset < 0.0 && voice.stretchScan + 32.0 < scanTo && voice.stretchScan + 32.0 < (double)length) {
@@ -1461,11 +1450,11 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 					e += (double)l * l + (double)r * r;
 				}
 				float now = (float)(e / 32.0);
-				if (voice.stretchEnergy < 1e-6f && now > 1e-4f)
+				// Only a quiet-to-loud edge is a transient. A decaying drum
+				// must not keep resetting the grain.
+				if (voice.stretchEnergy < 1e-5f && now > 1e-4f)
 					voice.stretchOnset = voice.stretchScan;
-				else if (voice.stretchEnergy > 1e-8f && now > voice.stretchEnergy * 8.f && now > 1e-4f)
-					voice.stretchOnset = voice.stretchScan;
-				voice.stretchEnergy = voice.stretchEnergy * 0.5f + now * 0.5f;
+				voice.stretchEnergy = now;
 				voice.stretchScan += 32.0;
 			}
 		}
@@ -1478,6 +1467,7 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 			voice.stretchPeriod = 0;
 			voice.stretchPeriodF = 0.f;
 			voice.stretchOnset = -1.0;
+			voice.stretchSnap = 1;
 		}
 	}
 	int overlap = frame - hs;
@@ -1780,7 +1770,9 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 			win = 0.5f - 0.5f * cosf(kPi * (float)i / (float)hs);
 		else if (i >= emit - hs)
 			win = 0.5f - 0.5f * cosf(kPi * (float)(emit - 1 - i) / (float)hs);
-		if (!voice.stretchHasPrev && i < emit - hs)
+		if ((!voice.stretchHasPrev || voice.stretchSnap) && i < emit - hs)
+			win = 1.f;
+		if (voice.stretchSnap && i < hs)
 			win = 1.f;
 		voice.ringL[w] += voice.stretchL[i] * win;
 		voice.ringR[w] += voice.stretchR[i] * win;
@@ -1790,6 +1782,7 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 	memcpy(voice.prevL, voice.stretchL, sizeof(float) * (size_t)frame);
 	memcpy(voice.prevR, voice.stretchR, sizeof(float) * (size_t)frame);
 	voice.stretchHasPrev = 1;
+	voice.stretchSnap = 0;
 	voice.stretchHop = hs;
 	voice.stretchFrame = frame;
 	// Advance the time cursor by the analysis hop. The search offset is a

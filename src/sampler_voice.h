@@ -96,6 +96,7 @@ struct SamplerVoice {
 	double stretchScan;
 	double stretchOnset;
 	float stretchEnergy;
+	int stretchSnap;
 	int ringWrote;
 	int ringFilled;
 	int ringGen;
@@ -222,6 +223,7 @@ struct SamplerVoice {
 		stretchScan = 0.0;
 		stretchOnset = -1.0;
 		stretchEnergy = 0.f;
+		stretchSnap = 0;
 		ringWrote = 0;
 		ringFilled = 0;
 		ringGen++;
