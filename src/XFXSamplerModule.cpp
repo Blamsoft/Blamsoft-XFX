@@ -5277,13 +5277,29 @@ struct XFXSamplerModule : Module {
 					voices[c].releaseStep = voices[c].env / (float)voices[c].releaseLeft;
 				}
 				if (voices[c].envStage == 3) {
-					if (voices[c].endRelease && voices[c].releaseLeft > 0) {
-						voices[c].env -= voices[c].releaseStep;
-						voices[c].releaseLeft--;
+					if (voices[c].endRelease) {
+						// The end fade follows the playhead. A speed drop during
+						// that fade used to finish the envelope before the region
+						// ended, and the voice stopped with no EOC pulse.
+						double remain = ((double)endWin - voices[c].played) / (double)step;
+						if (remain < 1.0)
+							remain = 1.0;
+						if (!reachedEnd) {
+							voices[c].releaseLeft = (int)(remain + 0.5);
+							if (voices[c].releaseLeft < 1)
+								voices[c].releaseLeft = 1;
+							voices[c].releaseStep = voices[c].env / (float)voices[c].releaseLeft;
+							voices[c].env -= voices[c].releaseStep;
+							if (voices[c].env < 0.f)
+								voices[c].env = 0.f;
+						}
+						else {
+							voices[c].env = 0.f;
+						}
 					}
 					else
 						voices[c].env -= 1.f / (float)relN;
-					if (voices[c].env <= 0.f) {
+					if (voices[c].env <= 0.f && (!voices[c].endRelease || reachedEnd)) {
 						voices[c].env = 0.f;
 						voices[c].envStage = 0;
 						voices[c].endRelease = 0;
@@ -16006,6 +16022,128 @@ int samplerCheckAll(const char* pluginDir) {
 			delete cvBack;
 			delete cv;
 		}
+	}
+	{
+		// A speed drop during the end fade must still reach the region end
+		// and fire EOC, or an EOC-to-gate loop stops.
+		XFXSamplerModule* drop = new XFXSamplerModule;
+		drop->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+		drop->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+		drop->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		drop->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+		drop->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.5f);
+		drop->params[XFXSamplerModule::PLAY_SPEED].setValue(2.f);
+		drop->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		drop->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		drop->outputs[XFXSamplerModule::TRIG_OUTPUT].channels = 1;
+		drop->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+		for (int i = 0; i < 4800; i++)
+			drop->store.write(0, i, 0.4f, 0.4f);
+		drop->store.setLength(0, 4800);
+		drop->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		drop->process(pargs);
+		drop->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		bool eoc = false;
+		for (int i = 0; i < 8000; i++) {
+			if (i == 2000)
+				drop->params[XFXSamplerModule::PLAY_SPEED].setValue(0.5f);
+			drop->process(pargs);
+			if (drop->outputs[XFXSamplerModule::TRIG_OUTPUT].getVoltage(0) > 5.f)
+				eoc = true;
+		}
+		fails += samplerFail(eoc, "EOC fires when speed drops before a one-shot ends");
+		fails += samplerFail(drop->voices[0].envStage == 0, "a one-shot still stops after a speed drop");
+		delete drop;
+	}
+	{
+		// Fit length is a loop beat count. It needs Loop mode and SYNC.
+		// One-shot, including EOC patched back to the gate, plays once per gate.
+		XFXSamplerModule* once = new XFXSamplerModule;
+		once->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+		once->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+		once->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		once->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+		once->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+		once->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		once->fitLength.store(4);
+		once->outputs[XFXSamplerModule::TRIG_OUTPUT].channels = 1;
+		once->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+		for (int i = 0; i < 2400; i++)
+			once->store.write(0, i, 0.4f, 0.4f);
+		once->store.setLength(0, 2400);
+		once->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		once->process(pargs);
+		once->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		int eocs = 0;
+		bool eocHigh = false;
+		for (int i = 0; i < 8000; i++) {
+			once->process(pargs);
+			bool high = once->outputs[XFXSamplerModule::TRIG_OUTPUT].getVoltage(0) > 5.f;
+			if (high && !eocHigh)
+				eocs++;
+			eocHigh = high;
+		}
+		fails += samplerFail(eocs == 1, "fit length does not repeat a one-shot");
+		fails += samplerFail(once->voices[0].envStage == 0, "a one-shot with fit length stops at the end");
+		delete once;
+
+		XFXSamplerModule* fit = new XFXSamplerModule;
+		fit->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		fit->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+		fit->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		fit->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		fit->fitLength.store(4);
+		fit->outputs[XFXSamplerModule::TRIG_OUTPUT].channels = 1;
+		fit->inputs[XFXSamplerModule::SYNC_INPUT].channels = 1;
+		for (int i = 0; i < 4800; i++)
+			fit->store.write(0, i, 0.4f, 0.4f);
+		fit->store.setLength(0, 4800);
+		int wraps = 0;
+		bool wrapHigh = false;
+		for (int i = 0; i < 48000; i++) {
+			fit->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage((i % 12000) < 48 ? 10.f : 0.f, 0);
+			fit->process(pargs);
+			bool high = fit->outputs[XFXSamplerModule::TRIG_OUTPUT].getVoltage(0) > 5.f;
+			if (high && !wrapHigh)
+				wraps++;
+			wrapHigh = high;
+		}
+		// 4 beats at 12000 samples per beat is 48000 samples, one wrap per second.
+		fails += samplerFail(wraps >= 1 && wraps <= 3, "fit length sets the loop period when SYNC is patched");
+		delete fit;
+	}
+	{
+		XFXSamplerModule* rev = new XFXSamplerModule;
+		rev->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+		rev->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+		rev->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		rev->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+		rev->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+		rev->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		rev->cvAssign[0] = XFXSamplerModule::PLAY_SPEED;
+		rev->params[XFXSamplerModule::CV_ATTEN1].setValue(1.f);
+		rev->inputs[XFXSamplerModule::CV1_INPUT].channels = 1;
+		rev->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+		rev->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		for (int i = 0; i < 4800; i++)
+			rev->store.write(0, i, 0.4f, 0.4f);
+		rev->store.setLength(0, 4800);
+		rev->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		rev->process(pargs);
+		rev->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		for (int i = 0; i < 200; i++)
+			rev->process(pargs);
+		rev->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(-4.f, 0);
+		double before = rev->voices[0].analysis;
+		float peak = 0.f;
+		for (int i = 0; i < 200; i++) {
+			rev->process(pargs);
+			peak = std::max(peak, std::fabs(rev->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0)));
+		}
+		fails += samplerFail(rev->effectiveSpeed() < -0.5f, "negative speed CV reverses");
+		fails += samplerFail(rev->voices[0].analysis < before - 10.0, "negative speed CV moves the playhead backward");
+		fails += samplerFail(peak > 0.05f, "negative speed CV keeps playing");
+		delete rev;
 	}
 	releaseSamplerWidget(live);
 	delete preview;
