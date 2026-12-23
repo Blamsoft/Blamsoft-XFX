@@ -489,6 +489,11 @@ void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse, int grainPha
 	voice.ringFilled = 0;
 	voice.ringGen++;
 	voice.ringReady = 0;
+	voice.rsLen = 0;
+	for (int i = 0; i < kSamplerGrains; i++) {
+		voice.rsStart[i] = 0.0;
+		voice.rsAge[i] = 0;
+	}
 	(void)grainPhase;
 	voice.loopSeam = 0;
 	voice.loopFadeN = 0;
@@ -1240,6 +1245,180 @@ static void alignAdvance(SamplerVoice& voice, SamplerAlignMemo* memo, double rat
 static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float pitch, float speed, double dir);
 static void readRingSample(const SamplerVoice& voice, double pos, int interp, float& l, float& r);
 
+static const int kSynthHop = 256;
+
+static float grainHann(int i, int n) {
+	if (n < 2)
+		return 1.f;
+	return 0.5f - 0.5f * cosf(2.f * kPi * (float)i / (float)(n - 1));
+}
+
+static int decoupledGrainLen(float pitch) {
+	// Output length so the source span covers about two periods near 80 Hz.
+	// The synthesis hop stays fixed. Length grows when pitch is low so a
+	// slowed grain still contains a full cycle.
+	float p = pitch > 0.05f ? pitch : 0.05f;
+	int len = (int)(1400.f / p + 0.5f);
+	if (len < kSynthHop * 2)
+		len = kSynthHop * 2;
+	if (len > kSynthHop * kSamplerGrains)
+		len = kSynthHop * kSamplerGrains;
+	return len;
+}
+
+static float estimatePeriodAt(SamplerStore& store, int buffer, int origin, int length, double pos) {
+	float prev = 0.f;
+	int first = -1;
+	int last = -1;
+	int crossings = 0;
+	for (int i = 0; i < 2048; i++) {
+		int at = (int)pos + i;
+		if (at < 0 || at >= length)
+			break;
+		float l = 0.f, r = 0.f;
+		readAt(store, buffer, origin, length, at, l, r);
+		float s = 0.5f * (l + r);
+		if (prev <= 0.f && s > 0.f) {
+			if (first < 0)
+				first = i;
+			last = i;
+			crossings++;
+		}
+		prev = s;
+	}
+	if (crossings < 3 || last <= first)
+		return 0.f;
+	return (float)(last - first) / (float)(crossings - 1);
+}
+
+static void readGrainAt(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, double pos, double dir, float& l, float& r) {
+	if (!render.looping && (pos < 0.0 || pos > (double)(length - 1))) {
+		l = 0.f;
+		r = 0.f;
+		return;
+	}
+	int forward = dir >= 0.0 ? 1 : 0;
+	if (voice.loopSeam == 0)
+		readWrapped(store, buffer, origin, length, pos, 1, l, r);
+	else
+		readLoop(voice, store, buffer, origin, length, pos, render.interp, forward, l, r);
+}
+
+static void beginDecoupledGrain(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float pitch, double dir) {
+	int glen = voice.rsLen > 0 ? voice.rsLen : decoupledGrainLen(pitch);
+	voice.rsLen = glen;
+	// srcStart comes from the speed playhead only. The first grain starts on
+	// that playhead, with no hs*speed/pitch lookahead.
+	double srcStart = voice.analysis;
+	if (render.looping) {
+		double len = (double)length;
+		while (srcStart >= len)
+			srcStart -= len;
+		while (srcStart < 0.0)
+			srcStart += len;
+	}
+	if (voice.stretchPeriodF < 2.f)
+		voice.stretchPeriodF = estimatePeriodAt(store, buffer, origin, length, voice.analysis);
+	// Causal search around the speed timeline. Offset never moves the grain
+	// ahead of the playhead. The in-grain rate stays the pitch ratio.
+	if (voice.stretchHasPrev) {
+		// A causal offset can only move backward, so the search has to cover
+		// a full period. Half a period cannot reach every phase from behind.
+		int radius = 64;
+		if (voice.stretchPeriodF > 2.f)
+			radius = (int)(voice.stretchPeriodF + 0.5f);
+		if (radius < 8)
+			radius = 8;
+		if (radius > 1024)
+			radius = 1024;
+		int stride = radius > 48 ? 4 : 1;
+		int bestD = 0;
+		double bestC = -1e300;
+		double prevStart = voice.stretchSrc;
+		int corrN = 48;
+		for (int pass = 0; pass < 2; pass++) {
+			int d0 = pass == 0 ? -radius : bestD - stride;
+			int d1 = pass == 0 ? 0 : bestD + stride;
+			int step = pass == 0 ? stride : 1;
+			if (d0 < -radius)
+				d0 = -radius;
+			if (d1 > 0)
+				d1 = 0;
+			for (int d = d0; d <= d1; d += step) {
+				double cand = srcStart + (double)d * dir;
+				double dot = 0.0, e0 = 0.0, e1 = 0.0;
+				for (int i = 0; i < corrN; i++) {
+					float l = 0.f, r = 0.f, pl = 0.f, pr = 0.f;
+					double pos = cand + (double)i * (double)pitch * dir;
+					double pref = prevStart + (double)(kSynthHop + i) * (double)pitch * dir;
+					readGrainAt(voice, store, buffer, origin, length, render, pos, dir, l, r);
+					readGrainAt(voice, store, buffer, origin, length, render, pref, dir, pl, pr);
+					dot += (double)l * pl + (double)r * pr;
+					e0 += (double)l * l + (double)r * r;
+					e1 += (double)pl * pl + (double)pr * pr;
+				}
+				double denom = sqrt(e0 * e1);
+				double corr = denom > 1e-12 ? dot / denom : 0.0;
+				if (corr > bestC) {
+					bestC = corr;
+					bestD = d;
+				}
+			}
+		}
+		srcStart += (double)bestD * dir;
+		voice.stretchBestD = bestD;
+	}
+	double window = (double)(glen - 1) * (double)pitch;
+	if (!render.looping && dir >= 0.0) {
+		double scanTo = srcStart + window;
+		if (voice.stretchScan < 0.0)
+			voice.stretchScan = 0.0;
+		while (voice.stretchOnset < 0.0 && voice.stretchScan + 32.0 < scanTo && voice.stretchScan + 32.0 < (double)length) {
+			double e = 0.0;
+			for (int k = 0; k < 32; k++) {
+				float l = 0.f, r = 0.f;
+				readAt(store, buffer, origin, length, (int)voice.stretchScan + k, l, r);
+				e += (double)l * l + (double)r * r;
+			}
+			float now = (float)(e / 32.0);
+			if (voice.stretchEnergy < 1e-5f && now > 1e-4f)
+				voice.stretchOnset = voice.stretchScan;
+			voice.stretchEnergy = now;
+			voice.stretchScan += 32.0;
+		}
+		// Fire the reset when the onset falls anywhere inside this grain,
+		// including ahead of the grain start but still inside the window.
+		if (voice.stretchOnset >= 0.0 && voice.stretchOnset + 1.0 >= srcStart && voice.stretchOnset <= srcStart + window) {
+			srcStart = voice.stretchOnset;
+			voice.stretchOnset = -1.0;
+			voice.stretchHasPrev = 0;
+			for (int g = 0; g < kSamplerGrains; g++)
+				voice.rsAge[g] = voice.rsLen;
+		}
+		double contentEnd = (double)(length - 1);
+		if (srcStart + window > contentEnd)
+			srcStart = contentEnd - window;
+		if (srcStart < 0.0)
+			srcStart = 0.0;
+	}
+	int slot = -1;
+	for (int g = 0; g < kSamplerGrains; g++) {
+		if (voice.rsAge[g] >= voice.rsLen) {
+			slot = g;
+			break;
+		}
+	}
+	if (slot < 0)
+		slot = 0;
+	voice.rsStart[slot] = srcStart;
+	voice.rsAge[slot] = 0;
+	voice.stretchPrevOrigin = voice.stretchSrc;
+	voice.stretchSrc = srcStart;
+	voice.stretchHasPrev = 1;
+	voice.stretchHop = kSynthHop;
+	voice.stretchFrame = glen;
+}
+
 static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR) {
 	if (length < 2) {
 		outL = 0.f;
@@ -1272,41 +1451,62 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 	float pitch = pitchAbs;
 	float speed = speedAbs;
 	double dir = render.timeRate < 0.f ? -1.0 : 1.0;
+	(void)speed;
 	if (!voice.ringReady) {
 		voice.stretchSrc = voice.analysis;
+		voice.stretchPrevOrigin = voice.analysis;
 		voice.stretchScan = voice.analysis;
 		voice.stretchOnset = -1.0;
 		voice.stretchEnergy = 0.f;
 		voice.stretchSnap = 0;
-		voice.ringRead = 0.0;
-		voice.ringComp = 0.0;
-		voice.ringCompHold = 0;
-		voice.stretchPeriod = 0;
 		voice.stretchPeriodF = 0.f;
-		voice.stretchBestD = 0;
-		voice.stretchLocked = 0;
-		voice.ringWrote = 0;
-		voice.ringFilled = 0;
-		voice.ringGen++;
+		voice.stretchAge = kSynthHop;
 		voice.ringReady = 1;
 		voice.stretchHasPrev = 0;
-		voice.stretchHop = 512;
+		voice.stretchHop = kSynthHop;
+		voice.rsLen = decoupledGrainLen(pitch);
+		voice.ringWrote = 0;
+		voice.ringRead = 0.0;
+		voice.ringGen++;
+		for (int g = 0; g < kSamplerGrains; g++)
+			voice.rsAge[g] = voice.rsLen;
 	}
-	// A stretched sample is complete once the hop that finishes its overlap
-	// has been written. The first hop writes a full leading half.
-	int guard = 0;
-	while ((double)voice.ringWrote <= voice.ringRead + 2.0 && guard < 64) {
-		wsolaProduceHop(voice, store, buffer, origin, length, render, pitch, speed, dir);
-		guard++;
+	if (voice.stretchAge >= kSynthHop) {
+		beginDecoupledGrain(voice, store, buffer, origin, length, render, pitch, dir);
+		voice.stretchAge = 0;
 	}
 	float l = 0.f;
 	float r = 0.f;
-	// Read compensation used to chase the splice lag. That offset changed
-	// every hop, so the resample step was no longer the pitch ratio and a
-	// noise buffer shifted by about half the requested interval.
-	readRingSample(voice, voice.ringRead, 1, l, r);
-	voice.ringRead += (double)pitch;
-	voice.readPos = voice.stretchSrc;
+	float wsum = 0.f;
+	int glen = voice.rsLen;
+	for (int g = 0; g < kSamplerGrains; g++) {
+		if (voice.rsAge[g] < 0 || voice.rsAge[g] >= glen)
+			continue;
+		int age = voice.rsAge[g];
+		float w = grainHann(age, glen);
+		float gl = 0.f, gr = 0.f;
+		// rate is the pitch ratio. Grain age advances by one output sample.
+		double pos = voice.rsStart[g] + (double)age * (double)pitch * dir;
+		readGrainAt(voice, store, buffer, origin, length, render, pos, dir, gl, gr);
+		l += gl * w;
+		r += gr * w;
+		wsum += w;
+		voice.rsAge[g] = age + 1;
+	}
+	if (wsum > 1e-6f) {
+		l /= wsum;
+		r /= wsum;
+	}
+	// The ring stores the overlap-add sample. Playback does not resample it,
+	// so the ring cannot change pitch.
+	int n = voice.ringN > 1 ? voice.ringN : 8192;
+	int slot = voice.ringWrote % n;
+	voice.ringL[slot] = l;
+	voice.ringR[slot] = r;
+	voice.ringW[slot] = 1.f;
+	voice.ringWrote++;
+	voice.stretchAge++;
+	voice.readPos = voice.analysis;
 	voice.readValid = 1;
 	outL = l * voice.level;
 	outR = r * voice.level;
