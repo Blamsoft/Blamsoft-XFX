@@ -603,6 +603,8 @@ static double targetEnergy(const float* tgtL, const float* tgtR, int hop) {
 	return e;
 }
 
+static int alignRowsFit(int radius, int hop);
+
 #ifdef SAMPLER_SELF_TEST
 // Original search, kept for the alignment self-test.
 static void alignScalar(SamplerStore& store, int buffer, int origin, int length, const float* tgtL, const float* tgtR, double nominal, double step, int hop, int radius, int interp, double& best, double& bestD) {
@@ -1546,7 +1548,21 @@ static void renderGrain(SamplerVoice& voice, SamplerStore& store, int buffer, in
 		if (shape > 1.f)
 			shape = 1.f;
 		float window = 0.5f - 0.5f * cosf(2.f * kPi * phase);
-		window = window * (1.f - shape) + shape;
+		// Discrete windows for the Granular panel. Window 0 keeps the Alpha 34
+		// Hann-to-rectangle morph so older core tests stay on the same curve.
+		if (render.grainWindow == 1) {
+			float x = (phase - 0.5f) / 0.18f;
+			window = expf(-0.5f * x * x);
+		}
+		else if (render.grainWindow == 2) {
+			window = phase < 0.5f ? phase * 2.f : (1.f - phase) * 2.f;
+		}
+		else if (render.grainWindow == 3) {
+			window = 1.f;
+		}
+		else {
+			window = window * (1.f - shape) + shape;
+		}
 		// Center pan is unity on both channels, matching OFF and RESAMPLE.
 		// Hard pan keeps that channel at unity and the other at zero.
 		float pan = voice.grainPan[g];
