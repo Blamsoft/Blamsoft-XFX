@@ -4,11 +4,21 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 static const float kPi = 3.14159265358979323846f;
 
 #ifdef SAMPLER_SELF_TEST
 static int gAlignFullSearch = 0;
+double gStretchSearchSec = 0.0;
+double gStretchReadSec = 0.0;
+double gStretchOlaSec = 0.0;
+int gStretchHops = 0;
+static double stretchNow() {
+	struct timespec ts;
+	clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+	return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
 #endif
 
 // Hann, overlap-add, and FFT twiddles. The twiddles are the same running
@@ -466,6 +476,10 @@ void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse, int grainPha
 	voice.ringRead = 0.0;
 	voice.ringComp = 0.0;
 	voice.ringCompHold = 0;
+	voice.stretchPeriod = 0;
+	voice.stretchPeriodF = 0.f;
+	voice.stretchBestD = 0;
+	voice.stretchLocked = 0;
 	voice.stretchSrc = start;
 	voice.ringWrote = 0;
 	voice.ringFilled = 0;
@@ -1258,6 +1272,10 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 		voice.ringRead = 0.0;
 		voice.ringComp = 0.0;
 		voice.ringCompHold = 0;
+	voice.stretchPeriod = 0;
+	voice.stretchPeriodF = 0.f;
+	voice.stretchBestD = 0;
+	voice.stretchLocked = 0;
 		voice.ringWrote = 0;
 		voice.ringFilled = 0;
 		voice.ringReady = 1;
@@ -1279,7 +1297,7 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 	}
 	float l = 0.f;
 	float r = 0.f;
-	readRingSample(voice, voice.ringRead + voice.ringComp, render.interp, l, r);
+	readRingSample(voice, voice.ringRead + voice.ringComp, 1, l, r);
 	voice.ringRead += (double)pitch;
 	voice.readPos = voice.stretchSrc;
 	voice.readValid = 1;
@@ -1304,9 +1322,32 @@ static void readRingSample(const SamplerVoice& voice, double pos, int interp, fl
 	float l1 = voice.ringL[i1] / w1;
 	float r0 = voice.ringR[i0] / w0;
 	float r1 = voice.ringR[i1] / w1;
-	l = l0 + (l1 - l0) * frac;
-	r = r0 + (r1 - r0) * frac;
-	(void)interp;
+	if (interp == 0) {
+		l = l0 + (l1 - l0) * frac;
+		r = r0 + (r1 - r0) * frac;
+		return;
+	}
+	int im = i0 - 1;
+	if (im < 0)
+		im = n - 1;
+	int i2 = i1 + 1;
+	if (i2 >= n)
+		i2 = 0;
+	float wm = voice.ringW[im] > 1e-6f ? voice.ringW[im] : 1.f;
+	float w2 = voice.ringW[i2] > 1e-6f ? voice.ringW[i2] : 1.f;
+	float lm = voice.ringL[im] / wm;
+	float l2 = voice.ringL[i2] / w2;
+	float rm = voice.ringR[im] / wm;
+	float r2 = voice.ringR[i2] / w2;
+	float t = frac;
+	float t2 = t * t;
+	float t3 = t2 * t;
+	float h0 = -0.5f * t3 + t2 - 0.5f * t;
+	float h1 = 1.5f * t3 - 2.5f * t2 + 1.f;
+	float h2 = -1.5f * t3 + 2.f * t2 + 0.5f * t;
+	float h3 = 0.5f * t3 - 0.5f * t2;
+	l = h0 * lm + h1 * l0 + h2 * l1 + h3 * l2;
+	r = h0 * rm + h1 * r0 + h2 * r1 + h3 * r2;
 }
 
 // One WSOLA hop in the source domain. Grains are read at step 1, so the
@@ -1321,14 +1362,21 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 	int hs = 256;
 	if (mismatch > 1e-3f) {
 		hs = (int)(24.f / mismatch);
-		if (hs < 8)
-			hs = 8;
+		if (hs < 48)
+			hs = 48;
 		if (hs > 256)
 			hs = 256;
 	}
 	// One-shots use a short grain so the window opens within a millisecond.
 	// Loops keep a longer grain so a low note still has a full period to match.
 	int frame = 1024;
+	if (voice.stretchPeriod >= 2) {
+		frame = voice.stretchPeriod * 8;
+		if (frame < 128)
+			frame = 128;
+		if (frame > 1024)
+			frame = 1024;
+	}
 	if (frame > kStretchFrame)
 		frame = kStretchFrame;
 	if (hs > frame / 2)
@@ -1351,6 +1399,17 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 			nominal += len;
 	}
 	double start = nominal;
+	int phaseLocked = 0;
+	if (voice.stretchHasPrev && voice.stretchPeriodF > 2.f) {
+		double period = (double)voice.stretchPeriodF;
+		double err = (voice.stretchPrevOrigin + (double)hs * dir - nominal) * dir;
+		while (err > period * 0.5)
+			err -= period;
+		while (err < -period * 0.5)
+			err += period;
+		start = nominal + err * dir;
+		phaseLocked = 1;
+	}
 	int overlap = frame - hs;
 	if (overlap > 512)
 		overlap = 512;
@@ -1359,7 +1418,10 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 	int emit = hs * 2;
 	if (emit > frame)
 		emit = frame;
-	if (voice.stretchHasPrev && overlap >= 8) {
+	if (!phaseLocked && voice.stretchHasPrev && overlap >= 8) {
+#ifdef SAMPLER_SELF_TEST
+		double searchT0 = stretchNow();
+#endif
 		// Half a period of an 80 Hz note. The first grain of a note skips
 		// this search, so a chord retrigger does not scan every voice.
 		int radius = 480;
@@ -1370,11 +1432,13 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 			tail0 = 0;
 		const float* tgtL = voice.prevL + tail0;
 		const float* tgtR = voice.prevR + tail0;
-		int period = 0;
-		double periodBest = -1e300;
+		int period = voice.stretchPeriod;
+		int detected = 0;
+		double periodBest = period >= 2 ? 1.0 : -1e300;
+		double periodCorr[481];
 		int loud = 0;
 		double loudE = -1.0;
-		for (int k = 0; k + 64 < overlap; k += 32) {
+		for (int k = 0; period < 2 && k + 64 < overlap; k += 32) {
 			double e = 0.0;
 			for (int j = 0; j < 64; j++)
 				e += (double)tgtL[k + j] * tgtL[k + j] + (double)tgtR[k + j] * tgtR[k + j];
@@ -1383,7 +1447,7 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 				loud = k;
 			}
 		}
-		for (int lag = 8; lag <= 480 && loud + lag + 64 < overlap; lag++) {
+		for (int lag = 1; period < 2 && lag <= 480 && loud + lag + 64 < overlap; lag++) {
 			double dot = 0.0;
 			double e0 = 0.0;
 			double e1 = 0.0;
@@ -1396,73 +1460,147 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 			}
 			double denom = sqrt(e0 * e1);
 			double corr = denom > 1e-12 ? dot / denom : 0.0;
-			if (corr > periodBest) {
+			periodCorr[lag] = corr;
+			if (corr > periodBest)
 				periodBest = corr;
-				period = lag;
+		}
+		// A multiple of the period can correlate as well as the period itself.
+		// The shortest strong lag is the one the search radius should cover.
+		if (period < 2) {
+			int crossings = 0;
+			double firstCross = -1.0;
+			double lastCross = -1.0;
+			int span = voice.stretchFrame;
+			if (span > kStretchFrame)
+				span = kStretchFrame;
+			for (int k = 1; k < span; k++) {
+				float a = voice.prevL[k - 1] + voice.prevR[k - 1];
+				float b = voice.prevL[k] + voice.prevR[k];
+				if (a <= 0.f && b > 0.f) {
+					double frac = (b > a) ? (double)(-a) / (double)(b - a) : 0.0;
+					double at = (double)(k - 1) + frac;
+					if (firstCross < 0.0)
+						firstCross = at;
+					lastCross = at;
+					crossings++;
+				}
+			}
+			if (crossings >= 3 && lastCross > firstCross) {
+				voice.stretchPeriodF = (float)((lastCross - firstCross) / (double)(crossings - 1));
+				period = (int)(voice.stretchPeriodF + 0.5f);
+				periodBest = 1.0;
 			}
 		}
-		if (period >= 8 && periodBest > 0.8) {
+		if (period < 2 && periodBest > 0.8) {
+			int peakLag = 0;
+			double peakCorr = -1e300;
+			for (int lag = 2; lag < 480 && loud + lag + 64 < overlap; lag++) {
+				if (periodCorr[lag] >= periodCorr[lag - 1] && periodCorr[lag] >= periodCorr[lag + 1] && periodCorr[lag] > peakCorr) {
+					peakCorr = periodCorr[lag];
+					peakLag = lag;
+				}
+			}
+			for (int lag = 2; lag < 480 && loud + lag + 64 < overlap; lag++) {
+				if (periodCorr[lag] >= periodCorr[lag - 1] && periodCorr[lag] >= periodCorr[lag + 1] && periodCorr[lag] >= peakCorr - 0.02) {
+					period = lag;
+					break;
+				}
+			}
+			if (period < 2)
+				period = peakLag;
+			detected = period >= 2 ? 1 : 0;
+		}
+		if (period >= 2 && periodBest > 0.8) {
+			// A few periods are enough to line the splice up. Correlating a
+			// long window at every offset is what put 16 voices over budget.
+			int want = period * 4;
+			if (want < 64)
+				want = 64;
+			if (overlap > want)
+				overlap = want;
 			int aligned = (overlap / period) * period;
 			if (aligned >= period)
 				overlap = aligned;
-			(void)period;
+			radius = period * 2;
+			if (radius < 16)
+				radius = 16;
+			if (radius > 480)
+				radius = 480;
+			voice.stretchPeriod = period;
+			if (voice.stretchPeriodF < 2.f)
+				voice.stretchPeriodF = (float)period;
+			if (detected && period > 2 && period < 479) {
+				double c0 = periodCorr[period];
+				double cm = periodCorr[period - 1];
+				double cp = periodCorr[period + 1];
+				double den = cm - 2.0 * c0 + cp;
+				if (fabs(den) > 1e-9) {
+					double df = 0.5 * (cm - cp) / den;
+					if (df > 0.5) df = 0.5;
+					if (df < -0.5) df = -0.5;
+					voice.stretchPeriodF = (float)(period + df);
+				}
+			}
+		}
+		else {
+			radius = 64;
+			if (overlap > 128)
+				overlap = 128;
 		}
 		double eTgt = 0.0;
 		for (int k = 0; k < overlap; k++)
 			eTgt += (double)tgtL[k] * tgtL[k] + (double)tgtR[k] * tgtR[k];
+		// Read the search span once. Scoring every offset used to re-read the
+		// same source samples, and that repeat was the 16-voice block cost.
+		const int stripMax = 2 * 512 + 1024;
+		float stripL[stripMax];
+		float stripR[stripMax];
+		int stripN = 2 * radius + overlap;
+		if (stripN > stripMax)
+			stripN = stripMax;
+		for (int i = 0; i < stripN; i++) {
+			double at = nominal + (dir >= 0.0 ? (double)(i - radius) : (double)(radius - i));
+			float l = 0.f;
+			float r = 0.f;
+			if (!render.looping && (at < 0.0 || at > (double)(length - 1))) {
+				l = 0.f;
+				r = 0.f;
+			}
+			else
+				readWrapped(store, buffer, origin, length, at, render.interp, l, r);
+			stripL[i] = l;
+			stripR[i] = r;
+		}
 		int bestD = 0;
 		double bestC = -1e300;
 		double scoreM = 0.0;
 		double score0 = 0.0;
 		double scoreP = 0.0;
-		for (int d = -radius; d <= radius; d += 4) {
-			double pos = nominal + (double)d;
-			double dot = 0.0;
-			double eCand = 0.0;
-			for (int k = 0; k < overlap; k++) {
-				float l = 0.f;
-				float r = 0.f;
-				double at = pos + (double)k * dir;
-				if (!render.looping && (at < 0.0 || at > (double)(length - 1))) {
-					l = 0.f;
-					r = 0.f;
-				}
-				else
-					readWrapped(store, buffer, origin, length, at, render.interp, l, r);
-				dot += (double)l * tgtL[k] + (double)r * tgtR[k];
-				eCand += (double)l * l + (double)r * r;
-			}
-			double denom = sqrt(eCand * eTgt);
-			double corr = denom > 1e-12 ? dot / denom : 0.0;
-			if (corr > bestC || (corr == bestC && (d < 0 ? -d : d) < (bestD < 0 ? -bestD : bestD))) {
-				bestC = corr;
-				bestD = d;
-			}
-		}
-		// Neighbor scores give a fractional join, which keeps a high tone
-		// from beating against the hop.
 		auto scoreOne = [&](int d) {
-			double pos = nominal + (double)d;
 			double dot = 0.0;
 			double eCand = 0.0;
 			for (int k = 0; k < overlap; k++) {
-				float l = 0.f;
-				float r = 0.f;
-				double at = pos + (double)k * dir;
-				if (!render.looping && (at < 0.0 || at > (double)(length - 1))) {
-					l = 0.f;
-					r = 0.f;
-				}
-				else
-					readWrapped(store, buffer, origin, length, at, render.interp, l, r);
+				int at = dir >= 0.0 ? d + radius + k : radius - d + k;
+				float l = (at >= 0 && at < stripN) ? stripL[at] : 0.f;
+				float r = (at >= 0 && at < stripN) ? stripR[at] : 0.f;
 				dot += (double)l * tgtL[k] + (double)r * tgtR[k];
 				eCand += (double)l * l + (double)r * r;
 			}
 			double denom = sqrt(eCand * eTgt);
 			return denom > 1e-12 ? dot / denom : 0.0;
 		};
+		int dLo = -radius;
+		int dHi = radius;
+		int stride = (dHi - dLo) > 32 ? 4 : 1;
+		for (int d = dLo; d <= dHi; d += stride) {
+			double corr = scoreOne(d);
+			if (corr > bestC || (corr == bestC && (d < 0 ? -d : d) < (bestD < 0 ? -bestD : bestD))) {
+				bestC = corr;
+				bestD = d;
+			}
+		}
 		for (int d = bestD - 3; d <= bestD + 3; d++) {
-			if (d < -radius || d > radius || (d - bestD) % 4 == 0)
+			if (d < -radius || d > radius || (stride > 1 && (d - bestD) % stride == 0))
 				continue;
 			double corr = scoreOne(d);
 			if (corr > bestC) {
@@ -1482,7 +1620,15 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 		if (frac < -0.5)
 			frac = -0.5;
 		start = nominal + (double)bestD + frac;
+		voice.stretchBestD = bestD;
+		voice.stretchLocked = 1;
+#ifdef SAMPLER_SELF_TEST
+		gStretchSearchSec += stretchNow() - searchT0;
+#endif
 	}
+#ifdef SAMPLER_SELF_TEST
+	double readT0 = stretchNow();
+#endif
 	int forward = dir >= 0.0 ? 1 : 0;
 	double cursor = start;
 	for (int i = 0; i < frame; i++) {
@@ -1492,13 +1638,17 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 			r = 0.f;
 		}
 		else if (voice.loopSeam == 0)
-			readWrapped(store, buffer, origin, length, cursor, render.interp, l, r);
+			readWrapped(store, buffer, origin, length, cursor, 1, l, r);
 		else
 			readLoop(voice, store, buffer, origin, length, cursor, render.interp, forward, l, r);
 		voice.stretchL[i] = l;
 		voice.stretchR[i] = r;
 		cursor += dir;
 	}
+#ifdef SAMPLER_SELF_TEST
+	gStretchReadSec += stretchNow() - readT0;
+	double olaT0 = stretchNow();
+#endif
 	int n = voice.ringN > 1 ? voice.ringN : 8192;
 	int base = voice.ringWrote;
 	for (int i = 0; i < emit; i++) {
@@ -1546,6 +1696,10 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 	}
 	else if (render.looping)
 		voice.ringComp = 0.0;
+#ifdef SAMPLER_SELF_TEST
+	gStretchOlaSec += stretchNow() - olaT0;
+	gStretchHops++;
+#endif
 }
 
 static void renderGrain(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR) {

@@ -88,6 +88,10 @@ struct SamplerVoice {
 	double ringRead;
 	double ringComp;
 	int ringCompHold;
+	int stretchPeriod;
+	float stretchPeriodF;
+	int stretchBestD;
+	int stretchLocked;
 	double stretchSrc;
 	int ringWrote;
 	int ringFilled;
@@ -202,6 +206,10 @@ struct SamplerVoice {
 		ringRead = 0.0;
 		ringComp = 0.0;
 		ringCompHold = 0;
+		stretchPeriod = 0;
+		stretchPeriodF = 0.f;
+		stretchBestD = 0;
+		stretchLocked = 0;
 		for (int i = 0; i < 8192; i++) {
 			ringL[i] = 0.f;
 			ringR[i] = 0.f;
