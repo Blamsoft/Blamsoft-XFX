@@ -481,6 +481,9 @@ void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse, int grainPha
 	voice.stretchBestD = 0;
 	voice.stretchLocked = 0;
 	voice.stretchSrc = start;
+	voice.stretchScan = start;
+	voice.stretchOnset = -1.0;
+	voice.stretchEnergy = 0.f;
 	voice.ringWrote = 0;
 	voice.ringFilled = 0;
 	voice.ringGen++;
@@ -1270,6 +1273,9 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 	double dir = render.timeRate < 0.f ? -1.0 : 1.0;
 	if (!voice.ringReady) {
 		voice.stretchSrc = voice.analysis;
+		voice.stretchScan = voice.analysis;
+		voice.stretchOnset = -1.0;
+		voice.stretchEnergy = 0.f;
 		voice.ringRead = 0.0;
 		voice.ringComp = 0.0;
 		voice.ringCompHold = 0;
@@ -1300,6 +1306,19 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 	voice.ringRead += (double)pitch;
 	voice.readPos = voice.stretchSrc;
 	voice.readValid = 1;
+	// The last grain stops on the Speed timeline. A short fade keeps the
+	// end from clicking, and nothing past that point is part of the note.
+	if (!render.looping) {
+		double end = dir >= 0.0 ? (double)(length - 1) : 0.0;
+		double past = (voice.stretchSrc - end) * dir;
+		if (past > 0.0) {
+			float fade = 1.f - (float)(past / 64.0);
+			if (fade < 0.f)
+				fade = 0.f;
+			l *= fade;
+			r *= fade;
+		}
+	}
 	outL = l * voice.level;
 	outR = r * voice.level;
 }
@@ -1423,7 +1442,43 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 		while (err < -period * 0.5)
 			err += period;
 		start = nominal + err * dir;
+		// Stay on the causal side of the Speed playhead. A join ahead of
+		// nominal reads the next transient before the playhead reaches it.
 		phaseLocked = 1;
+	}
+	if (!render.looping) {
+		// Incremental onset scan. A grain that is still before the transient
+		// must not contain any of it.
+		double scanTo = nominal + (dir >= 0.0 ? (double)frame : -(double)frame);
+		if (dir >= 0.0) {
+			if (voice.stretchScan < 0.0)
+				voice.stretchScan = 0.0;
+			while (voice.stretchOnset < 0.0 && voice.stretchScan + 32.0 < scanTo && voice.stretchScan + 32.0 < (double)length) {
+				double e = 0.0;
+				for (int k = 0; k < 32; k++) {
+					float l = 0.f, r = 0.f;
+					readAt(store, buffer, origin, length, (int)voice.stretchScan + k, l, r);
+					e += (double)l * l + (double)r * r;
+				}
+				float now = (float)(e / 32.0);
+				if (voice.stretchEnergy < 1e-6f && now > 1e-4f)
+					voice.stretchOnset = voice.stretchScan;
+				else if (voice.stretchEnergy > 1e-8f && now > voice.stretchEnergy * 8.f && now > 1e-4f)
+					voice.stretchOnset = voice.stretchScan;
+				voice.stretchEnergy = voice.stretchEnergy * 0.5f + now * 0.5f;
+				voice.stretchScan += 32.0;
+			}
+		}
+		if (voice.stretchOnset >= 0.0 && (nominal - voice.stretchOnset) * dir >= 0.0 && (start - voice.stretchOnset) * dir < 0.0) {
+			// The playhead has reached the transient. Start a new grain there
+			// and skip the correlation search.
+			start = voice.stretchOnset;
+			phaseLocked = 0;
+			voice.stretchHasPrev = 0;
+			voice.stretchPeriod = 0;
+			voice.stretchPeriodF = 0.f;
+			voice.stretchOnset = -1.0;
+		}
 	}
 	int overlap = frame - hs;
 	if (overlap > 512)
@@ -1631,6 +1686,12 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 		};
 		int dLo = -radius;
 		int dHi = radius;
+		// Search only at or behind the playhead. A positive offset on a
+		// forward read starts the grain in the future.
+		if (dir >= 0.0)
+			dHi = 0;
+		else
+			dLo = 0;
 		int stride = (dHi - dLo) > 32 ? 4 : 1;
 		for (int d = dLo; d <= dHi; d += stride) {
 			double corr = scoreOne(d);
@@ -1674,6 +1735,12 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 	for (int i = 0; i < frame; i++) {
 		float l, r;
 		if (!render.looping && (cursor < 0.0 || cursor > (double)(length - 1))) {
+			l = 0.f;
+			r = 0.f;
+		}
+		else if (!render.looping && voice.stretchOnset >= 0.0 && (nominal - voice.stretchOnset) * dir < 0.0 && (cursor - voice.stretchOnset) * dir >= 0.0) {
+			// Pre-onset grains keep the previous tail or silence. The
+			// transient itself waits until the playhead arrives.
 			l = 0.f;
 			r = 0.f;
 		}
