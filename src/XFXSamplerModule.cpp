@@ -9010,8 +9010,10 @@ int samplerCheckAll(const char* pluginDir) {
 		rt->params[XFXSamplerModule::SAMPLE_VEL].setValue(0.f);
 		rt->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
 		const int nBuf = 2000;
+		// The restart declick lasts 3 ms. Keep the start marker longer than
+		// that, and read the level after the declick has finished.
 		for (int i = 0; i < nBuf; i++)
-			rt->store.write(0, i, i < 100 ? 0.25f : -0.35f, 0.f);
+			rt->store.write(0, i, i < 800 ? 0.25f : -0.35f, 0.f);
 		const char* engines[] = {"OFF", "RESAMPLE", "STRETCH", "GRANULAR"};
 		const char* modes[] = {"one-shot", "one-shot gated", "loop", "loop gated"};
 		for (int eng = 0; eng < 4; eng++) {
@@ -9042,7 +9044,8 @@ int samplerCheckAll(const char* pluginDir) {
 				}
 				rt->process(pargs);
 				float head = rt->playheadNorm.load(std::memory_order_acquire);
-				for (int i = 0; i < 40; i++)
+				int declick = (int)(0.003f * 48000.f + 0.5f) + 8;
+				for (int i = 0; i < declick; i++)
 					rt->process(pargs);
 				float y = rt->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
 				char msg[160];
@@ -12696,7 +12699,9 @@ int samplerCheckAll(const char* pluginDir) {
 			std::printf("%s late gate read %.1f analysis %.1f loopClock %.1f peak %.3f\n", msg, pos, analysis, clock, peak);
 			fails += samplerFail(g->params[XFXSamplerModule::FN_PLAY].getValue() > 0.5f, msg);
 			fails += samplerFail(pos >= 0.0 && pos < 40.0, msg);
-			fails += samplerFail(analysis > 20.0 && analysis < 2000.0, msg);
+			// The RESAMPLE playhead starts at Start. The first samples stay
+			// inside the opening of the region.
+			fails += samplerFail(analysis >= 0.0 && analysis < 40.0, msg);
 			fails += samplerFail(clock >= 0.0 && clock < 5.0, msg);
 			fails += samplerFail(peak > 2.5f, msg);
 			delete g;
