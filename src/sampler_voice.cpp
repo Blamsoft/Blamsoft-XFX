@@ -1486,9 +1486,33 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 				}
 			}
 			if (crossings >= 3 && lastCross > firstCross) {
-				voice.stretchPeriodF = (float)((lastCross - firstCross) / (double)(crossings - 1));
-				period = (int)(voice.stretchPeriodF + 0.5f);
-				periodBest = 1.0;
+				double mean = (lastCross - firstCross) / (double)(crossings - 1);
+				double prev = firstCross;
+				double worst = 0.0;
+				int seen = 0;
+				for (int k = 1; k < span; k++) {
+					float a = voice.prevL[k - 1] + voice.prevR[k - 1];
+					float b = voice.prevL[k] + voice.prevR[k];
+					if (a <= 0.f && b > 0.f) {
+						double frac = (b > a) ? (double)(-a) / (double)(b - a) : 0.0;
+						double at = (double)(k - 1) + frac;
+						if (seen > 0) {
+							double gap = at - prev;
+							double err = fabs(gap - mean);
+							if (err > worst)
+								worst = err;
+						}
+						prev = at;
+						seen++;
+					}
+				}
+				// Noise has no stable period. Phase-locking it to a bogus
+				// period leaves the spectrum unshifted.
+				if (worst < mean * 0.08) {
+					voice.stretchPeriodF = (float)mean;
+					period = (int)(voice.stretchPeriodF + 0.5f);
+					periodBest = 1.0;
+				}
 			}
 		}
 		if (period < 2 && periodBest > 0.8) {
