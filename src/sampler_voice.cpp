@@ -483,6 +483,7 @@ void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse, int grainPha
 	voice.stretchSrc = start;
 	voice.ringWrote = 0;
 	voice.ringFilled = 0;
+	voice.ringGen++;
 	voice.ringReady = 0;
 	(void)grainPhase;
 	voice.loopSeam = 0;
@@ -1272,37 +1273,41 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 		voice.ringRead = 0.0;
 		voice.ringComp = 0.0;
 		voice.ringCompHold = 0;
-	voice.stretchPeriod = 0;
-	voice.stretchPeriodF = 0.f;
-	voice.stretchBestD = 0;
-	voice.stretchLocked = 0;
+		voice.stretchPeriod = 0;
+		voice.stretchPeriodF = 0.f;
+		voice.stretchBestD = 0;
+		voice.stretchLocked = 0;
 		voice.ringWrote = 0;
 		voice.ringFilled = 0;
+		voice.ringGen++;
 		voice.ringReady = 1;
 		voice.stretchHasPrev = 0;
 		voice.stretchHop = 512;
-		int n = voice.ringN > 1 ? voice.ringN : 8192;
-		for (int i = 0; i < n; i++) {
-			voice.ringL[i] = 0.f;
-			voice.ringR[i] = 0.f;
-			voice.ringW[i] = 0.f;
-		}
 	}
 	// A stretched sample is complete once the hop that finishes its overlap
 	// has been written. The first hop writes a full leading half.
 	int guard = 0;
-	while ((double)voice.ringWrote <= voice.ringRead + voice.ringComp + 2.0 && guard < 64) {
+	while ((double)voice.ringWrote <= voice.ringRead + 2.0 && guard < 64) {
 		wsolaProduceHop(voice, store, buffer, origin, length, render, pitch, speed, dir);
 		guard++;
 	}
 	float l = 0.f;
 	float r = 0.f;
-	readRingSample(voice, voice.ringRead + voice.ringComp, 1, l, r);
+	// Read compensation used to chase the splice lag. That offset changed
+	// every hop, so the resample step was no longer the pitch ratio and a
+	// noise buffer shifted by about half the requested interval.
+	readRingSample(voice, voice.ringRead, 1, l, r);
 	voice.ringRead += (double)pitch;
 	voice.readPos = voice.stretchSrc;
 	voice.readValid = 1;
 	outL = l * voice.level;
 	outR = r * voice.level;
+}
+
+static int ringSlotReady(const SamplerVoice& voice, int idx, int n) {
+	if (voice.ringFilled > n)
+		return 1;
+	return idx >= 0 && idx < voice.ringFilled;
 }
 
 static void readRingSample(const SamplerVoice& voice, double pos, int interp, float& l, float& r) {
@@ -1316,12 +1321,17 @@ static void readRingSample(const SamplerVoice& voice, double pos, int interp, fl
 	int i1 = i0 + 1;
 	if (i1 >= n)
 		i1 = 0;
-	float w0 = voice.ringW[i0] > 1e-6f ? voice.ringW[i0] : 1.f;
-	float w1 = voice.ringW[i1] > 1e-6f ? voice.ringW[i1] : 1.f;
-	float l0 = voice.ringL[i0] / w0;
-	float l1 = voice.ringL[i1] / w1;
-	float r0 = voice.ringR[i0] / w0;
-	float r1 = voice.ringR[i1] / w1;
+	float l0 = 0.f, r0 = 0.f, l1 = 0.f, r1 = 0.f;
+	if (ringSlotReady(voice, i0, n)) {
+		float w0 = voice.ringW[i0] > 1e-6f ? voice.ringW[i0] : 1.f;
+		l0 = voice.ringL[i0] / w0;
+		r0 = voice.ringR[i0] / w0;
+	}
+	if (ringSlotReady(voice, i1, n)) {
+		float w1 = voice.ringW[i1] > 1e-6f ? voice.ringW[i1] : 1.f;
+		l1 = voice.ringL[i1] / w1;
+		r1 = voice.ringR[i1] / w1;
+	}
 	if (interp == 0) {
 		l = l0 + (l1 - l0) * frac;
 		r = r0 + (r1 - r0) * frac;
@@ -1333,12 +1343,17 @@ static void readRingSample(const SamplerVoice& voice, double pos, int interp, fl
 	int i2 = i1 + 1;
 	if (i2 >= n)
 		i2 = 0;
-	float wm = voice.ringW[im] > 1e-6f ? voice.ringW[im] : 1.f;
-	float w2 = voice.ringW[i2] > 1e-6f ? voice.ringW[i2] : 1.f;
-	float lm = voice.ringL[im] / wm;
-	float l2 = voice.ringL[i2] / w2;
-	float rm = voice.ringR[im] / wm;
-	float r2 = voice.ringR[i2] / w2;
+	float lm = 0.f, rm = 0.f, l2 = 0.f, r2 = 0.f;
+	if (ringSlotReady(voice, im, n) && (voice.ringFilled > n || im < i0)) {
+		float wm = voice.ringW[im] > 1e-6f ? voice.ringW[im] : 1.f;
+		lm = voice.ringL[im] / wm;
+		rm = voice.ringR[im] / wm;
+	}
+	if (ringSlotReady(voice, i2, n)) {
+		float w2 = voice.ringW[i2] > 1e-6f ? voice.ringW[i2] : 1.f;
+		l2 = voice.ringL[i2] / w2;
+		r2 = voice.ringR[i2] / w2;
+	}
 	float t = frac;
 	float t2 = t * t;
 	float t3 = t2 * t;
@@ -1507,7 +1522,7 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 					}
 				}
 				// Noise has no stable period. Phase-locking it to a bogus
-				// period leaves the spectrum unshifted.
+				// period shifts the spectrum by the wrong interval.
 				if (worst < mean * 0.08) {
 					voice.stretchPeriodF = (float)mean;
 					period = (int)(voice.stretchPeriodF + 0.5f);
@@ -1551,9 +1566,10 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 			if (radius > 480)
 				radius = 480;
 			voice.stretchPeriod = period;
-			if (voice.stretchPeriodF < 2.f)
-				voice.stretchPeriodF = (float)period;
-			if (detected && period > 2 && period < 479) {
+			// Autocorrelation can peak on filtered noise. Use that period to
+			// narrow the search, and phase-lock only after the crossing check
+			// has already stored a stable period.
+			if (voice.stretchPeriodF > 2.f && detected && period > 2 && period < 479) {
 				double c0 = periodCorr[period];
 				double cm = periodCorr[period - 1];
 				double cp = periodCorr[period + 1];
@@ -1676,14 +1692,19 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 	int n = voice.ringN > 1 ? voice.ringN : 8192;
 	int base = voice.ringWrote;
 	for (int i = 0; i < emit; i++) {
-		int w = (base + i) % n;
-		// Clear a slot only when this absolute position is written for the
-		// first time. Later overlapping grains must add to it, not erase it.
-		if (base + i >= voice.ringFilled) {
+		int abs = base + i;
+		int w = abs % n;
+		// A slot is reused every ring length. Clear it when this absolute
+		// position is new, including the first write after the ring wraps.
+		// Overlapping grains of the same position must add, not erase.
+		if (voice.ringSlotGen[w] != voice.ringGen || voice.ringAbs[w] != abs) {
 			voice.ringL[w] = 0.f;
 			voice.ringR[w] = 0.f;
 			voice.ringW[w] = 0.f;
-			voice.ringFilled = base + i + 1;
+			voice.ringAbs[w] = abs;
+			voice.ringSlotGen[w] = voice.ringGen;
+			if (abs + 1 > voice.ringFilled)
+				voice.ringFilled = abs + 1;
 		}
 		// Fade only across the hop. A full-grain Hann opened too slowly and
 		// moved the start of a pitched one-shot by several milliseconds.
@@ -1708,18 +1729,9 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 	// local splice and must not accumulate into the next nominal position.
 	voice.stretchSrc = nominal + ha * dir;
 	voice.stretchPrevOrigin = start;
-	// The splice can follow the previous grain and fall behind the time
-	// cursor. Read the stretched stream ahead by that lag so the note
-	// still starts on the Speed timeline.
-	double sourceLag = (nominal - start) * dir;
-	if (!render.looping && ha > 1e-6) {
-		if (voice.stretchSrc >= 10800.0)
-			voice.ringCompHold = 1;
-		if (!voice.ringCompHold)
-			voice.ringComp = sourceLag * (double)hs / ha;
-	}
-	else if (render.looping)
-		voice.ringComp = 0.0;
+	// The ring is the synthesis timeline. A splice offset stays inside the
+	// grain. Moving the read pointer to chase that offset changes pitch.
+	voice.ringComp = 0.0;
 #ifdef SAMPLER_SELF_TEST
 	gStretchOlaSec += stretchNow() - olaT0;
 	gStretchHops++;

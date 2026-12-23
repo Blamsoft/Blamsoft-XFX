@@ -95,6 +95,9 @@ struct SamplerVoice {
 	double stretchSrc;
 	int ringWrote;
 	int ringFilled;
+	int ringGen;
+	int ringAbs[8192];
+	int ringSlotGen[8192];
 	int ringReady;
 	uint32_t rng;
 	int grainTimer;
@@ -184,7 +187,9 @@ struct SamplerVoice {
 	float alignW3[kAlignHop];
 	float alignScratchL[kAlignScratch];
 	float alignScratchR[kAlignScratch];
-	SamplerVoice() : phase(0.0), zone(-1), level(1.f), analysis(0.0), stretchAge(0), rng(1), grainTimer(0), blurFill(0), blurHop(0) {
+	SamplerVoice() : phase(0.0), zone(-1), level(1.f), analysis(0.0), stretchAge(0), rng(1), grainTimer(0), blurFill(0), blurHop(0), ringGen(0) {
+		for (int i = 0; i < 8192; i++)
+			ringSlotGen[i] = 0;
 		reset();
 	}
 	void reset() {
@@ -210,14 +215,10 @@ struct SamplerVoice {
 		stretchPeriodF = 0.f;
 		stretchBestD = 0;
 		stretchLocked = 0;
-		for (int i = 0; i < 8192; i++) {
-			ringL[i] = 0.f;
-			ringR[i] = 0.f;
-			ringW[i] = 0.f;
-		}
 		stretchSrc = 0.0;
 		ringWrote = 0;
 		ringFilled = 0;
+		ringGen++;
 		ringReady = 0;
 		loopSeam = 0;
 		loopFadeN = 0;
