@@ -79,6 +79,19 @@ struct SamplerVoice {
 	float stretchR[kStretchFrame];
 	float prevL[kStretchFrame];
 	float prevR[kStretchFrame];
+	// Stretched, pitch-unchanged audio. The resampler reads this at the
+	// pitch ratio, so the WSOLA splice never sees a pitch-spaced hop.
+	float ringL[8192];
+	float ringR[8192];
+	float ringW[8192];
+	int ringN;
+	double ringRead;
+	double ringComp;
+	int ringCompHold;
+	double stretchSrc;
+	int ringWrote;
+	int ringFilled;
+	int ringReady;
 	uint32_t rng;
 	int grainTimer;
 	double grainScanPos;
@@ -185,6 +198,19 @@ struct SamplerVoice {
 		stretchDry = 1;
 		stretchFrame = 1024;
 		stretchHop = 0;
+		ringN = 8192;
+		ringRead = 0.0;
+		ringComp = 0.0;
+		ringCompHold = 0;
+		for (int i = 0; i < 8192; i++) {
+			ringL[i] = 0.f;
+			ringR[i] = 0.f;
+			ringW[i] = 0.f;
+		}
+		stretchSrc = 0.0;
+		ringWrote = 0;
+		ringFilled = 0;
+		ringReady = 0;
 		loopSeam = 0;
 		loopFadeN = 0;
 		loopLaw = 0;

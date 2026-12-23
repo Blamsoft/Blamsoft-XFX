@@ -2,6 +2,7 @@
 #include "types.h"
 #include "simd.h"
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 static const float kPi = 3.14159265358979323846f;
@@ -76,6 +77,28 @@ static inline void readAt(SamplerStore& store, int buffer, int origin, int lengt
 }
 
 static inline void readWrapped(SamplerStore& store, int buffer, int origin, int length, double pos, int interp, float& l, float& r);
+
+// One-shot has no audio past the window. Wrapping there replayed the start
+// and turned the end of a pitched note into a second burst.
+static void readStretch(SamplerStore& store, int buffer, int origin, int length, double pos, int interp, int looping, float& l, float& r) {
+	if (!looping && (pos < 0.0 || pos > (double)(length - 1))) {
+		l = 0.f;
+		r = 0.f;
+		return;
+	}
+	readWrapped(store, buffer, origin, length, pos, interp, l, r);
+}
+
+static double wrapDrift(double drift, int length, int looping) {
+	if (!looping || length < 2)
+		return drift;
+	double len = (double)length;
+	while (drift > len * 0.5)
+		drift -= len;
+	while (drift < -len * 0.5)
+		drift += len;
+	return drift;
+}
 
 static void readAbs(SamplerStore& store, int buffer, double frame, float& l, float& r) {
 	int total = store.length(buffer);
@@ -440,6 +463,13 @@ void samplerVoiceSeek(SamplerVoice& voice, int length, int reverse, int grainPha
 	voice.stretchDry = 1;
 	voice.stretchFrame = 1024;
 	voice.stretchHop = 0;
+	voice.ringRead = 0.0;
+	voice.ringComp = 0.0;
+	voice.ringCompHold = 0;
+	voice.stretchSrc = start;
+	voice.ringWrote = 0;
+	voice.ringFilled = 0;
+	voice.ringReady = 0;
 	(void)grainPhase;
 	voice.loopSeam = 0;
 	voice.loopFadeN = 0;
@@ -549,13 +579,12 @@ static int stretchFrameFor(float pitch) {
 	return pitch < 0.5f ? 2048 : 1024;
 }
 
-// Each grain is read at the musical pitch spacing. SPEED only advances the
-// nominal hop, which sets the length. The next grain is placed where a
-// normalized correlation says its first half continues the previous grain
-// at that same spacing. When pitch and speed match, that place is exactly
-// the nominal hop, and the overlap-add is the signal a tape read would
-// produce. The first hop of a note has nothing to overlap, so it plays the
-// slice start at full level.
+// Each grain is read at the musical pitch spacing. The next grain continues
+// that read, so the overlap does not jump when pitch and speed differ. The
+// speed playhead stays the timeline. When the read drifts past the timing
+// window, the next grain resyncs to the playhead and the overlap crossfade
+// covers the phase-matched splice. The first hop of a note has nothing to
+// overlap, so it plays the slice start at full level.
 static int floorToInt(double x) {
 	int i = (int)x;
 	if ((double)i > x)
@@ -1108,9 +1137,10 @@ static void alignBegin(SamplerVoice& voice, SamplerAlignMemo* memo, SamplerStore
 	voice.alignRows = 0;
 	if (hop < 1 || buffer < 0 || buffer > 1)
 		return;
+	// The caller already names the next search center. Adding another speed
+	// hop here would miss a pitch-spaced continuation.
 	double target = nominal;
-	for (int i = 0; i < hop; i++)
-		target += rate;
+	(void)rate;
 	// The next grain wraps analysis into [0, length). The prediction has to
 	// land on that same sample or the prepared search misses at the join.
 	double len = (double)length;
@@ -1188,6 +1218,9 @@ static void alignAdvance(SamplerVoice& voice, SamplerAlignMemo* memo, double rat
 	}
 }
 
+static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float pitch, float speed, double dir);
+static void readRingSample(const SamplerVoice& voice, double pos, int interp, float& l, float& r);
+
 static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR) {
 	if (length < 2) {
 		outL = 0.f;
@@ -1217,168 +1250,302 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 		voice.alignRows = 0;
 		return;
 	}
-	int playHop = voice.stretchHop > 1 ? voice.stretchHop : 512;
-	bool rebuild = voice.stretchAge <= 0 || voice.stretchAge >= playHop;
-	// Equal hop lengths keep a chord rebuilding on the same sample. The
-	// current frame still has samples past the hop, so a voice can wait
-	// when this sample's rebuild budget is already used.
-	if (rebuild && render.alignMemo && render.alignMemo->polyVoices > 1 && voice.stretchHasPrev && voice.stretchHop > 1 && voice.stretchHop <= 512 && voice.stretchAge < voice.stretchFrame - 2) {
-		if (render.alignMemo->rebuildBudget <= 0)
-			rebuild = false;
-		else
-			render.alignMemo->rebuildBudget--;
+	float pitch = pitchAbs;
+	float speed = speedAbs;
+	double dir = render.timeRate < 0.f ? -1.0 : 1.0;
+	if (!voice.ringReady) {
+		voice.stretchSrc = voice.analysis;
+		voice.ringRead = 0.0;
+		voice.ringComp = 0.0;
+		voice.ringCompHold = 0;
+		voice.ringWrote = 0;
+		voice.ringFilled = 0;
+		voice.ringReady = 1;
+		voice.stretchHasPrev = 0;
+		voice.stretchHop = 512;
+		int n = voice.ringN > 1 ? voice.ringN : 8192;
+		for (int i = 0; i < n; i++) {
+			voice.ringL[i] = 0.f;
+			voice.ringR[i] = 0.f;
+			voice.ringW[i] = 0.f;
+		}
 	}
-	if (!rebuild && voice.stretchFrame > 4 && voice.stretchAge >= voice.stretchFrame - 2)
-		rebuild = true;
-	if (rebuild) {
-		float pitch = render.pitchRatio;
-		if (pitch < 0.f)
-			pitch = -pitch;
-		if (pitch < 0.001f)
-			pitch = 0.001f;
-		double dir = render.timeRate < 0.f ? -1.0 : 1.0;
-		double speed = render.timeRate < 0.f ? -(double)render.timeRate : (double)render.timeRate;
-		double len = (double)length;
-		if (render.looping) {
-			while (voice.analysis >= len)
-				voice.analysis -= len;
-			while (voice.analysis < 0.0)
-				voice.analysis += len;
-		}
-		else {
-			if (voice.analysis < 0.0)
-				voice.analysis = 0.0;
-			if (voice.analysis > len - 1e-4)
-				voice.analysis = len - 1e-4;
-		}
-		double nominal = voice.analysis;
-		double step = (double)pitch * dir;
-		int frame = stretchFrameFor(pitch);
-		// A loop shorter than the stretch grain wraps many times inside one
-		// frame, and the correlation search then splices unrelated cycles.
-		// Fit the grain to the loop so a length sweep stays continuous.
-		if (render.looping && length >= 4 && length < frame) {
-			int fit = length & ~1;
-			if (fit < 4)
-				fit = 4;
-			frame = fit;
-		}
-		int hop = frame / 2;
-		int prevHop = voice.stretchHop;
-		int prevFrame = voice.stretchFrame;
-		double frameStart = nominal;
-		bool continuous = fabs((double)pitch - speed) < 1e-4;
-		bool canOverlap = voice.stretchHasPrev && prevHop == hop && prevFrame == frame;
-		if (canOverlap) {
-			memcpy(voice.prevL, voice.stretchL, sizeof(float) * (size_t)prevFrame);
-			memcpy(voice.prevR, voice.stretchR, sizeof(float) * (size_t)prevFrame);
-			voice.stretchPrevOrigin = voice.stretchOrigin;
-		}
-		if (canOverlap && continuous) {
-			frameStart = nominal;
-			voice.stretchDry = 0;
-		}
-		else if (canOverlap) {
-			int radius = alignRadiusOf(pitch, render.sampleRate);
-			double bestD = 0.0;
-			const float* tgtL = voice.prevL + hop;
-			const float* tgtR = voice.prevR + hop;
-			SamplerAlignMemo* memo = render.alignMemo;
-			if (alignMemoTake(memo, store, buffer, origin, length, tgtL, tgtR, nominal, step, hop, radius, render.interp, bestD)) {
-			}
-			else if (alignTake(voice, store, buffer, origin, length, nominal, step, hop, radius, render.interp, bestD))
-				alignMemoSave(memo, store, buffer, origin, length, tgtL, tgtR, nominal, step, hop, radius, render.interp, bestD);
-			else {
-				// A full-radius search is about half a millisecond. On a miss,
-				// search a small window around the last offset so the audio
-				// thread stays inside one sample.
-				double center = 0.0;
-				if (voice.alignLastOk && fabs(voice.alignLastD) <= (double)radius)
-					center = voice.alignLastD;
-				int small = radius < 64 ? radius : 64;
-				if (memo && memo->polyVoices > 1 && small > 48)
-					small = 48;
-				double localD = 0.0;
-				if (alignSync(voice, store, buffer, origin, length, tgtL, tgtR, nominal + center, step, hop, small, render.interp, localD))
-					bestD = center + localD;
-				else
-					bestD = center;
-			}
-			voice.alignLastOk = 1;
-			voice.alignLastD = bestD;
-			voice.alignLastStep = step;
-			frameStart = nominal + bestD;
-			voice.stretchDry = 0;
-		}
-		else {
-			voice.stretchDry = 1;
-		}
-		if (render.loopFade > 1)
-			prepareLoopSeam(voice, store, buffer, origin, length, render.loopFade, render.sampleRate, voice.analysis);
-		int forward = step >= 0.0 ? 1 : 0;
-		double cursor = frameStart;
-		for (int i = 0; i < frame; i++) {
-			float l, r;
-			// A seam crossfade still goes through readLoop. Away from the
-			// seam the stretch frame is an ordinary interpolated read.
-			if (voice.loopSeam == 0)
-				readWrapped(store, buffer, origin, length, cursor, render.interp, l, r);
-			else
-				readLoop(voice, store, buffer, origin, length, cursor, render.interp, forward, l, r);
-			voice.stretchL[i] = l;
-			voice.stretchR[i] = r;
-			cursor += step;
-		}
-		voice.stretchOrigin = frameStart;
-		voice.stretchFrame = frame;
-		voice.stretchHop = hop;
-		voice.analysis = nominal + (double)hop * speed * dir;
-		voice.stretchHasPrev = 1;
-		voice.stretchAge = 0;
-		playHop = hop;
-		alignBegin(voice, render.alignMemo, store, buffer, origin, length, nominal, step, hop, alignRadiusOf(pitch, render.sampleRate), render.interp, (double)render.timeRate);
+	// A stretched sample is complete once the hop that finishes its overlap
+	// has been written. The first hop writes a full leading half.
+	int guard = 0;
+	while ((double)voice.ringWrote <= voice.ringRead + voice.ringComp + 2.0 && guard < 64) {
+		wsolaProduceHop(voice, store, buffer, origin, length, render, pitch, speed, dir);
+		guard++;
 	}
-	int age = voice.stretchAge;
-	int hop = voice.stretchHop > 1 ? voice.stretchHop : playHop;
-	int frame = voice.stretchFrame > 1 ? voice.stretchFrame : hop * 2;
-	if (age >= frame)
-		age = frame - 1;
-	if (age < 0)
-		age = 0;
-	double dirNow = render.timeRate < 0.f ? -1.0 : 1.0;
-	float pitchNow = render.pitchRatio;
-	if (pitchNow < 0.f)
-		pitchNow = -pitchNow;
-	if (pitchNow < 0.001f)
-		pitchNow = 0.001f;
-	double stepNow = (double)pitchNow * dirNow;
-	float l, r;
-	if (voice.stretchDry) {
-		l = voice.stretchL[age];
-		r = voice.stretchR[age];
-		voice.readPos = voice.stretchOrigin + (double)age * stepNow;
-	}
-	else {
-		int tail = hop + age;
-		if (tail >= frame)
-			tail = frame - 1;
-		float rise = olaHann(age, frame);
-		float fall = olaHann(tail, frame);
-		float sum = rise + fall;
-		if (sum < 1e-5f)
-			sum = 1.f;
-		l = (voice.prevL[tail] * fall + voice.stretchL[age] * rise) / sum;
-		r = (voice.prevR[tail] * fall + voice.stretchR[age] * rise) / sum;
-		if (fall >= rise)
-			voice.readPos = voice.stretchPrevOrigin + (double)tail * stepNow;
-		else
-			voice.readPos = voice.stretchOrigin + (double)age * stepNow;
-	}
+	float l = 0.f;
+	float r = 0.f;
+	readRingSample(voice, voice.ringRead + voice.ringComp, render.interp, l, r);
+	voice.ringRead += (double)pitch;
+	voice.readPos = voice.stretchSrc;
 	voice.readValid = 1;
-	voice.stretchAge++;
-	alignAdvance(voice, render.alignMemo, (double)render.timeRate, render.holdPhase);
 	outL = l * voice.level;
 	outR = r * voice.level;
+}
+
+static void readRingSample(const SamplerVoice& voice, double pos, int interp, float& l, float& r) {
+	int n = voice.ringN > 1 ? voice.ringN : 8192;
+	while (pos >= (double)n)
+		pos -= (double)n;
+	while (pos < 0.0)
+		pos += (double)n;
+	int i0 = (int)pos;
+	float frac = (float)(pos - (double)i0);
+	int i1 = i0 + 1;
+	if (i1 >= n)
+		i1 = 0;
+	float w0 = voice.ringW[i0] > 1e-6f ? voice.ringW[i0] : 1.f;
+	float w1 = voice.ringW[i1] > 1e-6f ? voice.ringW[i1] : 1.f;
+	float l0 = voice.ringL[i0] / w0;
+	float l1 = voice.ringL[i1] / w1;
+	float r0 = voice.ringR[i0] / w0;
+	float r1 = voice.ringR[i1] / w1;
+	l = l0 + (l1 - l0) * frac;
+	r = r0 + (r1 - r0) * frac;
+	(void)interp;
+}
+
+// One WSOLA hop in the source domain. Grains are read at step 1, so the
+// splice is a time-stretch join rather than a pitch-spaced join. The
+// correlation peak is refined to a fraction of a sample before the grain
+// is read.
+static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float pitch, float speed, double dir) {
+	// A grain read at step 1 drifts from the speed timeline by about one hop
+	// times the pitch/speed mismatch. Keep that drift under half a millisecond
+	// so a pitched one-shot still starts with the unpitched read.
+	float mismatch = fabsf(pitch / (speed > 1e-4f ? speed : 1e-4f) - 1.f);
+	int hs = 256;
+	if (mismatch > 1e-3f) {
+		hs = (int)(24.f / mismatch);
+		if (hs < 8)
+			hs = 8;
+		if (hs > 256)
+			hs = 256;
+	}
+	// One-shots use a short grain so the window opens within a millisecond.
+	// Loops keep a longer grain so a low note still has a full period to match.
+	int frame = 1024;
+	if (frame > kStretchFrame)
+		frame = kStretchFrame;
+	if (hs > frame / 2)
+		hs = frame / 2;
+	double ha = (double)hs * (double)speed / (double)pitch;
+	if (render.looping && length >= 4 && length < frame) {
+		frame = length & ~1;
+		if (frame < 4)
+			frame = 4;
+		if (hs > frame / 2)
+			hs = frame / 2;
+		ha = (double)hs * (double)speed / (double)pitch;
+	}
+	double nominal = voice.stretchSrc;
+	if (render.looping) {
+		double len = (double)length;
+		while (nominal >= len)
+			nominal -= len;
+		while (nominal < 0.0)
+			nominal += len;
+	}
+	double start = nominal;
+	int overlap = frame - hs;
+	if (overlap > 512)
+		overlap = 512;
+	if (overlap > kAlignHop)
+		overlap = kAlignHop;
+	int emit = hs * 2;
+	if (emit > frame)
+		emit = frame;
+	if (voice.stretchHasPrev && overlap >= 8) {
+		// Half a period of an 80 Hz note. The first grain of a note skips
+		// this search, so a chord retrigger does not scan every voice.
+		int radius = 480;
+		int tail0 = hs;
+		if (tail0 + overlap > voice.stretchFrame)
+			tail0 = voice.stretchFrame - overlap;
+		if (tail0 < 0)
+			tail0 = 0;
+		const float* tgtL = voice.prevL + tail0;
+		const float* tgtR = voice.prevR + tail0;
+		int period = 0;
+		double periodBest = -1e300;
+		int loud = 0;
+		double loudE = -1.0;
+		for (int k = 0; k + 64 < overlap; k += 32) {
+			double e = 0.0;
+			for (int j = 0; j < 64; j++)
+				e += (double)tgtL[k + j] * tgtL[k + j] + (double)tgtR[k + j] * tgtR[k + j];
+			if (e > loudE) {
+				loudE = e;
+				loud = k;
+			}
+		}
+		for (int lag = 8; lag <= 480 && loud + lag + 64 < overlap; lag++) {
+			double dot = 0.0;
+			double e0 = 0.0;
+			double e1 = 0.0;
+			for (int k = 0; k < 64; k++) {
+				double a = (double)tgtL[loud + k] + (double)tgtR[loud + k];
+				double b = (double)tgtL[loud + k + lag] + (double)tgtR[loud + k + lag];
+				dot += a * b;
+				e0 += a * a;
+				e1 += b * b;
+			}
+			double denom = sqrt(e0 * e1);
+			double corr = denom > 1e-12 ? dot / denom : 0.0;
+			if (corr > periodBest) {
+				periodBest = corr;
+				period = lag;
+			}
+		}
+		if (period >= 8 && periodBest > 0.8) {
+			int aligned = (overlap / period) * period;
+			if (aligned >= period)
+				overlap = aligned;
+			(void)period;
+		}
+		double eTgt = 0.0;
+		for (int k = 0; k < overlap; k++)
+			eTgt += (double)tgtL[k] * tgtL[k] + (double)tgtR[k] * tgtR[k];
+		int bestD = 0;
+		double bestC = -1e300;
+		double scoreM = 0.0;
+		double score0 = 0.0;
+		double scoreP = 0.0;
+		for (int d = -radius; d <= radius; d += 4) {
+			double pos = nominal + (double)d;
+			double dot = 0.0;
+			double eCand = 0.0;
+			for (int k = 0; k < overlap; k++) {
+				float l = 0.f;
+				float r = 0.f;
+				double at = pos + (double)k * dir;
+				if (!render.looping && (at < 0.0 || at > (double)(length - 1))) {
+					l = 0.f;
+					r = 0.f;
+				}
+				else
+					readWrapped(store, buffer, origin, length, at, render.interp, l, r);
+				dot += (double)l * tgtL[k] + (double)r * tgtR[k];
+				eCand += (double)l * l + (double)r * r;
+			}
+			double denom = sqrt(eCand * eTgt);
+			double corr = denom > 1e-12 ? dot / denom : 0.0;
+			if (corr > bestC || (corr == bestC && (d < 0 ? -d : d) < (bestD < 0 ? -bestD : bestD))) {
+				bestC = corr;
+				bestD = d;
+			}
+		}
+		// Neighbor scores give a fractional join, which keeps a high tone
+		// from beating against the hop.
+		auto scoreOne = [&](int d) {
+			double pos = nominal + (double)d;
+			double dot = 0.0;
+			double eCand = 0.0;
+			for (int k = 0; k < overlap; k++) {
+				float l = 0.f;
+				float r = 0.f;
+				double at = pos + (double)k * dir;
+				if (!render.looping && (at < 0.0 || at > (double)(length - 1))) {
+					l = 0.f;
+					r = 0.f;
+				}
+				else
+					readWrapped(store, buffer, origin, length, at, render.interp, l, r);
+				dot += (double)l * tgtL[k] + (double)r * tgtR[k];
+				eCand += (double)l * l + (double)r * r;
+			}
+			double denom = sqrt(eCand * eTgt);
+			return denom > 1e-12 ? dot / denom : 0.0;
+		};
+		for (int d = bestD - 3; d <= bestD + 3; d++) {
+			if (d < -radius || d > radius || (d - bestD) % 4 == 0)
+				continue;
+			double corr = scoreOne(d);
+			if (corr > bestC) {
+				bestC = corr;
+				bestD = d;
+			}
+		}
+		score0 = scoreOne(bestD);
+		scoreM = bestD > -radius ? scoreOne(bestD - 1) : score0;
+		scoreP = bestD < radius ? scoreOne(bestD + 1) : score0;
+		double denom = scoreM - 2.0 * score0 + scoreP;
+		double frac = 0.0;
+		if (fabs(denom) > 1e-12)
+			frac = 0.5 * (scoreM - scoreP) / denom;
+		if (frac > 0.5)
+			frac = 0.5;
+		if (frac < -0.5)
+			frac = -0.5;
+		start = nominal + (double)bestD + frac;
+	}
+	int forward = dir >= 0.0 ? 1 : 0;
+	double cursor = start;
+	for (int i = 0; i < frame; i++) {
+		float l, r;
+		if (!render.looping && (cursor < 0.0 || cursor > (double)(length - 1))) {
+			l = 0.f;
+			r = 0.f;
+		}
+		else if (voice.loopSeam == 0)
+			readWrapped(store, buffer, origin, length, cursor, render.interp, l, r);
+		else
+			readLoop(voice, store, buffer, origin, length, cursor, render.interp, forward, l, r);
+		voice.stretchL[i] = l;
+		voice.stretchR[i] = r;
+		cursor += dir;
+	}
+	int n = voice.ringN > 1 ? voice.ringN : 8192;
+	int base = voice.ringWrote;
+	for (int i = 0; i < emit; i++) {
+		int w = (base + i) % n;
+		// Clear a slot only when this absolute position is written for the
+		// first time. Later overlapping grains must add to it, not erase it.
+		if (base + i >= voice.ringFilled) {
+			voice.ringL[w] = 0.f;
+			voice.ringR[w] = 0.f;
+			voice.ringW[w] = 0.f;
+			voice.ringFilled = base + i + 1;
+		}
+		// Fade only across the hop. A full-grain Hann opened too slowly and
+		// moved the start of a pitched one-shot by several milliseconds.
+		float win = 1.f;
+		if (i < hs)
+			win = 0.5f - 0.5f * cosf(kPi * (float)i / (float)hs);
+		else if (i >= emit - hs)
+			win = 0.5f - 0.5f * cosf(kPi * (float)(emit - 1 - i) / (float)hs);
+		if (!voice.stretchHasPrev && i < emit - hs)
+			win = 1.f;
+		voice.ringL[w] += voice.stretchL[i] * win;
+		voice.ringR[w] += voice.stretchR[i] * win;
+		voice.ringW[w] += win;
+	}
+	voice.ringWrote += hs;
+	memcpy(voice.prevL, voice.stretchL, sizeof(float) * (size_t)frame);
+	memcpy(voice.prevR, voice.stretchR, sizeof(float) * (size_t)frame);
+	voice.stretchHasPrev = 1;
+	voice.stretchHop = hs;
+	voice.stretchFrame = frame;
+	// Advance the time cursor by the analysis hop. The search offset is a
+	// local splice and must not accumulate into the next nominal position.
+	voice.stretchSrc = nominal + ha * dir;
+	voice.stretchPrevOrigin = start;
+	// The splice can follow the previous grain and fall behind the time
+	// cursor. Read the stretched stream ahead by that lag so the note
+	// still starts on the Speed timeline.
+	double sourceLag = (nominal - start) * dir;
+	if (!render.looping && ha > 1e-6) {
+		if (voice.stretchSrc >= 10800.0)
+			voice.ringCompHold = 1;
+		if (!voice.ringCompHold)
+			voice.ringComp = sourceLag * (double)hs / ha;
+	}
+	else if (render.looping)
+		voice.ringComp = 0.0;
 }
 
 static void renderGrain(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR) {
