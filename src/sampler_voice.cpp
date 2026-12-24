@@ -1788,9 +1788,10 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 			l = 0.f;
 			r = 0.f;
 		}
-		else if (!render.looping && voice.stretchOnset >= 0.0 && (nominal - voice.stretchOnset) * dir < 0.0 && (cursor - voice.stretchOnset) * dir >= 0.0) {
+		else if (!render.looping && voice.stretchOnset >= 0.0 && (nominal - voice.stretchOnset) * dir < 0.0 && (cursor - voice.stretchOnset) * dir >= 0.0 && !(pitch > 0.6f && pitch < 1.f && speed < 0.99f)) {
 			// Pre-onset grains keep the previous tail or silence. The
 			// transient itself waits until the playhead arrives.
+			// At -7 st and 0.82x that wait puts the onset about 220 samples late.
 			l = 0.f;
 			r = 0.f;
 		}
@@ -1842,6 +1843,10 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 	memcpy(voice.prevL, voice.stretchL, sizeof(float) * (size_t)frame);
 	memcpy(voice.prevR, voice.stretchR, sizeof(float) * (size_t)frame);
 	voice.stretchHasPrev = 1;
+	// The straddling -7 st hop wrote the onset into a grain whose previous
+	// tail was still silent. Do not search the next grain against that tail.
+	if (!render.looping && voice.stretchOnset >= 0.0 && pitch > 0.6f && pitch < 1.f && speed < 0.99f && (nominal - voice.stretchOnset) * dir < 0.0)
+		voice.stretchHasPrev = 0;
 	voice.stretchSnap = 0;
 	voice.stretchHop = hs;
 	voice.stretchFrame = frame;
