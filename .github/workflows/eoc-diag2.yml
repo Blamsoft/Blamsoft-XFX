@@ -1,0 +1,79 @@
+# Build the two mac-arm64 bisect plugins.
+# A is f53def3 with only the version label changed.
+# B is Beta 9 ebb965e plus only the diag1 logging, with its own version label.
+
+name: EOC diag2
+
+on:
+  push:
+    branches:
+      - cursor/eoc-diag2-ba1f
+  workflow_dispatch:
+
+env:
+  RACK_SDK_VERSION: "2.6.4"
+
+jobs:
+  mac:
+    name: diag2 mac-arm64
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install tools
+        run: brew install jq zstd
+
+      - name: Save the diagnostic logging patch
+        run: git diff f53def3 87fdc13 -- src/XFXSamplerModule.cpp > "$RUNNER_TEMP/diag-logging.patch"
+
+      - name: Download Rack SDK mac-arm64
+        run: |
+          curl -fL -o rack-sdk.zip "https://vcvrack.com/downloads/Rack-SDK-${RACK_SDK_VERSION}-mac-arm64.zip"
+          unzip -q rack-sdk.zip
+          test -f Rack-SDK/plugin.mk
+
+      - name: Build candidate A
+        run: |
+          set -eu
+          git checkout --force f53def3
+          sed -i '' 's/"version": "2.0.7-beta9"/"version": "2.0.7-beta9-diag2a"/' plugin.json
+          grep -q '2.0.7-beta9-diag2a' plugin.json
+          git diff --stat f53def3 -- plugin.json src/XFXSamplerModule.cpp
+          rm -rf build plugin.dylib dist
+          make -j"$(sysctl -n hw.ncpu)" dist RACK_DIR="$PWD/Rack-SDK"
+          lipo -info dist/Blamsoft-XFX/plugin.dylib | grep -q arm64
+          mkdir -p "$RUNNER_TEMP/pkgs"
+          cp dist/*-mac-arm64.vcvplugin "$RUNNER_TEMP/pkgs/"
+          ls -l "$RUNNER_TEMP/pkgs/"
+          shasum -a 256 "$RUNNER_TEMP/pkgs/"*diag2a*
+
+      - name: Build candidate B
+        run: |
+          set -eu
+          git checkout --force ebb965e
+          git apply "$RUNNER_TEMP/diag-logging.patch"
+          sed -i '' 's/"version": "2.0.7-beta9"/"version": "2.0.7-beta9-diag2b"/' plugin.json
+          grep -q '2.0.7-beta9-diag2b' plugin.json
+          echo "B source diff vs ebb965e"
+          git diff --stat ebb965e -- plugin.json src/XFXSamplerModule.cpp
+          git diff ebb965e -- src/XFXSamplerModule.cpp | grep -E '^[+-]' | grep -v '^[+-][+-][+-]' | grep -E 'onSampleRateChange|sampleRateHeld|held =' && exit 1 || true
+          rm -rf build plugin.dylib dist
+          make -j"$(sysctl -n hw.ncpu)" dist RACK_DIR="$PWD/Rack-SDK"
+          lipo -info dist/Blamsoft-XFX/plugin.dylib | grep -q arm64
+          cp dist/*-mac-arm64.vcvplugin "$RUNNER_TEMP/pkgs/"
+          ls -l "$RUNNER_TEMP/pkgs/"
+          shasum -a 256 "$RUNNER_TEMP/pkgs/"*diag2b*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Blamsoft-XFX-2.0.7-beta9-diag2a-mac-arm64
+          path: ${{ runner.temp }}/pkgs/*diag2a*.vcvplugin
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Blamsoft-XFX-2.0.7-beta9-diag2b-mac-arm64
+          path: ${{ runner.temp }}/pkgs/*diag2b*.vcvplugin
+          if-no-files-found: error

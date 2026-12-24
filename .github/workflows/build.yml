@@ -17,6 +17,9 @@ env:
 jobs:
   mac:
     name: mac
+    # The bisect branch builds its own mac-arm64 plugins. A second macOS job
+    # on the same push can sit in the queue until the runner wait expires.
+    if: github.ref != 'refs/heads/cursor/eoc-diag2-ba1f'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
