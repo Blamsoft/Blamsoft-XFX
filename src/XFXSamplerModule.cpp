@@ -540,6 +540,8 @@ struct XFXSamplerModule : Module {
 	// One normalized playhead per voice. Written on the audio thread, read
 	// by the display. -1 means that voice is silent.
 	std::atomic<float> playheadCh[kSamplerVoices];
+	// Samples the one-shot reader has sat on the last frame without EOC.
+	int endHold[kSamplerVoices];
 	int swapLeft;
 	int swapTotal;
 	int swapBuffer;
@@ -1117,6 +1119,7 @@ struct XFXSamplerModule : Module {
 			seamPhase[c] = 0.0;
 			glideRate[c] = 1.f;
 			glidePitch[c] = 1.f;
+			endHold[c] = 0;
 		}
 		lastEngine = -1;
 		lastPlayMode = -1;
@@ -5027,6 +5030,7 @@ struct XFXSamplerModule : Module {
 					voices[c].tailR = voices[c].lastR;
 				}
 				samplerVoiceSeek(voices[c], voiceWinNow, motionSign < 0, (c / 2) * 128);
+				endHold[c] = 0;
 			}
 			// The clock phase keeps counting while the voice is idle. A gate
 			// rise or PLAY starts at Start. The fit rate, not that phase,
@@ -5200,12 +5204,34 @@ struct XFXSamplerModule : Module {
 				}
 				if (step < 1e-4f)
 					step = 1e-4f;
+				double playedBefore = voices[c].played;
 				voices[c].played += (double)step;
 				bool loopHeld = playMode == kModeLoopGate && gate && !gateStopsAtEnd;
 				// Release can finish on the last sample before `played` lands on `win`.
+				// The reader clamp holds a one-shot at endWin - 1e-4. Use that same
+				// limit here, and treat a played count that does not advance as the end.
 				bool reachedEnd = voices[c].played >= (double)endWin - (double)step;
 				if (loopHeld)
 					reachedEnd = voices[c].played >= (double)endWin;
+				if (!loopHeld && voices[c].readValid && voices[c].readPos >= (double)endWin - 1e-4)
+					reachedEnd = true;
+				if (!loopHeld && !(voices[c].played > playedBefore))
+					reachedEnd = true;
+				if (!loopHeld && (playMode == kModeOneShot || playMode == kModeOneShotGate)) {
+					// The tape reader holds on the last frame until played catches up.
+					// If that hold lasts longer than twice the end fade, fire EOC anyway.
+					bool held = voices[c].readValid && voices[c].readPos >= (double)endWin - 1e-4;
+					if (held && voices[c].endTrig <= 0) {
+						endHold[c]++;
+						int fade = relN;
+						if (fade < 1)
+							fade = 1;
+						if (endHold[c] > fade * 2)
+							reachedEnd = true;
+					}
+					else
+						endHold[c] = 0;
+				}
 				if (reachedEnd) {
 					if (voices[c].endTrig <= 0) {
 						voices[c].endTrig = (int)(0.005f * args.sampleRate);
@@ -16076,6 +16102,77 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(eoc, "EOC fires when speed drops before a one-shot ends");
 		fails += samplerFail(drop->voices[0].envStage == 0, "a one-shot still stops after a speed drop");
 		delete drop;
+	}
+	{
+		// Below 1x the reader holds on the last frame. EOC must still fire
+		// when the played count is kept behind that held playhead.
+		XFXSamplerModule* held = new XFXSamplerModule;
+		held->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+		held->params[XFXSamplerModule::PLAY_ENGINE].setValue(0.f);
+		held->params[XFXSamplerModule::PLAY_SPEED].setValue(0.89f);
+		held->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+		held->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+		held->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		held->outputs[XFXSamplerModule::TRIG_OUTPUT].channels = 1;
+		held->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+		for (int i = 0; i < 2400; i++)
+			held->store.write(0, i, 0.3f, 0.3f);
+		held->store.setLength(0, 2400);
+		held->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		held->process(pargs);
+		held->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		bool eoc = false;
+		for (int i = 0; i < 8000; i++) {
+			held->process(pargs);
+			if (held->voices[0].readValid && held->voices[0].readPos >= 2400.0 - 1e-4) {
+				// Keep the played count short of the usual end threshold.
+				held->voices[0].played = 2000.0;
+			}
+			if (held->outputs[XFXSamplerModule::TRIG_OUTPUT].getVoltage(0) > 5.f)
+				eoc = true;
+			if (eoc)
+				break;
+		}
+		fails += samplerFail(eoc, "EOC fires if the playhead holds on the last frame");
+		delete held;
+	}
+	{
+		// A grid of sub-unity speeds must each finish a one-shot with EOC.
+		int missed = 0;
+		for (int s = 0; s < 12; s++) {
+			float speed = 0.50f + 0.04f * (float)s;
+			XFXSamplerModule* grid = new XFXSamplerModule;
+			grid->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+			grid->params[XFXSamplerModule::PLAY_ENGINE].setValue(0.f);
+			grid->params[XFXSamplerModule::PLAY_SPEED].setValue(speed);
+			grid->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+			grid->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+			grid->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+			grid->outputs[XFXSamplerModule::TRIG_OUTPUT].channels = 1;
+			grid->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+			grid->inputs[XFXSamplerModule::VOCT_INPUT].channels = 1;
+			grid->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(-2.f / 12.f, 0);
+			int frames = 1800 + s * 17;
+			for (int i = 0; i < frames; i++)
+				grid->store.write(0, i, 0.25f, 0.25f);
+			grid->store.setLength(0, frames);
+			grid->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+			grid->process(pargs);
+			grid->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+			bool eoc = false;
+			int limit = (int)((float)frames / (speed * 0.8f)) + 4800;
+			for (int i = 0; i < limit; i++) {
+				grid->process(pargs);
+				if (grid->outputs[XFXSamplerModule::TRIG_OUTPUT].getVoltage(0) > 5.f) {
+					eoc = true;
+					break;
+				}
+			}
+			if (!eoc)
+				missed++;
+			delete grid;
+		}
+		fails += samplerFail(missed == 0, "one-shot EOC fires across a grid of speeds below 1x");
 	}
 	{
 		// Fit length is a loop beat count. It needs Loop mode and SYNC.
