@@ -1664,7 +1664,14 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 		auto scoreOne = [&](int d) {
 			double dot = 0.0;
 			double eCand = 0.0;
-			for (int k = 0; k < overlap; k++) {
+			int scoreN = overlap;
+			// At -12 st and speed 1 the analysis hop is exactly twice the
+			// synthesis hop. A full-window search walks the drum spectrum to
+			// -10.56 st. A short window keeps that case on the playhead.
+			float hopRatio = pitch > 1.0e-4f ? speed / pitch : 1.f;
+			if (voice.stretchPeriodF <= 2.f && hopRatio > 1.9f && hopRatio < 2.1f && scoreN > 48)
+				scoreN = 48;
+			for (int k = 0; k < scoreN; k++) {
 				int at = dir >= 0.0 ? d + radius + k : radius - d + k;
 				float l = (at >= 0 && at < stripN) ? stripL[at] : 0.f;
 				float r = (at >= 0 && at < stripN) ? stripR[at] : 0.f;
@@ -1756,7 +1763,26 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 	}
 	int forward = dir >= 0.0 ? 1 : 0;
 	double cursor = start;
-	for (int i = 0; i < frame; i++) {
+	int direct = 0;
+	// A one-shot grain that starts on a sample and stays inside one page
+	// can be copied directly. A retrigger reads a full grain this way.
+	int startIndex = (int)start;
+	if (!render.looping && voice.loopSeam == 0 && voice.stretchOnset < 0.0 && dir == 1.0 && start == (double)startIndex && startIndex >= 0 && startIndex + frame <= length) {
+		int phys = store.physical(buffer, origin + startIndex);
+		int pageIndex = phys / kPageFrames;
+		int offset = phys - pageIndex * kPageFrames;
+		if (pageIndex >= 0 && pageIndex < kMaxPages && offset + frame <= kPageFrames) {
+			SamplerPage* page = store.buf[buffer].pages[pageIndex];
+			if (page) {
+				for (int i = 0; i < frame; i++) {
+					voice.stretchL[i] = page->left[offset + i];
+					voice.stretchR[i] = page->right[offset + i];
+				}
+				direct = 1;
+			}
+		}
+	}
+	for (int i = 0; direct ? 0 : i < frame; i++) {
 		float l, r;
 		if (!render.looping && (cursor < 0.0 || cursor > (double)(length - 1))) {
 			l = 0.f;
