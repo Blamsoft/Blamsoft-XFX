@@ -1,0 +1,101 @@
+# mac-arm64 EOC sweep and the diagnostic plugin build.
+# One Apple Silicon job, so the sweep and the package do not compete for
+# two macOS runners. macos-14 is rejected for this repository; macos-latest
+# is the runner that already builds the mac-arm64 package.
+
+name: EOC mac-arm64
+
+on:
+  push:
+    branches:
+      - diag/eoc-georg
+  workflow_dispatch:
+
+env:
+  RACK_SDK_VERSION: "2.6.4"
+
+jobs:
+  mac:
+    name: eoc sweep and diag mac-arm64
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install tools
+        run: brew install jq zstd
+
+      - name: Save the sweep driver
+        run: cp tests/eoc_mac_sweep.cpp "$RUNNER_TEMP/eoc_mac_sweep.cpp"
+
+      - name: Download Rack SDK mac-arm64
+        run: |
+          curl -fL -o rack-sdk.zip "https://vcvrack.com/downloads/Rack-SDK-${RACK_SDK_VERSION}-mac-arm64.zip"
+          unzip -q rack-sdk.zip
+          test -f Rack-SDK/plugin.mk
+          test -f Rack-SDK/libRack.dylib
+
+      - name: Download loop 05
+        run: |
+          set -eu
+          curl -fL -o /tmp/advent.zip "https://www.dl.dropboxusercontent.com/s/fi/zz762dg6zxmtqexjvgcoa/Antidote-Audio-Advent-2018-Mega-Pack.zip?rlkey=3u7dmgs0qndnb2jzcasb9edge&dl=1"
+          unzip -q -o /tmp/advent.zip "Antidote Audio - Advent 2018 Mega Pack/Drums - Foley Drum Loops/Antidote Advent - Foley Loop 124BPM 05.wav" -d /tmp/advent
+          test -f "/tmp/advent/Antidote Audio - Advent 2018 Mega Pack/Drums - Foley Drum Loops/Antidote Advent - Foley Loop 124BPM 05.wav"
+
+      - name: Sweep Beta 9 and the sampler fix
+        run: |
+          set -eu
+          uname -m
+          clang++ --version
+          wav="/tmp/advent/Antidote Audio - Advent 2018 Mega Pack/Drums - Foley Drum Loops/Antidote Advent - Foley Loop 124BPM 05.wav"
+          sweep_one() {
+            commit="$1"
+            git checkout --force "$commit"
+            cp "$RUNNER_TEMP/eoc_mac_sweep.cpp" tests/eoc_mac_sweep.cpp
+            clang++ -std=c++11 -O3 -funsafe-math-optimizations -fno-omit-frame-pointer \
+              -march=armv8-a+fp+simd -stdlib=libc++ -mmacosx-version-min=10.9 \
+              -fno-strict-aliasing -I src -I Rack-SDK/include -I Rack-SDK/dep/include \
+              tests/eoc_mac_sweep.cpp src/sampler_voice.cpp src/sampler_pages.cpp src/sampler_wav.cpp \
+              -L Rack-SDK -lRack -Wl,-rpath,"$PWD/Rack-SDK" -o /tmp/eoc_mac_sweep
+            echo "SWEEP $commit"
+            DYLD_LIBRARY_PATH="$PWD/Rack-SDK" /tmp/eoc_mac_sweep "$wav"
+          }
+          sweep_one ebb965e
+          sweep_one f53def3
+          git checkout --force "${GITHUB_SHA}"
+
+      - name: Build mac-arm64 diagnostic plugin
+        run: |
+          set -eu
+          rm -rf Rack-SDK rack-sdk.zip build plugin.dylib dist
+          curl -fL -o rack-sdk.zip "https://vcvrack.com/downloads/Rack-SDK-${RACK_SDK_VERSION}-mac-arm64.zip"
+          unzip -q rack-sdk.zip
+          test -f Rack-SDK/plugin.mk
+          make -j"$(sysctl -n hw.ncpu)" dist RACK_DIR="$PWD/Rack-SDK"
+          lipo -info dist/Blamsoft-XFX/plugin.dylib | grep -q arm64
+          ls -lh dist/*.vcvplugin
+          shasum -a 256 dist/*.vcvplugin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Blamsoft-XFX-2.0.7-beta9-diag1-mac-arm64
+          path: dist/*-mac-arm64.vcvplugin
+          if-no-files-found: error
+
+      - name: Draft pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          pkg="$(ls dist/*-mac-arm64.vcvplugin)"
+          if gh release view v2.0.7-beta9-diag1 >/dev/null 2>&1; then
+            gh release upload v2.0.7-beta9-diag1 "$pkg" --clobber
+          else
+            gh release create v2.0.7-beta9-diag1 "$pkg" \
+              --draft --prerelease --latest=false \
+              --title "v2.0.7-beta9-diag1" \
+              --notes "Diagnostic mac-arm64 build for the one-shot EOC log. Pre-release, not latest. Not a main release."
+          fi
