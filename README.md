@@ -1,6 +1,6 @@
 # Blamsoft XFX: XFX Chain
 
-Blamsoft XFX is Blamsoft's free, open-source plugin that will hold future free modules. XFX Chain 2.0.7-beta8 is a 21 HP tabbed multi-effect for VCV Rack 2. Seven effects — compressor, EQ, chorus, phaser, distortion, delay, and reverb — share one panel. The tab row shows one effect's knobs at a time. The CHAIN display bypasses an effect on click and reorders the chain on drag. The ENABLE switch bypasses the whole chain. Sidechain, clock sync, and three assignable CV inputs stay on the panel.
+Blamsoft XFX is Blamsoft's free, open-source plugin that will hold future free modules. XFX Chain 2.0.7-beta9 is a 21 HP tabbed multi-effect for VCV Rack 2. Seven effects — compressor, EQ, chorus, phaser, distortion, delay, and reverb — share one panel. The tab row shows one effect's knobs at a time. The CHAIN display bypasses an effect on click and reorders the chain on drag. The ENABLE switch bypasses the whole chain. Sidechain, clock sync, and three assignable CV inputs stay on the panel.
 
 Product page: https://blamsoft.com/vcv-rack/xfx-chain/
 
@@ -14,7 +14,7 @@ Poly cables on IN L, IN R, SIDE, and the CV inputs are summed to one channel; th
 
 ## XFX Sampler
 
-XFX Sampler is the second module in Blamsoft XFX. The module slug is `Sampler` and the display name stays XFX Sampler. This branch is version 2.0.7-beta8. It is a 24 HP sampler. PLAY, LOOP, and GRAIN are tabs on one module. They show different knobs. They are not separate modes.
+XFX Sampler is the second module in Blamsoft XFX. The module slug is `Sampler` and the display name stays XFX Sampler. This branch is version 2.0.7-beta9. It is a 24 HP sampler. PLAY, LOOP, and GRAIN are tabs on one module. They show different knobs. They are not separate modes.
 
 MODE is One-shot, One-shot gated, Loop, and Loop gated. A new module opens in One-shot. One-shot, One-shot gated, and Loop gated play one voice per input channel, up to 16, pitched from ROOT. The channel count is the widest of V/OCT, GATE, and VEL. VEL is a dedicated velocity jack. ATTACK, RELEASE, and the VEL trim shape the note. LISTEN, in the audio row between IN II and SYNC, passes the input through to the output in every play mode.
 
