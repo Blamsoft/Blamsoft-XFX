@@ -1,6 +1,8 @@
 # mac-arm64 EOC sweep and the diagnostic plugin build.
 # Runs on the diagnostic branch. The sweep checks Beta 9 and the sampler fix
 # with the same Rack SDK and clang flags as the shipped mac-arm64 package.
+# macos-14 is rejected for this repository, so the job uses macos-latest,
+# the same Apple Silicon runner as the package build, and checks uname -m.
 
 name: EOC mac-arm64
 
@@ -16,7 +18,7 @@ env:
 jobs:
   sweep:
     name: eoc sweep mac-arm64
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -62,7 +64,7 @@ jobs:
 
   diag:
     name: diag mac-arm64
-    runs-on: macos-14
+    runs-on: macos-latest
     permissions:
       contents: write
     steps:
