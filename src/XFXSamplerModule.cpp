@@ -540,6 +540,15 @@ struct XFXSamplerModule : Module {
 	// One normalized playhead per voice. Written on the audio thread, read
 	// by the display. -1 means that voice is silent.
 	std::atomic<float> playheadCh[kSamplerVoices];
+	// Diagnostic counters for a one-shot that stops or holds at the end.
+	// The plugin build writes a short INFO block. The harness build leaves these unused.
+	int eocDiagArmed[kSamplerVoices];
+	int eocDiagHold[kSamplerVoices];
+	int eocDiagSilent[kSamplerVoices];
+	int eocDiagHoldLogged[kSamplerVoices];
+	int eocDiagSilentLogged[kSamplerVoices];
+	int eocDiagGateEdge[kSamplerVoices];
+	int eocDiagGateAge[kSamplerVoices];
 	int swapLeft;
 	int swapTotal;
 	int swapBuffer;
@@ -1117,6 +1126,13 @@ struct XFXSamplerModule : Module {
 			seamPhase[c] = 0.0;
 			glideRate[c] = 1.f;
 			glidePitch[c] = 1.f;
+			eocDiagArmed[c] = 0;
+			eocDiagHold[c] = 0;
+			eocDiagSilent[c] = 0;
+			eocDiagHoldLogged[c] = 0;
+			eocDiagSilentLogged[c] = 0;
+			eocDiagGateEdge[c] = 0;
+			eocDiagGateAge[c] = 0;
 		}
 		lastEngine = -1;
 		lastPlayMode = -1;
@@ -3564,6 +3580,29 @@ struct XFXSamplerModule : Module {
 			sampleRateHeld = next;
 	}
 
+	// One INFO block per end event, six lines, so a stuck one-shot is visible
+	// in log.txt without writing on every sample.
+	void logEocDiag(const char* why, int c, int endWin, float speed, float voct, int engine, int gate, int eocFired) {
+#ifndef SAMPLER_SELF_TEST
+		const char* edge = eocDiagGateEdge[c] > 0 ? "rise" : (eocDiagGateEdge[c] < 0 ? "fall" : "none");
+		INFO("eoc-diag %s voice %d eoc %s", why, c, eocFired ? "fired" : "MISSING");
+		INFO("eoc-diag played %.2f win %d read %.2f phase %.2f", voices[c].played, endWin, voices[c].readPos, voices[c].phase);
+		INFO("eoc-diag speed %.4f voct %.4f engine %d slot %d", speed, voct, engine, store.active);
+		INFO("eoc-diag fade stage %d env %.4f endRelease %d releaseLeft %d", voices[c].envStage, voices[c].env, voices[c].endRelease, voices[c].releaseLeft);
+		INFO("eoc-diag pulse %d gate %d lastEdge %s age %d", voices[c].endTrig, gate, edge, eocDiagGateAge[c]);
+		INFO("eoc-diag interp %d", interp);
+#else
+		(void)why;
+		(void)c;
+		(void)endWin;
+		(void)speed;
+		(void)voct;
+		(void)engine;
+		(void)gate;
+		(void)eocFired;
+#endif
+	}
+
 	void process(const ProcessArgs& args) override {
 		watchSliceParam();
 		struct AudioScope {
@@ -4767,6 +4806,16 @@ struct XFXSamplerModule : Module {
 				bool rising = gate && !voices[c].gateWas;
 				bool falling = !gate && voices[c].gateWas;
 				voices[c].gateWas = gate ? 1 : 0;
+				if (rising) {
+					eocDiagGateEdge[c] = 1;
+					eocDiagGateAge[c] = 0;
+				}
+				else if (falling) {
+					eocDiagGateEdge[c] = -1;
+					eocDiagGateAge[c] = 0;
+				}
+				else if (eocDiagGateAge[c] < 1000000000)
+					eocDiagGateAge[c]++;
 				// A held gate that moves to another in-range note retriggers that slice.
 				if (sliceKeyMode() && gate && !rising && win >= 2) {
 					int bounds[65];
@@ -4893,8 +4942,15 @@ struct XFXSamplerModule : Module {
 			if (velGain < 0.f)
 				velGain = 0.f;
 			voices[c].level *= velGain;
-			if (!audible && playMode != kModeLoop)
+			if (!audible && playMode != kModeLoop) {
+				if (voices[c].envStage != 0 && (playMode == kModeOneShot || playMode == kModeOneShotGate)) {
+					float voct = inputs[VOCT_INPUT].isConnected() ? channelVoltage(inputs[VOCT_INPUT], c) : 0.f;
+					int engineNow = (int)(params[PLAY_ENGINE].getValue() + 0.5f);
+					int fired = (eocDiagArmed[c] || voices[c].endTrig > 0) ? 1 : 0;
+					logEocDiag(fired ? "inaudible" : "inaudible-no-eoc", c, win, params[PLAY_SPEED].getValue(), voct, engineNow, gate ? 1 : 0, fired);
+				}
 				voices[c].envStage = 0;
+			}
 			if (!audible && playMode != kModeLoop)
 				voices[c].envStage = 0;
 			float sampleL = 0.f;
@@ -5027,6 +5083,11 @@ struct XFXSamplerModule : Module {
 					voices[c].tailR = voices[c].lastR;
 				}
 				samplerVoiceSeek(voices[c], voiceWinNow, motionSign < 0, (c / 2) * 128);
+				eocDiagArmed[c] = 0;
+				eocDiagHold[c] = 0;
+				eocDiagSilent[c] = 0;
+				eocDiagHoldLogged[c] = 0;
+				eocDiagSilentLogged[c] = 0;
 			}
 			// The clock phase keeps counting while the voice is idle. A gate
 			// rise or PLAY starts at Start. The fit rate, not that phase,
@@ -5207,6 +5268,7 @@ struct XFXSamplerModule : Module {
 				if (loopHeld)
 					reachedEnd = voices[c].played >= (double)endWin;
 				if (reachedEnd) {
+					eocDiagArmed[c] = 1;
 					if (voices[c].endTrig <= 0) {
 						voices[c].endTrig = (int)(0.005f * args.sampleRate);
 						if (voices[c].endTrig < 1)
@@ -5305,6 +5367,12 @@ struct XFXSamplerModule : Module {
 					if (voices[c].env <= 0.f && (!voices[c].endRelease || reachedEnd)) {
 						voices[c].env = 0.f;
 						voices[c].envStage = 0;
+						if (playMode == kModeOneShot || playMode == kModeOneShotGate) {
+							float voct = inputs[VOCT_INPUT].isConnected() ? channelVoltage(inputs[VOCT_INPUT], c) : 0.f;
+							int engineNow = (int)(params[PLAY_ENGINE].getValue() + 0.5f);
+							int fired = (eocDiagArmed[c] || voices[c].endTrig > 0) ? 1 : 0;
+							logEocDiag(fired ? "stop" : "stop-no-eoc", c, endWin, params[PLAY_SPEED].getValue(), voct, engineNow, gate ? 1 : 0, fired);
+						}
 						voices[c].endRelease = 0;
 						voices[c].releaseLeft = 0;
 						for (int g = 0; g < kSamplerGrains; g++) {
@@ -5375,6 +5443,41 @@ struct XFXSamplerModule : Module {
 				sampleL = loopDeclickL[c] * (1.f - w) + sampleL * w;
 				sampleR = loopDeclickR[c] * (1.f - w) + sampleR * w;
 				loopDeclick[c]--;
+			}
+			if ((playMode == kModeOneShot || playMode == kModeOneShotGate) && voices[c].envStage != 0 && endWin >= 2) {
+				int holdNeed = (int)(0.1f * args.sampleRate);
+				if (holdNeed < 1)
+					holdNeed = 1;
+				double head = voices[c].readPos;
+				if (head < 0.0)
+					head = 0.0;
+				int atEnd = head >= (double)endWin - 1.5;
+				if (atEnd && !eocDiagArmed[c] && voices[c].endTrig <= 0) {
+					eocDiagHold[c]++;
+					if (eocDiagHold[c] > holdNeed && !eocDiagHoldLogged[c]) {
+						eocDiagHoldLogged[c] = 1;
+						float voct = inputs[VOCT_INPUT].isConnected() ? channelVoltage(inputs[VOCT_INPUT], c) : 0.f;
+						int engineNow = (int)(params[PLAY_ENGINE].getValue() + 0.5f);
+						logEocDiag("hold-no-eoc", c, endWin, params[PLAY_SPEED].getValue(), voct, engineNow, gate ? 1 : 0, 0);
+					}
+				}
+				else
+					eocDiagHold[c] = 0;
+				float peak = std::fabs(sampleL);
+				if (std::fabs(sampleR) > peak)
+					peak = std::fabs(sampleR);
+				if (voices[c].played > (double)endWin * 0.9 && peak < 1.0e-4f) {
+					eocDiagSilent[c]++;
+					if (eocDiagSilent[c] > holdNeed && !eocDiagSilentLogged[c]) {
+						eocDiagSilentLogged[c] = 1;
+						float voct = inputs[VOCT_INPUT].isConnected() ? channelVoltage(inputs[VOCT_INPUT], c) : 0.f;
+						int engineNow = (int)(params[PLAY_ENGINE].getValue() + 0.5f);
+						int fired = (eocDiagArmed[c] || voices[c].endTrig > 0) ? 1 : 0;
+						logEocDiag(fired ? "silent" : "silent-no-eoc", c, endWin, params[PLAY_SPEED].getValue(), voct, engineNow, gate ? 1 : 0, fired);
+					}
+				}
+				else
+					eocDiagSilent[c] = 0;
 			}
 			loopHeard[c] = voices[c].readValid ? 1 : 0;
 			voices[c].lastL = sampleL;
