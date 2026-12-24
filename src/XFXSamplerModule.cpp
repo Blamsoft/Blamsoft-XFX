@@ -3534,7 +3534,10 @@ struct XFXSamplerModule : Module {
 
 	void onSampleRateChange(const SampleRateChangeEvent& e) override {
 		int next = (int)(e.sampleRate + 0.5f);
-		if (next > 0 && sampleRateHeld > 0 && next != sampleRateHeld) {
+		// A rate change can arrive before the first audio sample. Buffers loaded
+		// in that window used the 48 kHz fallback, so resample from that rate.
+		int held = sampleRateHeld > 0 ? sampleRateHeld : 48000;
+		if (next > 0 && next != held) {
 			for (int b = 0; b < 2; b++) {
 				int n = store.length(b);
 				if (n < 2)
@@ -3543,7 +3546,7 @@ struct XFXSamplerModule : Module {
 				std::vector<float> right((size_t)n);
 				for (int i = 0; i < n; i++)
 					store.read(b, i, left[(size_t)i], right[(size_t)i]);
-				samplerResampleVectors(left, right, sampleRateHeld, next);
+				samplerResampleVectors(left, right, held, next);
 				int cap = recordCap((float)next);
 				if ((int)left.size() > cap) {
 					left.resize((size_t)cap);
@@ -8016,6 +8019,25 @@ int samplerCheckAll(const char* pluginDir) {
 		rate->store.read(0, rate->store.length(0) - 1, endL, endR);
 		fails += samplerFail(samplerFinite(endL) && samplerFinite(endR), "resampled tail stays finite");
 		delete rate;
+	}
+
+	{
+		// A rate change before the first audio sample used to skip resampling
+		// when sampleRateHeld was still unset. Loaded audio then stayed at the
+		// 48 kHz fallback length while the engine ran at the new rate.
+		XFXSamplerModule* early = new XFXSamplerModule;
+		early->sampleRateHeld = 0;
+		int frames = 48000;
+		early->store.setLength(0, frames);
+		early->store.write(0, 0, 0.5f, -0.25f);
+		early->store.write(0, frames - 1, 0.25f, 0.5f);
+		Module::SampleRateChangeEvent earlyEvent;
+		earlyEvent.sampleRate = 96000.f;
+		earlyEvent.sampleTime = 1.f / 96000.f;
+		early->onSampleRateChange(earlyEvent);
+		fails += samplerFail(early->store.length(0) == frames * 2, "a rate change before the first sample still resamples a 48 kHz buffer");
+		fails += samplerFail(early->sampleRateHeld == 96000, "a rate change before the first sample records the new rate");
+		delete early;
 	}
 
 	{
