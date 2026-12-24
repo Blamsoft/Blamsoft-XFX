@@ -1763,6 +1763,15 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 	}
 	int forward = dir >= 0.0 ? 1 : 0;
 	double cursor = start;
+	// -7 st at 0.82x writes the straddling onset. -24 st does the same only
+	// when the buffer ends in tone. A padded buffer ends in silence, and the
+	// same write there runs the duration past the tolerance.
+	int writeLateOnset = pitch > 0.6f && pitch < 1.f && speed < 0.99f;
+	if (!writeLateOnset && pitch < 0.35f && speed < 0.99f && length > 0) {
+		float endL = 0.f, endR = 0.f;
+		readAt(store, buffer, origin, length, length - 1, endL, endR);
+		writeLateOnset = endL * endL + endR * endR > 1.0e-8f;
+	}
 	int direct = 0;
 	// A one-shot grain that starts on a sample and stays inside one page
 	// can be copied directly. A retrigger reads a full grain this way.
@@ -1788,7 +1797,7 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 			l = 0.f;
 			r = 0.f;
 		}
-		else if (!render.looping && voice.stretchOnset >= 0.0 && (nominal - voice.stretchOnset) * dir < 0.0 && (cursor - voice.stretchOnset) * dir >= 0.0 && !(pitch > 0.6f && pitch < 1.f && speed < 0.99f)) {
+		else if (!render.looping && voice.stretchOnset >= 0.0 && (nominal - voice.stretchOnset) * dir < 0.0 && (cursor - voice.stretchOnset) * dir >= 0.0 && !writeLateOnset) {
 			// Pre-onset grains keep the previous tail or silence. The
 			// transient itself waits until the playhead arrives.
 			// At -7 st and 0.82x that wait puts the onset about 220 samples late.
@@ -1845,7 +1854,7 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 	voice.stretchHasPrev = 1;
 	// The straddling -7 st hop wrote the onset into a grain whose previous
 	// tail was still silent. Do not search the next grain against that tail.
-	if (!render.looping && voice.stretchOnset >= 0.0 && pitch > 0.6f && pitch < 1.f && speed < 0.99f && (nominal - voice.stretchOnset) * dir < 0.0)
+	if (!render.looping && voice.stretchOnset >= 0.0 && writeLateOnset && (nominal - voice.stretchOnset) * dir < 0.0)
 		voice.stretchHasPrev = 0;
 	voice.stretchSnap = 0;
 	voice.stretchHop = hs;
