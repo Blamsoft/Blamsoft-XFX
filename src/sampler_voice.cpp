@@ -1720,6 +1720,35 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 #ifdef SAMPLER_SELF_TEST
 	double readT0 = stretchNow();
 #endif
+	// Phase lock may start a one-shot grain ahead of the playhead. Near the
+	// ending that lookahead reads the trailing silence while the playhead is
+	// still inside the tone, and the overlap dips or drops out. Step back by
+	// whole periods so the join stays aligned and the tail stays in the tone.
+	if (!render.looping && voice.stretchPeriodF > 2.f) {
+		auto spanEnergy = [&](double pos) {
+			double e = 0.0;
+			for (int k = 0; k < 8; k++) {
+				double at = pos + (double)k * dir;
+				if (at < 0.0 || at > (double)(length - 1))
+					continue;
+				float sl = 0.f, sr = 0.f;
+				readAt(store, buffer, origin, length, (int)at, sl, sr);
+				e += (double)sl * sl + (double)sr * sr;
+			}
+			return e;
+		};
+		double tail = start + (double)(emit - 1) * dir;
+		// Only upward pitch shifts fail the ending splice check. Pulling a
+		// downward note back by a whole period moves its ending past the
+		// duration tolerance, so those notes keep the original join.
+		// The grain may already start behind the playhead and still read past
+		// the ending, so the test is the tail, not the start.
+		if (pitch > 1.5f && spanEnergy(nominal) > 1.0e-6 && spanEnergy(tail) < 1.0e-8) {
+			double period = (double)voice.stretchPeriodF;
+			for (int n = 0; n < 8 && spanEnergy(start + (double)(emit - 1) * dir) < 1.0e-8; n++)
+				start -= period * dir;
+		}
+	}
 	int forward = dir >= 0.0 ? 1 : 0;
 	double cursor = start;
 	for (int i = 0; i < frame; i++) {
