@@ -1,8 +1,7 @@
 # mac-arm64 EOC sweep and the diagnostic plugin build.
-# Runs on the diagnostic branch. The sweep checks Beta 9 and the sampler fix
-# with the same Rack SDK and clang flags as the shipped mac-arm64 package.
-# macos-14 is rejected for this repository, so the job uses macos-latest,
-# the same Apple Silicon runner as the package build, and checks uname -m.
+# One Apple Silicon job, so the sweep and the package do not compete for
+# two macOS runners. macos-14 is rejected for this repository; macos-latest
+# is the runner that already builds the mac-arm64 package.
 
 name: EOC mac-arm64
 
@@ -16,13 +15,18 @@ env:
   RACK_SDK_VERSION: "2.6.4"
 
 jobs:
-  sweep:
-    name: eoc sweep mac-arm64
+  mac:
+    name: eoc sweep and diag mac-arm64
     runs-on: macos-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Install tools
+        run: brew install jq zstd
 
       - name: Save the sweep driver
         run: cp tests/eoc_mac_sweep.cpp "$RUNNER_TEMP/eoc_mac_sweep.cpp"
@@ -61,21 +65,12 @@ jobs:
           }
           sweep_one ebb965e
           sweep_one f53def3
-
-  diag:
-    name: diag mac-arm64
-    runs-on: macos-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install tools
-        run: brew install jq zstd
+          git checkout --force "${GITHUB_SHA}"
 
       - name: Build mac-arm64 diagnostic plugin
         run: |
           set -eu
+          rm -rf Rack-SDK rack-sdk.zip build plugin.dylib dist
           curl -fL -o rack-sdk.zip "https://vcvrack.com/downloads/Rack-SDK-${RACK_SDK_VERSION}-mac-arm64.zip"
           unzip -q rack-sdk.zip
           test -f Rack-SDK/plugin.mk
