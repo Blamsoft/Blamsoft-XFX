@@ -1674,14 +1674,11 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 			double denom = sqrt(eCand * eTgt);
 			return denom > 1e-12 ? dot / denom : 0.0;
 		};
+		// Standard WSOLA: the window is centered on the playhead, and the
+		// previous grain plus hs is only the similarity template. The chosen
+		// offset therefore stays inside ±radius of the playhead.
 		int dLo = -radius;
 		int dHi = radius;
-		// Search only at or behind the playhead. A positive offset on a
-		// forward read starts the grain in the future.
-		if (dir >= 0.0)
-			dHi = 0;
-		else
-			dLo = 0;
 		int stride = (dHi - dLo) > 32 ? 4 : 1;
 		for (int d = dLo; d <= dHi; d += stride) {
 			double corr = scoreOne(d);
@@ -1711,6 +1708,14 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 		if (frac < -0.5)
 			frac = -0.5;
 		start = nominal + (double)bestD + frac;
+		// A one-shot grain must stay inside the buffer. A search behind the
+		// playhead near the start can otherwise begin before sample 0.
+		if (!render.looping) {
+			if (start < 0.0)
+				start = 0.0;
+			if (length > 0 && start > (double)(length - 1))
+				start = (double)(length - 1);
+		}
 		voice.stretchBestD = bestD;
 		voice.stretchLocked = 1;
 #ifdef SAMPLER_SELF_TEST
