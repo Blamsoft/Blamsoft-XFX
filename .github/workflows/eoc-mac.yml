@@ -57,7 +57,7 @@ jobs:
               tests/eoc_mac_sweep.cpp src/sampler_voice.cpp src/sampler_pages.cpp src/sampler_wav.cpp \
               -L Rack-SDK -lRack -Wl,-rpath,"$PWD/Rack-SDK" -o /tmp/eoc_mac_sweep
             echo "SWEEP $commit"
-            /tmp/eoc_mac_sweep "$wav"
+            DYLD_LIBRARY_PATH="$PWD/Rack-SDK" /tmp/eoc_mac_sweep "$wav"
           }
           sweep_one ebb965e
           sweep_one f53def3
