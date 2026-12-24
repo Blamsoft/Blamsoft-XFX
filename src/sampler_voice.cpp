@@ -1239,6 +1239,113 @@ static void alignAdvance(SamplerVoice& voice, SamplerAlignMemo* memo, double rat
 
 static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float pitch, float speed, double dir);
 static void readRingSample(const SamplerVoice& voice, double pos, int interp, float& l, float& r);
+static void readCcrmaSource(SamplerStore& store, int buffer, int origin, int length, double pos, int looping, float& l, float& r);
+
+// Grain reads only. The ring pitch step stays on the cubic reader.
+static const int kCcrmaCrossings = 4;
+static const int kCcrmaPerCrossing = 512;
+static const int kCcrmaTable = kCcrmaCrossings * kCcrmaPerCrossing;
+static float gCcrmaH[kCcrmaTable];
+static int gCcrmaReady = 0;
+
+static float ccrmaBessel(float x) {
+	float y = 1.f;
+	float term = 1.f;
+	for (int k = 1; k < 10; k++) {
+		term *= (x * 0.5f) / (float)k;
+		y += term * term;
+	}
+	return y;
+}
+
+static void ccrmaInitTable() {
+	if (gCcrmaReady)
+		return;
+	int m = 2 * kCcrmaTable;
+	float denom = ccrmaBessel(8.f);
+	for (int j = 0; j < kCcrmaTable; j++) {
+		float x = (float)j / (float)kCcrmaPerCrossing;
+		float sinc = x == 0.f ? 1.f : sinf(kPi * x) / (kPi * x);
+		float kaiser = 0.f;
+		if (!((float)j > 0.5f * (float)(m - 1))) {
+			float u = (float)j / ((float)m * 0.5f);
+			kaiser = ccrmaBessel(8.f * sqrtf(1.f - u * u)) / denom;
+		}
+		gCcrmaH[j] = sinc * kaiser;
+	}
+	gCcrmaReady = 1;
+}
+
+static float ccrmaTap(float tablePos) {
+	if (tablePos < 0.f || tablePos >= (float)kCcrmaTable)
+		return 0.f;
+	int i = (int)tablePos;
+	float eta = tablePos - (float)i;
+	if (i + 1 >= kCcrmaTable)
+		return (1.f - eta) * gCcrmaH[i];
+	return (1.f - eta) * gCcrmaH[i] + eta * gCcrmaH[i + 1];
+}
+
+static void readCcrmaSource(SamplerStore& store, int buffer, int origin, int length, double pos, int looping, float& l, float& r) {
+	ccrmaInitTable();
+	// rho = 1: the grain itself is read at the source rate. The kernel is
+	// delayed by the kernel half-width and the read starts that far ahead,
+	// so the grain stays on the same timeline as the cubic reader.
+	double nearest = floor(pos + 0.5);
+	if (fabs(pos - nearest) < 1.0e-9) {
+		int index = (int)nearest;
+		if (length < 1 || (!looping && (index < 0 || index >= length))) {
+			l = 0.f;
+			r = 0.f;
+			return;
+		}
+		readAt(store, buffer, origin, length, index, l, r);
+		return;
+	}
+	const int delay = kCcrmaCrossings;
+	double at = pos + (double)delay;
+	int iInt = (int)floor(at);
+	float frac = (float)(at - (double)iInt);
+	float sumL = 0.f;
+	float sumR = 0.f;
+	auto sampleAt = [&](int index, float& sl, float& sr) {
+		if (length < 1) {
+			sl = 0.f;
+			sr = 0.f;
+			return;
+		}
+		if (!looping && (index < 0 || index >= length)) {
+			sl = 0.f;
+			sr = 0.f;
+			return;
+		}
+		readAt(store, buffer, origin, length, index, sl, sr);
+	};
+	float tablePos = frac * (float)kCcrmaPerCrossing;
+	int k = 0;
+	while (tablePos < (float)kCcrmaTable) {
+		float w = ccrmaTap(tablePos);
+		float sl = 0.f, sr = 0.f;
+		sampleAt(iInt - k - delay, sl, sr);
+		sumL += sl * w;
+		sumR += sr * w;
+		k++;
+		tablePos += (float)kCcrmaPerCrossing;
+	}
+	tablePos = (1.f - frac) * (float)kCcrmaPerCrossing;
+	k = 0;
+	while (tablePos < (float)kCcrmaTable) {
+		float w = ccrmaTap(tablePos);
+		float sl = 0.f, sr = 0.f;
+		sampleAt(iInt + 1 + k - delay, sl, sr);
+		sumL += sl * w;
+		sumR += sr * w;
+		k++;
+		tablePos += (float)kCcrmaPerCrossing;
+	}
+	l = sumL;
+	r = sumR;
+}
 
 static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR) {
 	if (length < 2) {
@@ -1568,7 +1675,10 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 				}
 				// Noise has no stable period. Phase-locking it to a bogus
 				// period shifts the spectrum by the wrong interval.
-				if (worst < mean * 0.08) {
+				// A windowed-sinc read rings for a few samples ahead of a
+				// silent-to-tone edge. Those crossings sit about 2 samples
+				// apart and are not the note period.
+				if (worst < mean * 0.08 && mean >= 4.0) {
 					voice.stretchPeriodF = (float)mean;
 					period = (int)(voice.stretchPeriodF + 0.5f);
 					periodBest = 1.0;
@@ -1735,7 +1845,7 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 			r = 0.f;
 		}
 		else if (voice.loopSeam == 0)
-			readWrapped(store, buffer, origin, length, cursor, 1, l, r);
+			readCcrmaSource(store, buffer, origin, length, cursor, render.looping, l, r);
 		else
 			readLoop(voice, store, buffer, origin, length, cursor, render.interp, forward, l, r);
 		voice.stretchL[i] = l;
