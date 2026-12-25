@@ -1,6 +1,6 @@
 # XFX Sampler User Manual
 
-XFX Sampler is a 24 HP sampler in the Blamsoft XFX plugin for VCV Rack 2. This manual describes version 2.0.7-beta9. The module slug is Sampler.
+XFX Sampler is a 24 HP sampler in the Blamsoft XFX plugin for VCV Rack 2. This manual describes version 2.0.7-beta10. The module slug is Sampler.
 
 A downloadable copy of this manual is [XFX-Sampler-manual.pdf](XFX-Sampler-manual.pdf).
 
