@@ -87,6 +87,7 @@ static inline void readAt(SamplerStore& store, int buffer, int origin, int lengt
 }
 
 static inline void readWrapped(SamplerStore& store, int buffer, int origin, int length, double pos, int interp, float& l, float& r);
+static void readCcrmaSource(SamplerStore& store, int buffer, int origin, int length, double pos, int looping, float& l, float& r);
 
 // One-shot has no audio past the window. Wrapping there replayed the start
 // and turned the end of a pitched note into a second burst.
@@ -372,9 +373,15 @@ static void readLoop(SamplerVoice& voice, SamplerStore& store, int buffer, int o
 			double i = local - (len - (double)n);
 			float t = (float)((i + 1.0) / (double)n);
 			float tl, tr, pl, pr;
-			readWrapped(store, buffer, origin, length, local, interp, tl, tr);
-			// The start of this region, not the audio before the start marker.
-			readWrapped(store, buffer, origin, length, i, interp, pl, pr);
+			if (interp == 2) {
+				readCcrmaSource(store, buffer, origin, length, local, 1, tl, tr);
+				readCcrmaSource(store, buffer, origin, length, i, 1, pl, pr);
+			}
+			else {
+				readWrapped(store, buffer, origin, length, local, interp, tl, tr);
+				// The start of this region, not the audio before the start marker.
+				readWrapped(store, buffer, origin, length, i, interp, pl, pr);
+			}
 			mixLaw(tl, pl, t, voice.loopLaw, l);
 			mixLaw(tr, pr, t, voice.loopLaw, r);
 			return;
@@ -382,9 +389,15 @@ static void readLoop(SamplerVoice& voice, SamplerStore& store, int buffer, int o
 		if (mode == 2 && forward && local < (double)n) {
 			float t = (float)((local + 1.0) / (double)n);
 			float hl, hr, pl, pr;
-			readWrapped(store, buffer, origin, length, local, interp, hl, hr);
-			// The end of this region, not the audio after the end marker.
-			readWrapped(store, buffer, origin, length, len - (double)n + local, interp, pl, pr);
+			if (interp == 2) {
+				readCcrmaSource(store, buffer, origin, length, local, 1, hl, hr);
+				readCcrmaSource(store, buffer, origin, length, len - (double)n + local, 1, pl, pr);
+			}
+			else {
+				readWrapped(store, buffer, origin, length, local, interp, hl, hr);
+				// The end of this region, not the audio after the end marker.
+				readWrapped(store, buffer, origin, length, len - (double)n + local, interp, pl, pr);
+			}
 			mixLaw(pl, hl, t, voice.loopLaw, l);
 			mixLaw(pr, hr, t, voice.loopLaw, r);
 			return;
@@ -401,7 +414,10 @@ static void readLoop(SamplerVoice& voice, SamplerStore& store, int buffer, int o
 				u = 1.0;
 			double s = u * u * (3.0 - 2.0 * u);
 			double p = (len - (double)n) + denom * u + (double)voice.loopSlip * s;
-			readWrapped(store, buffer, origin, length, p, interp, l, r);
+			if (interp == 2)
+				readCcrmaSource(store, buffer, origin, length, p, 1, l, r);
+			else
+				readWrapped(store, buffer, origin, length, p, interp, l, r);
 			return;
 		}
 		// Reverse reaches the cycle end at the start of the window. Ease the
@@ -417,11 +433,17 @@ static void readLoop(SamplerVoice& voice, SamplerStore& store, int buffer, int o
 				u = 1.0;
 			double s = u * u * (3.0 - 2.0 * u);
 			double p = (double)n - (double)n * u + (double)voice.loopSlip * s;
-			readWrapped(store, buffer, origin, length, p, interp, l, r);
+			if (interp == 2)
+				readCcrmaSource(store, buffer, origin, length, p, 1, l, r);
+			else
+				readWrapped(store, buffer, origin, length, p, interp, l, r);
 			return;
 		}
 	}
-	readWrapped(store, buffer, origin, length, local, interp, l, r);
+	if (interp == 2)
+		readCcrmaSource(store, buffer, origin, length, local, 1, l, r);
+	else
+		readWrapped(store, buffer, origin, length, local, interp, l, r);
 }
 
 static inline void readWrapped(SamplerStore& store, int buffer, int origin, int length, double pos, int interp, float& l, float& r) {
@@ -1239,6 +1261,128 @@ static void alignAdvance(SamplerVoice& voice, SamplerAlignMemo* memo, double rat
 
 static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float pitch, float speed, double dir);
 static void readRingSample(const SamplerVoice& voice, double pos, int interp, float& l, float& r);
+static int ringSlotReady(const SamplerVoice& voice, int idx, int n);
+static void readCcrmaSource(SamplerStore& store, int buffer, int origin, int length, double pos, int looping, float& l, float& r);
+
+// CCRMA windowed-sinc, same table as resample_t::ccrma: 6 zero crossings,
+// 512 samples per crossing, Kaiser beta 8. rho is output rate over input rate.
+static const int kCcrmaCrossings = 6;
+static const int kCcrmaPerCrossing = 512;
+static const int kCcrmaTable = kCcrmaCrossings * kCcrmaPerCrossing;
+static float gCcrmaH[kCcrmaTable];
+static int gCcrmaReady = 0;
+
+static float ccrmaBessel(float x) {
+	float y = 0.f;
+	float term = 1.f;
+	for (int k = 1; k < 10; k++) {
+		term *= (x * 0.5f) / (float)k;
+		y += term * term;
+	}
+	return y + 1.f;
+}
+
+static void ccrmaInitTable() {
+	if (gCcrmaReady)
+		return;
+	int m = 2 * kCcrmaTable;
+	float denom = ccrmaBessel(8.f);
+	for (int j = 0; j < kCcrmaTable; j++) {
+		float x = (float)j / (float)kCcrmaPerCrossing;
+		float sinc = x == 0.f ? 1.f : sinf(kPi * x) / (kPi * x);
+		float n = (float)j;
+		float kaiser = 0.f;
+		if (!(n > 0.5f * (float)(m - 1))) {
+			float u = n / ((float)m * 0.5f);
+			kaiser = ccrmaBessel(8.f * sqrtf(1.f - u * u)) / denom;
+		}
+		gCcrmaH[j] = sinc * kaiser;
+	}
+	gCcrmaReady = 1;
+}
+
+static int ccrmaDelay(double rho) {
+	if (rho < 1.0) {
+		int delay = (int)ceil((double)kCcrmaCrossings / rho);
+		if (delay < kCcrmaCrossings)
+			delay = kCcrmaCrossings;
+		if (delay > 64)
+			delay = 64;
+		return delay;
+	}
+	return kCcrmaCrossings;
+}
+
+static float ccrmaTap(float tablePos) {
+	if (tablePos < 0.f || tablePos >= (float)kCcrmaTable)
+		return 0.f;
+	int i = (int)tablePos;
+	float eta = tablePos - (float)i;
+	if (i + 1 >= kCcrmaTable)
+		return (1.f - eta) * gCcrmaH[i];
+	return (1.f - eta) * gCcrmaH[i] + eta * gCcrmaH[i + 1];
+}
+
+// One bandlimited sample. `center` is the source position the output should
+// represent. The kernel itself is delayed by ccrmaDelay(rho), so the read
+// starts that far ahead and the onset stays on the unfiltered timeline.
+template <typename SampleAt>
+static void ccrmaConvolve(double center, double rho, SampleAt sampleAt, float& l, float& r) {
+	ccrmaInitTable();
+	if (!(rho > 1.0e-8) || rho > 1.0e6)
+		rho = 1.0;
+	int delay = ccrmaDelay(rho);
+	double at = center + (double)delay;
+	int iInt = (int)floor(at);
+	float frac = (float)(at - (double)iInt);
+	float incr = rho < 1.0 ? (float)(rho * (double)kCcrmaPerCrossing) : (float)kCcrmaPerCrossing;
+	float sumL = 0.f;
+	float sumR = 0.f;
+	float tablePos = frac * incr;
+	int k = 0;
+	while (tablePos < (float)kCcrmaTable) {
+		float w = ccrmaTap(tablePos);
+		float sl = 0.f, sr = 0.f;
+		sampleAt(iInt - k - delay, sl, sr);
+		sumL += sl * w;
+		sumR += sr * w;
+		k++;
+		tablePos += incr;
+	}
+	tablePos = (1.f - frac) * incr;
+	k = 0;
+	while (tablePos < (float)kCcrmaTable) {
+		float w = ccrmaTap(tablePos);
+		float sl = 0.f, sr = 0.f;
+		sampleAt(iInt + 1 + k - delay, sl, sr);
+		sumL += sl * w;
+		sumR += sr * w;
+		k++;
+		tablePos += incr;
+	}
+	if (rho < 1.0) {
+		sumL *= (float)rho;
+		sumR *= (float)rho;
+	}
+	l = sumL;
+	r = sumR;
+}
+
+static void readCcrmaSource(SamplerStore& store, int buffer, int origin, int length, double pos, int looping, float& l, float& r) {
+	ccrmaConvolve(pos, 1.0, [&](int index, float& sl, float& sr) {
+		if (length < 1) {
+			sl = 0.f;
+			sr = 0.f;
+			return;
+		}
+		if (!looping && (index < 0 || index >= length)) {
+			sl = 0.f;
+			sr = 0.f;
+			return;
+		}
+		readAt(store, buffer, origin, length, index, sl, sr);
+	}, l, r);
+}
 
 static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, int origin, int length, const SamplerRender& render, float& outL, float& outR) {
 	if (length < 2) {
@@ -1301,10 +1445,32 @@ static void renderStretch(SamplerVoice& voice, SamplerStore& store, int buffer, 
 	}
 	float l = 0.f;
 	float r = 0.f;
-	// Read compensation used to chase the splice lag. That offset changed
-	// every hop, so the resample step was no longer the pitch ratio and a
-	// noise buffer shifted by about half the requested interval.
-	readRingSample(voice, voice.ringRead, 1, l, r);
+	// Pitch is the ring resample. CCRMA keeps that step, with the rolloff
+	// set by the pitch ratio so a faster read does not fold images back in.
+	double rho = pitch > 1.0e-4f ? 1.0 / (double)pitch : 1.0;
+	int delay = ccrmaDelay(rho);
+	int guardAhead = 0;
+	while (voice.ringWrote <= voice.ringRead + (double)(delay * 2 + 2) && guardAhead < 64) {
+		wsolaProduceHop(voice, store, buffer, origin, length, render, pitch, speed, dir);
+		guardAhead++;
+	}
+	ccrmaConvolve(voice.ringRead, rho, [&](int index, float& sl, float& sr) {
+		int n = voice.ringN > 1 ? voice.ringN : 8192;
+		if (index < 0) {
+			sl = 0.f;
+			sr = 0.f;
+			return;
+		}
+		int slot = index % n;
+		if (!ringSlotReady(voice, slot, n) || voice.ringAbs[slot] != index) {
+			sl = 0.f;
+			sr = 0.f;
+			return;
+		}
+		float w = voice.ringW[slot] > 1e-6f ? voice.ringW[slot] : 1.f;
+		sl = voice.ringL[slot] / w;
+		sr = voice.ringR[slot] / w;
+	}, l, r);
 	voice.ringRead += (double)pitch;
 	voice.readPos = voice.stretchSrc;
 	voice.readValid = 1;
@@ -1805,9 +1971,9 @@ static void wsolaProduceHop(SamplerVoice& voice, SamplerStore& store, int buffer
 			r = 0.f;
 		}
 		else if (voice.loopSeam == 0)
-			readWrapped(store, buffer, origin, length, cursor, 1, l, r);
+			readCcrmaSource(store, buffer, origin, length, cursor, render.looping, l, r);
 		else
-			readLoop(voice, store, buffer, origin, length, cursor, render.interp, forward, l, r);
+			readLoop(voice, store, buffer, origin, length, cursor, 2, forward, l, r);
 		voice.stretchL[i] = l;
 		voice.stretchR[i] = r;
 		cursor += dir;
