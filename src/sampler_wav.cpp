@@ -236,6 +236,11 @@ bool samplerWriteSnapshot(const SamplerSnapshot& snap) {
 				l = snap.table.pages[pageIndex]->left[offset];
 				r = snap.table.pages[pageIndex]->right[offset];
 			}
+			// A user export maps the 5 V buffer onto the 10 V WAV scale.
+			if (snap.fileScale) {
+				l *= 0.5f;
+				r *= 0.5f;
+			}
 			chunk[i * 2] = l;
 			chunk[i * 2 + 1] = r;
 		}
@@ -258,8 +263,10 @@ bool samplerStoreSaveWav(SamplerStore& store, int buffer, int sampleRate, const 
 	for (int i = 0; i < frames; i++) {
 		float l, r;
 		store.read(buffer, i, l, r);
-		interleaved[(size_t)i * 2] = l;
-		interleaved[(size_t)i * 2 + 1] = r;
+		// The buffer stores 5 V as 1. A WAV and VCV Recorder store 10 V as 1,
+		// so the file is half the internal sample.
+		interleaved[(size_t)i * 2] = l * 0.5f;
+		interleaved[(size_t)i * 2 + 1] = r * 0.5f;
 	}
 	return samplerWavWriteFile(interleaved.data(), frames, 2, sampleRate, path);
 }
@@ -279,7 +286,8 @@ bool samplerStoreLoadWav(SamplerStore& store, int buffer, const char* path, int 
 	store.setOrigin(buffer, 0);
 	store.setLength(buffer, 0);
 	for (int i = 0; i < (int)left.size(); i++) {
-		if (!store.write(buffer, i, left[(size_t)i], right[(size_t)i]))
+		// Undo the WAV scale: a file sample of 1 is 10 V, and the buffer stores 5 V as 1.
+		if (!store.write(buffer, i, left[(size_t)i] * 2.f, right[(size_t)i] * 2.f))
 			return false;
 	}
 	return true;

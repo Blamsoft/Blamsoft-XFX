@@ -23,6 +23,24 @@
 #include <pmmintrin.h>
 #endif
 
+// Windows save dialogs keep the name the user typed. Add .wav unless the
+// path already ends with that extension, in any capitalization.
+static std::string samplerWavSavePath(const std::string& path) {
+	if (path.size() >= 4) {
+		char a = path[path.size() - 4];
+		char b = path[path.size() - 3];
+		char c = path[path.size() - 2];
+		char d = path[path.size() - 1];
+		if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+		if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+		if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+		if (d >= 'A' && d <= 'Z') d = (char)(d - 'A' + 'a');
+		if (a == '.' && b == 'w' && c == 'a' && d == 'v')
+			return path;
+	}
+	return path + ".wav";
+}
+
 static const char kSamplerB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 static std::string samplerBase64(const uint8_t* data, size_t n) {
@@ -514,6 +532,7 @@ struct XFXSamplerModule : Module {
 	std::mutex ioMu;
 	char armedSaveChars[512];
 	int armedSaveBuffer;
+	int armedSaveFileScale;
 	int odubOn;
 	int odubHold;
 	int multOn;
@@ -821,6 +840,7 @@ struct XFXSamplerModule : Module {
 		insHist = -1;
 		statusCode.store(0);
 		armedSaveBuffer = 0;
+		armedSaveFileScale = 0;
 		armedSaveChars[0] = 0;
 		interp = 0;
 		config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, 0);
@@ -3422,7 +3442,7 @@ struct XFXSamplerModule : Module {
 			userLoadBits.fetch_and(~(1 << buffer));
 			quietLoadBits.fetch_or(1 << buffer);
 		}
-		loadThread = std::thread([this, buffer, path]() {
+		loadThread = std::thread([this, buffer, path, user]() {
 			std::vector<float> left;
 			std::vector<float> right;
 			int rate = sampleRateHeld > 0 ? sampleRateHeld : 48000;
@@ -3434,6 +3454,14 @@ struct XFXSamplerModule : Module {
 			int cap = recordCap((float)rate);
 			bool queued = false;
 			if (samplerDecodeWav(path.c_str(), rate, cap, left, right)) {
+				// A WAV uses 10 V as 1. The buffer uses 5 V as 1, so a user load doubles.
+				// Patch storage keeps the buffer scale and does not come through here as a user load.
+				if (user) {
+					for (size_t i = 0; i < left.size(); i++)
+						left[i] *= 2.f;
+					for (size_t i = 0; i < right.size(); i++)
+						right[i] *= 2.f;
+				}
 				SamplerTake* take = samplerTakeFromFrames(buffer, left, right);
 				if (take) {
 					SamplerTake* expected = 0;
@@ -3458,10 +3486,12 @@ struct XFXSamplerModule : Module {
 	}
 
 	void requestSave(int buffer, const std::string& path) {
+		std::string fixed = samplerWavSavePath(path);
 		{
 			std::lock_guard<std::mutex> lock(ioMu);
 			armedSaveBuffer = buffer;
-			std::snprintf(armedSaveChars, sizeof(armedSaveChars), "%s", path.c_str());
+			armedSaveFileScale = 1;
+			std::snprintf(armedSaveChars, sizeof(armedSaveChars), "%s", fixed.c_str());
 		}
 		saveArmed.store(1);
 		ensureSaveThread();
@@ -3496,6 +3526,7 @@ struct XFXSamplerModule : Module {
 				std::lock_guard<std::mutex> lock(ioMu);
 				std::snprintf(armedSaveChars, sizeof(armedSaveChars), "%s", path);
 				armedSaveBuffer = b;
+				armedSaveFileScale = 0;
 			}
 			saveArmed.store(1);
 			int before = store.savesFinished.load();
@@ -3613,14 +3644,16 @@ struct XFXSamplerModule : Module {
 		if (saveArmed.load()) {
 			char path[512];
 			int buffer = 0;
+			int fileScale = 0;
 			{
 				std::lock_guard<std::mutex> lock(ioMu);
 				std::memcpy(path, armedSaveChars, sizeof(path));
 				buffer = armedSaveBuffer;
+				fileScale = armedSaveFileScale;
 			}
 			path[sizeof(path) - 1] = 0;
 			if (path[0])
-				store.publishSave(buffer, sampleRateHeld > 0 ? sampleRateHeld : 48000, path);
+				store.publishSave(buffer, sampleRateHeld > 0 ? sampleRateHeld : 48000, path, fileScale);
 			if (!store.saveInbox.load())
 				saveArmed.store(0);
 		}
@@ -4264,7 +4297,29 @@ struct XFXSamplerModule : Module {
 		if (playStarted && motionSign < 0 && win >= 2)
 			loopClock = (double)win;
 		if (playMode == kModeLoop && play && len >= 2 && !mult) {
-			double clockStep = (double)motionSign;
+			// The bounce clock has to travel with the playhead. A 1x step
+			// left ping-pong turning around while the reader was still
+			// mid-loop, and returning Speed to 1x did not put them back together.
+			double clockStep = (double)speed;
+			int clockEngine = (int)(params[PLAY_ENGINE].getValue() + 0.5f);
+			if (clockEngine == 0) {
+				float pitchKnob = params[PLAY_PITCH].getValue() + cvOffset(PLAY_PITCH, 48.f);
+				float volts = 0.f;
+				if (inputs[VOCT_INPUT].isConnected())
+					volts = channelVoltage(inputs[VOCT_INPUT], 0);
+				if (!samplerFinite(volts))
+					volts = 0.f;
+				float pitchVolts = sliceKeyMode() ? 0.f : volts;
+				int root = (int)(params[PLAY_ROOT].getValue() + 0.5f);
+				if (root < 0)
+					root = 0;
+				if (root > 127)
+					root = 127;
+				int note = root;
+				if (inputs[VOCT_INPUT].isConnected())
+					note = samplerNote(pitchVolts);
+				clockStep *= (double)std::pow(2.f, ((float)(note - root) + pitchKnob) / 12.f);
+			}
 			if (fitActive)
 				clockStep *= fitMul;
 			loopClock += clockStep;
@@ -7742,7 +7797,7 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(samplerStoreLoadWav(wavStore, 0, "/tmp/xfx-sampler-test.wav", 48000), "load a wav into a buffer");
 		float l = 0.f, r = 0.f;
 		wavStore.read(0, 0, l, r);
-		fails += samplerFail(std::fabs(l - 0.1f) < 1e-5f && std::fabs(r + 0.2f) < 1e-5f, "loaded wav samples");
+		fails += samplerFail(std::fabs(l - 0.2f) < 1e-5f && std::fabs(r + 0.4f) < 1e-5f, "loaded wav samples");
 		for (int i = 0; i < 100; i++)
 			wavStore.write(1, i, 0.5f, -0.25f);
 		samplerResample(wavStore, 1, 48000, 96000);
@@ -7760,14 +7815,14 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(samplerStoreLoadWav(wide, 0, "/tmp/xfx-sampler-4ch.wav", 48000), "load a 4 channel wav");
 		float l = 0.f, r = 0.f;
 		wide.read(0, 0, l, r);
-		fails += samplerFail(std::fabs(l - 0.25f) < 1e-4f, "4 channel wav keeps the first two channels");
+		fails += samplerFail(std::fabs(l - 0.5f) < 1e-4f, "4 channel wav keeps the first two channels");
 		float six[12];
 		for (int i = 0; i < 12; i++)
 			six[i] = (i % 6 == 0) ? -0.4f : 0.05f;
 		fails += samplerFail(samplerWavWriteFile(six, 2, 6, 44100, "/tmp/xfx-sampler-6ch.wav"), "write a 6 channel wav");
 		fails += samplerFail(samplerStoreLoadWav(wide, 1, "/tmp/xfx-sampler-6ch.wav", 44100), "load a 6 channel wav");
 		wide.read(1, 0, l, r);
-		fails += samplerFail(std::fabs(l + 0.4f) < 1e-4f, "6 channel wav keeps the first channel");
+		fails += samplerFail(std::fabs(l + 0.8f) < 1e-4f, "6 channel wav keeps the first channel");
 	}
 
 	loop->onReset({});
@@ -7977,6 +8032,113 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(dir->pongSign == 1, "leaving ping-pong clears the reverse leg");
 		fails += samplerFail(rising, "forward after ping-pong plays forward with REV off");
 		delete dir;
+	}
+
+	{
+		// Speed changes the playhead rate. Ping-pong has to bounce with it,
+		// including after Speed returns to 1x.
+		XFXSamplerModule* pong = new XFXSamplerModule;
+		pong->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		pong->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		pong->params[XFXSamplerModule::PLAY_DIRECTION].setValue(2.f);
+		pong->params[XFXSamplerModule::PLAY_SPEED].setValue(0.5f);
+		pong->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		pong->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		for (int i = 0; i < 64; i++)
+			pong->store.write(0, i, 0.01f * (float)i, 0.f);
+		pong->store.setLength(0, 64);
+		Module::ProcessArgs slowArgs;
+		slowArgs.sampleRate = 48000.f;
+		slowArgs.sampleTime = 1.f / 48000.f;
+		int flips = 0;
+		int last = pong->pongSign;
+		for (int i = 0; i < 280; i++) {
+			pong->process(slowArgs);
+			if (pong->pongSign != last) {
+				flips++;
+				last = pong->pongSign;
+			}
+		}
+		fails += samplerFail(flips >= 2, "ping-pong still bounces at half speed");
+		fails += samplerFail(std::fabs(pong->loopClock - pong->voices[0].phase) < 3.0, "half speed keeps the bounce clock on the playhead");
+		pong->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+		flips = 0;
+		last = pong->pongSign;
+		for (int i = 0; i < 200; i++) {
+			pong->process(slowArgs);
+			if (pong->pongSign != last) {
+				flips++;
+				last = pong->pongSign;
+			}
+		}
+		fails += samplerFail(flips >= 2, "ping-pong still bounces after speed returns to 1x");
+		fails += samplerFail(std::fabs(pong->loopClock - pong->voices[0].phase) < 3.0, "returning to 1x keeps the bounce clock on the playhead");
+		delete pong;
+	}
+
+	{
+		XFXSamplerModule* rec = new XFXSamplerModule;
+		rec->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		rec->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		rec->params[XFXSamplerModule::LOOP_REC_MODE].setValue(0.f);
+		rec->params[XFXSamplerModule::LOOP_INPUT].setValue(0.8333f);
+		rec->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+		rec->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		rec->params[XFXSamplerModule::FN_REC].setValue(1.f);
+		Module::ProcessArgs recArgs;
+		recArgs.sampleRate = 48000.f;
+		recArgs.sampleTime = 1.f / 48000.f;
+		for (int i = 0; i < 2400; i++) {
+			float s = 5.f * std::sin(2.f * 3.14159265f * 440.f * (float)i / 48000.f);
+			rec->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(s, 0);
+			rec->process(recArgs);
+		}
+		rec->params[XFXSamplerModule::FN_REC].setValue(0.f);
+		for (int i = 0; i < 800; i++)
+			rec->process(recArgs);
+		float stored = 0.f;
+		int n = rec->store.length(0);
+		for (int i = 0; i < n; i++) {
+			float l = 0.f, r = 0.f;
+			rec->store.read(0, i, l, r);
+			if (std::fabs(l) > stored)
+				stored = std::fabs(l);
+		}
+		// Playback stores 5 V as 1. The saved WAV uses the 10 V file scale.
+		fails += samplerFail(n > 1000 && std::fabs(stored - 1.f) < 0.02f, "a 5 V recording is stored at the playback scale");
+		rec->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		float playPeak = 0.f;
+		for (int i = 0; i < 1200; i++) {
+			rec->process(recArgs);
+			float v = std::fabs(rec->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+			if (v > playPeak)
+				playPeak = v;
+		}
+		fails += samplerFail(std::fabs(playPeak - 5.f) < 0.15f, "playing the recording back matches the 5 V input");
+		const char* saved = "/tmp/sampler-level.wav";
+		fails += samplerFail(samplerStoreSaveWav(rec->store, 0, 48000, saved), "save the recording");
+		float wav[8];
+		int wavFrames = 0, wavCh = 0, wavRate = 0;
+		std::vector<float> wavAll((size_t)n * 2 + 8);
+		fails += samplerFail(samplerWavReadFile(saved, wavAll.data(), n, &wavFrames, &wavCh, &wavRate), "read the saved recording");
+		float wavPeak = 0.f;
+		for (int i = 0; i < wavFrames * wavCh; i++) {
+			if (std::fabs(wavAll[(size_t)i]) > wavPeak)
+				wavPeak = std::fabs(wavAll[(size_t)i]);
+		}
+		fails += samplerFail(std::fabs(wavPeak - 0.5f) < 0.02f, "the saved wav of a 5 V recording peaks at 0.5");
+		(void)wav;
+		delete rec;
+	}
+
+	fails += samplerFail(samplerWavSavePath("take") == "take.wav", "a save name without an extension gains .wav");
+	fails += samplerFail(samplerWavSavePath("take.wav") == "take.wav", "a .wav save name stays unchanged");
+	fails += samplerFail(samplerWavSavePath("take.WAV") == "take.WAV", "a .WAV save name stays unchanged");
+	{
+		XFXSamplerModule* named = new XFXSamplerModule;
+		named->requestSave(0, "/tmp/sampler-take");
+		fails += samplerFail(std::string(named->armedSaveChars) == "/tmp/sampler-take.wav", "save appends .wav before writing");
+		delete named;
 	}
 
 	{
@@ -8886,7 +9048,7 @@ int samplerCheckAll(const char* pluginDir) {
 			loadAct->applyTo(load, false);
 			load->process(pargs);
 			load->store.read(0, 0, s, sr);
-			fails += samplerFail(load->store.length(0) == 8 && std::fabs(s - 0.4f) < 1e-3f, "redo of load restores the audio without the file");
+			fails += samplerFail(load->store.length(0) == 8 && std::fabs(s - 0.8f) < 1e-3f, "redo of load restores the audio without the file");
 			delete loadAct;
 		}
 		load->store.write(1, 0, -0.7f, -0.7f);
