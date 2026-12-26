@@ -23,6 +23,24 @@
 #include <pmmintrin.h>
 #endif
 
+// Windows save dialogs keep the name the user typed. Add .wav unless the
+// path already ends with that extension, in any capitalization.
+static std::string samplerWavSavePath(const std::string& path) {
+	if (path.size() >= 4) {
+		char a = path[path.size() - 4];
+		char b = path[path.size() - 3];
+		char c = path[path.size() - 2];
+		char d = path[path.size() - 1];
+		if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+		if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+		if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+		if (d >= 'A' && d <= 'Z') d = (char)(d - 'A' + 'a');
+		if (a == '.' && b == 'w' && c == 'a' && d == 'v')
+			return path;
+	}
+	return path + ".wav";
+}
+
 static const char kSamplerB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 static std::string samplerBase64(const uint8_t* data, size_t n) {
@@ -514,6 +532,9 @@ struct XFXSamplerModule : Module {
 	std::mutex ioMu;
 	char armedSaveChars[512];
 	int armedSaveBuffer;
+	int armedSaveFileScale;
+	// Beta 1-10 patches stored 5 V as 1. Missing bufferFullScaleVolts means that scale.
+	int legacyBufferScale;
 	int odubOn;
 	int odubHold;
 	int multOn;
@@ -540,6 +561,8 @@ struct XFXSamplerModule : Module {
 	// One normalized playhead per voice. Written on the audio thread, read
 	// by the display. -1 means that voice is silent.
 	std::atomic<float> playheadCh[kSamplerVoices];
+	// Samples the one-shot reader has sat on the last frame without EOC.
+	int endHold[kSamplerVoices];
 	int swapLeft;
 	int swapTotal;
 	int swapBuffer;
@@ -819,6 +842,8 @@ struct XFXSamplerModule : Module {
 		insHist = -1;
 		statusCode.store(0);
 		armedSaveBuffer = 0;
+		armedSaveFileScale = 0;
+		legacyBufferScale = 0;
 		armedSaveChars[0] = 0;
 		interp = 0;
 		config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, 0);
@@ -1117,6 +1142,7 @@ struct XFXSamplerModule : Module {
 			seamPhase[c] = 0.0;
 			glideRate[c] = 1.f;
 			glidePitch[c] = 1.f;
+			endHold[c] = 0;
 		}
 		lastEngine = -1;
 		lastPlayMode = -1;
@@ -1515,6 +1541,7 @@ struct XFXSamplerModule : Module {
 		applyPathClears();
 		json_t* root = json_object();
 		json_object_set_new(root, "version", json_integer(2));
+		json_object_set_new(root, "bufferFullScaleVolts", json_integer(10));
 		json_object_set_new(root, "tab", json_integer(tab));
 		json_object_set_new(root, "voctMode", json_integer(voctSliceMode));
 		json_object_set_new(root, "sliceRoot", json_integer(sliceRoot));
@@ -2128,7 +2155,8 @@ struct XFXSamplerModule : Module {
 			energy /= (float)(end - at);
 			float flux = energy - prev;
 			prev = energy;
-			if (flux > 0.02f && at - last >= gap) {
+			// 5 V now stores at 0.5, so the flux gate is half the old sample value.
+			if (flux > 0.01f && at - last >= gap) {
 				if (candN < 512) {
 					candFrame[candN] = at;
 					candStr[candN] = flux;
@@ -2300,6 +2328,8 @@ struct XFXSamplerModule : Module {
 	}
 
 	void dataFromJson(json_t* root) override {
+		json_t* fullScale = json_object_get(root, "bufferFullScaleVolts");
+		legacyBufferScale = (fullScale && json_integer_value(fullScale) >= 10) ? 0 : 1;
 		json_t* t = json_object_get(root, "tab");
 		if (t)
 			tab = (int)json_integer_value(t);
@@ -2382,6 +2412,12 @@ struct XFXSamplerModule : Module {
 				std::vector<float> right;
 				bool queued = false;
 				if (samplerBufferFromJson(one, left, right) && !left.empty()) {
+					if (legacyBufferScale) {
+						for (size_t i = 0; i < left.size(); i++)
+							left[i] *= 0.5f;
+						for (size_t i = 0; i < right.size(); i++)
+							right[i] *= 0.5f;
+					}
 					SamplerTake* take = samplerTakeFromFrames(b, left, right);
 					if (take) {
 						quietLoadBits.fetch_or(1 << b);
@@ -3419,7 +3455,7 @@ struct XFXSamplerModule : Module {
 			userLoadBits.fetch_and(~(1 << buffer));
 			quietLoadBits.fetch_or(1 << buffer);
 		}
-		loadThread = std::thread([this, buffer, path]() {
+		loadThread = std::thread([this, buffer, path, user]() {
 			std::vector<float> left;
 			std::vector<float> right;
 			int rate = sampleRateHeld > 0 ? sampleRateHeld : 48000;
@@ -3431,6 +3467,14 @@ struct XFXSamplerModule : Module {
 			int cap = recordCap((float)rate);
 			bool queued = false;
 			if (samplerDecodeWav(path.c_str(), rate, cap, left, right)) {
+				// User WAVs and the buffer both use 10 V = 1. A Beta 1-10 patch WAV
+				// stored 5 V as 1, so that fallback is halved into the new buffer.
+				if (!user && legacyBufferScale) {
+					for (size_t i = 0; i < left.size(); i++)
+						left[i] *= 0.5f;
+					for (size_t i = 0; i < right.size(); i++)
+						right[i] *= 0.5f;
+				}
 				SamplerTake* take = samplerTakeFromFrames(buffer, left, right);
 				if (take) {
 					SamplerTake* expected = 0;
@@ -3455,10 +3499,12 @@ struct XFXSamplerModule : Module {
 	}
 
 	void requestSave(int buffer, const std::string& path) {
+		std::string fixed = samplerWavSavePath(path);
 		{
 			std::lock_guard<std::mutex> lock(ioMu);
 			armedSaveBuffer = buffer;
-			std::snprintf(armedSaveChars, sizeof(armedSaveChars), "%s", path.c_str());
+			armedSaveFileScale = 1;
+			std::snprintf(armedSaveChars, sizeof(armedSaveChars), "%s", fixed.c_str());
 		}
 		saveArmed.store(1);
 		ensureSaveThread();
@@ -3493,6 +3539,7 @@ struct XFXSamplerModule : Module {
 				std::lock_guard<std::mutex> lock(ioMu);
 				std::snprintf(armedSaveChars, sizeof(armedSaveChars), "%s", path);
 				armedSaveBuffer = b;
+				armedSaveFileScale = 0;
 			}
 			saveArmed.store(1);
 			int before = store.savesFinished.load();
@@ -3534,7 +3581,10 @@ struct XFXSamplerModule : Module {
 
 	void onSampleRateChange(const SampleRateChangeEvent& e) override {
 		int next = (int)(e.sampleRate + 0.5f);
-		if (next > 0 && sampleRateHeld > 0 && next != sampleRateHeld) {
+		// A rate change can arrive before the first audio sample. Buffers loaded
+		// in that window used the 48 kHz fallback, so resample from that rate.
+		int held = sampleRateHeld > 0 ? sampleRateHeld : 48000;
+		if (next > 0 && next != held) {
 			for (int b = 0; b < 2; b++) {
 				int n = store.length(b);
 				if (n < 2)
@@ -3543,7 +3593,7 @@ struct XFXSamplerModule : Module {
 				std::vector<float> right((size_t)n);
 				for (int i = 0; i < n; i++)
 					store.read(b, i, left[(size_t)i], right[(size_t)i]);
-				samplerResampleVectors(left, right, sampleRateHeld, next);
+				samplerResampleVectors(left, right, held, next);
 				int cap = recordCap((float)next);
 				if ((int)left.size() > cap) {
 					left.resize((size_t)cap);
@@ -3607,14 +3657,16 @@ struct XFXSamplerModule : Module {
 		if (saveArmed.load()) {
 			char path[512];
 			int buffer = 0;
+			int fileScale = 0;
 			{
 				std::lock_guard<std::mutex> lock(ioMu);
 				std::memcpy(path, armedSaveChars, sizeof(path));
 				buffer = armedSaveBuffer;
+				fileScale = armedSaveFileScale;
 			}
 			path[sizeof(path) - 1] = 0;
 			if (path[0])
-				store.publishSave(buffer, sampleRateHeld > 0 ? sampleRateHeld : 48000, path);
+				store.publishSave(buffer, sampleRateHeld > 0 ? sampleRateHeld : 48000, path, fileScale);
 			if (!store.saveInbox.load())
 				saveArmed.store(0);
 		}
@@ -3649,8 +3701,9 @@ struct XFXSamplerModule : Module {
 			inGain = std::pow(10.f, inDb / 20.f);
 			inGainValid = 1;
 		}
-		L *= 0.2f * inGain;
-		R *= 0.2f * inGain;
+		// 10 V is full scale, matching Rack audio, VCV Recorder, and the VST3 host.
+		L *= 0.1f * inGain;
+		R *= 0.1f * inGain;
 
 		float sync = inputs[SYNC_INPUT].isConnected() ? inputs[SYNC_INPUT].getVoltage() : 0.f;
 		if (!samplerFinite(sync))
@@ -3747,6 +3800,26 @@ struct XFXSamplerModule : Module {
 			recGain = 0.f;
 			recFadeOut = 0;
 			bool playingLoop = playOn && store.length(store.active) >= 2;
+			// Polyphonic gates sound a loop even when PLAY is off. Recording
+			// then has to use the other slot, or the take clears the buffer
+			// the voices are reading.
+			if (!playingLoop && playMode == kModeLoop && store.length(store.active) >= 2) {
+				for (int c = 0; c < kSamplerVoices; c++) {
+					if (voices[c].envStage != 0) {
+						playingLoop = true;
+						break;
+					}
+				}
+				if (!playingLoop && multiGate) {
+					int gateCh = inputs[GATE_INPUT].channels;
+					for (int c = 0; c < gateCh; c++) {
+						if (inputs[GATE_INPUT].getVoltage(c) >= 1.f) {
+							playingLoop = true;
+							break;
+						}
+					}
+				}
+			}
 			// Same-slot mode records into the buffer that is playing. The
 			// default, and auto-swap, record onto the other slot.
 			bool background = playingLoop && bgRecord != 2;
@@ -4258,7 +4331,29 @@ struct XFXSamplerModule : Module {
 		if (playStarted && motionSign < 0 && win >= 2)
 			loopClock = (double)win;
 		if (playMode == kModeLoop && play && len >= 2 && !mult) {
-			double clockStep = (double)motionSign;
+			// The bounce clock has to travel with the playhead. A 1x step
+			// left ping-pong turning around while the reader was still
+			// mid-loop, and returning Speed to 1x did not put them back together.
+			double clockStep = (double)speed;
+			int clockEngine = (int)(params[PLAY_ENGINE].getValue() + 0.5f);
+			if (clockEngine == 0) {
+				float pitchKnob = params[PLAY_PITCH].getValue() + cvOffset(PLAY_PITCH, 48.f);
+				float volts = 0.f;
+				if (inputs[VOCT_INPUT].isConnected())
+					volts = channelVoltage(inputs[VOCT_INPUT], 0);
+				if (!samplerFinite(volts))
+					volts = 0.f;
+				float pitchVolts = sliceKeyMode() ? 0.f : volts;
+				int root = (int)(params[PLAY_ROOT].getValue() + 0.5f);
+				if (root < 0)
+					root = 0;
+				if (root > 127)
+					root = 127;
+				int note = root;
+				if (inputs[VOCT_INPUT].isConnected())
+					note = samplerNote(pitchVolts);
+				clockStep *= (double)std::pow(2.f, ((float)(note - root) + pitchKnob) / 12.f);
+			}
 			if (fitActive)
 				clockStep *= fitMul;
 			loopClock += clockStep;
@@ -4571,7 +4666,8 @@ struct XFXSamplerModule : Module {
 				markOnsetsDirty(store.active);
 			}
 			else if (!region && len >= 2) {
-				float thr = std::pow(10.f, cropThresholdDb / 20.f);
+				// Keep crop at the same voltage now that 5 V stores at 0.5.
+				float thr = 0.5f * std::pow(10.f, cropThresholdDb / 20.f);
 				int first = -1;
 				int last = -1;
 				for (int i = 0; i < len; i++) {
@@ -4680,6 +4776,9 @@ struct XFXSamplerModule : Module {
 			declickN = 1;
 		if (polyRelN < declickN)
 			polyRelN = declickN;
+		int polyAtkN = atkN;
+		if (polyAtkN < declickN)
+			polyAtkN = declickN;
 		bool polyLoop = playMode == kModeLoop && multiGate;
 		float velAmt = params[SAMPLE_VEL].getValue();
 		if (velAmt < 0.f)
@@ -4830,9 +4929,9 @@ struct XFXSamplerModule : Module {
 					if (voices[c].envStage == 0) {
 						voices[c].seek = 1;
 						voices[c].played = 0.0;
+						voices[c].env = 0.f;
+						voices[c].envStage = 1;
 					}
-					voices[c].env = 1.f;
-					voices[c].envStage = 2;
 				}
 				if (polyLoop && falling && voices[c].envStage != 0) {
 					if (voices[c].env < 0.001f)
@@ -5024,6 +5123,7 @@ struct XFXSamplerModule : Module {
 					voices[c].tailR = voices[c].lastR;
 				}
 				samplerVoiceSeek(voices[c], voiceWinNow, motionSign < 0, (c / 2) * 128);
+				endHold[c] = 0;
 			}
 			// The clock phase keeps counting while the voice is idle. A gate
 			// rise or PLAY starts at Start. The fit rate, not that phase,
@@ -5156,7 +5256,7 @@ struct XFXSamplerModule : Module {
 				float jumpR = std::fabs(sampleR - voices[c].lastR);
 				if (jumpR > jump)
 					jump = jumpR;
-				if (jump > 0.15f) {
+				if (jump > 0.075f) {
 					int fade = fadeFrames;
 					if (fade < 16)
 						fade = 16;
@@ -5197,12 +5297,34 @@ struct XFXSamplerModule : Module {
 				}
 				if (step < 1e-4f)
 					step = 1e-4f;
+				double playedBefore = voices[c].played;
 				voices[c].played += (double)step;
 				bool loopHeld = playMode == kModeLoopGate && gate && !gateStopsAtEnd;
 				// Release can finish on the last sample before `played` lands on `win`.
+				// The reader clamp holds a one-shot at endWin - 1e-4. Use that same
+				// limit here, and treat a played count that does not advance as the end.
 				bool reachedEnd = voices[c].played >= (double)endWin - (double)step;
 				if (loopHeld)
 					reachedEnd = voices[c].played >= (double)endWin;
+				if (!loopHeld && voices[c].readValid && voices[c].readPos >= (double)endWin - 1e-4)
+					reachedEnd = true;
+				if (!loopHeld && !(voices[c].played > playedBefore))
+					reachedEnd = true;
+				if (!loopHeld && (playMode == kModeOneShot || playMode == kModeOneShotGate)) {
+					// The tape reader holds on the last frame until played catches up.
+					// If that hold lasts longer than twice the end fade, fire EOC anyway.
+					bool held = voices[c].readValid && voices[c].readPos >= (double)endWin - 1e-4;
+					if (held && voices[c].endTrig <= 0) {
+						endHold[c]++;
+						int fade = relN;
+						if (fade < 1)
+							fade = 1;
+						if (endHold[c] > fade * 2)
+							reachedEnd = true;
+					}
+					else
+						endHold[c] = 0;
+				}
 				if (reachedEnd) {
 					if (voices[c].endTrig <= 0) {
 						voices[c].endTrig = (int)(0.005f * args.sampleRate);
@@ -5277,13 +5399,29 @@ struct XFXSamplerModule : Module {
 					voices[c].releaseStep = voices[c].env / (float)voices[c].releaseLeft;
 				}
 				if (voices[c].envStage == 3) {
-					if (voices[c].endRelease && voices[c].releaseLeft > 0) {
-						voices[c].env -= voices[c].releaseStep;
-						voices[c].releaseLeft--;
+					if (voices[c].endRelease) {
+						// The end fade follows the playhead. A speed drop during
+						// that fade used to finish the envelope before the region
+						// ended, and the voice stopped with no EOC pulse.
+						double remain = ((double)endWin - voices[c].played) / (double)step;
+						if (remain < 1.0)
+							remain = 1.0;
+						if (!reachedEnd) {
+							voices[c].releaseLeft = (int)(remain + 0.5);
+							if (voices[c].releaseLeft < 1)
+								voices[c].releaseLeft = 1;
+							voices[c].releaseStep = voices[c].env / (float)voices[c].releaseLeft;
+							voices[c].env -= voices[c].releaseStep;
+							if (voices[c].env < 0.f)
+								voices[c].env = 0.f;
+						}
+						else {
+							voices[c].env = 0.f;
+						}
 					}
 					else
 						voices[c].env -= 1.f / (float)relN;
-					if (voices[c].env <= 0.f) {
+					if (voices[c].env <= 0.f && (!voices[c].endRelease || reachedEnd)) {
 						voices[c].env = 0.f;
 						voices[c].envStage = 0;
 						voices[c].endRelease = 0;
@@ -5311,6 +5449,15 @@ struct XFXSamplerModule : Module {
 					voices[c].tailLeft--;
 				}
 			}
+			if (polyLoop && voices[c].envStage == 1 && win >= 2) {
+				voices[c].env += 1.f / (float)polyAtkN;
+				if (voices[c].env >= 1.f) {
+					voices[c].env = 1.f;
+					voices[c].envStage = 2;
+				}
+				sampleL *= voices[c].env;
+				sampleR *= voices[c].env;
+			}
 			if (polyLoop && voices[c].envStage == 3 && win >= 2) {
 				voices[c].env -= 1.f / (float)polyRelN;
 				if (voices[c].env <= 0.f) {
@@ -5325,6 +5472,18 @@ struct XFXSamplerModule : Module {
 				sampleL *= voices[c].env;
 				sampleR *= voices[c].env;
 			}
+			if (polyLoop && voices[c].tailLeft > 0) {
+				int n = voices[c].tailN > 1 ? voices[c].tailN : 1;
+				float u = 1.f - (float)voices[c].tailLeft / (float)n;
+				if (u < 0.f)
+					u = 0.f;
+				if (u > 1.f)
+					u = 1.f;
+				float w = u * u * (3.f - 2.f * u);
+				sampleL = voices[c].tailL * (1.f - w) + sampleL * w;
+				sampleR = voices[c].tailR * (1.f - w) + sampleR * w;
+				voices[c].tailLeft--;
+			}
 			// A shrinking loop can change the wrap slip while the playhead is
 			// inside the fade. The read then jumps. Crossfade that jump from
 			// the sample that was just sounding.
@@ -5333,7 +5492,7 @@ struct XFXSamplerModule : Module {
 				float jumpR = std::fabs(sampleR - voices[c].lastR);
 				if (jumpR > jump)
 					jump = jumpR;
-				if (jump > 0.15f) {
+				if (jump > 0.075f) {
 					int fade = fadeFrames;
 					if (fade < 16)
 						fade = 16;
@@ -5364,8 +5523,8 @@ struct XFXSamplerModule : Module {
 				sampleL = 0.f;
 			if (!samplerFinite(sampleR))
 				sampleR = 0.f;
-			outL[c] = sampleL * 5.f;
-			outR[c] = sampleR * 5.f;
+			outL[c] = sampleL * 10.f;
+			outR[c] = sampleR * 10.f;
 			if (outL[c] > 11.f) outL[c] = 11.f;
 			if (outL[c] < -11.f) outL[c] = -11.f;
 			if (outR[c] > 11.f) outR[c] = 11.f;
@@ -6162,9 +6321,8 @@ struct LcdCell : ParamWidget {
 	}
 };
 
-// Recorded modular audio is stored at volts/5, so a healthy take peaks
-// well under 1. Scale the overview to the buffer peak, with a floor so
-// near-silence stays flat. The peak fills the clear band under the caption.
+// Recorded modular audio is stored at volts/10, so a 5 V take peaks at 0.5.
+// Scale the overview to the buffer peak, with a floor so near-silence stays flat.
 static float samplerWaveLevel(float columnPeak, float bufferPeak) {
 	float denom = bufferPeak > 0.1f ? bufferPeak : 0.1f;
 	float e = columnPeak / denom;
@@ -7334,7 +7492,11 @@ int samplerCheckAll(const char* pluginDir) {
 		float a = polyHeld->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
 		float b = polyHeld->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(1);
 		std::printf("loop gate already high poly %.3f %.3f\n", a, b);
-		fails += samplerFail(std::fabs(a) > 1.f && std::fabs(b) > 1.f, "each held poly gate starts its voice within one sample");
+		for (int i = 0; i < 800; i++)
+			polyHeld->process(args);
+		a = polyHeld->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+		b = polyHeld->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(1);
+		fails += samplerFail(std::fabs(a) > 1.f && std::fabs(b) > 1.f, "each held poly gate reaches its voice after the declick");
 		delete polyHeld;
 	}
 
@@ -7417,7 +7579,7 @@ int samplerCheckAll(const char* pluginDir) {
 	fails += samplerFail(loop->store.length(0) == 400, "first loop is 400 frames");
 	float stored = 0.f, storedR = 0.f;
 	loop->store.read(0, 200, stored, storedR);
-	fails += samplerFail(std::fabs(stored - 0.5f) < 2e-3f, "recorded level is the internal sample");
+	fails += samplerFail(std::fabs(stored - 0.25f) < 2e-3f, "recorded level is the internal sample");
 
 	loop->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
 	loop->params[XFXSamplerModule::FN_ODUB].setValue(1.f);
@@ -7451,10 +7613,10 @@ int samplerCheckAll(const char* pluginDir) {
 		loop->store.read(0, i, sl, sr);
 		if (sl > mixMax)
 			mixMax = sl;
-		if (sl > 0.7f)
+		if (sl > 0.35f)
 			mixed++;
 	}
-	fails += samplerFail(mixMax > 0.7f && mixMax < 2.f && mixed > mixN / 2, "overdub with full feedback keeps the old loop and adds the input");
+	fails += samplerFail(mixMax > 0.35f && mixMax < 2.f && mixed > mixN / 2, "overdub with full feedback keeps the old loop and adds the input");
 	loop->params[XFXSamplerModule::FN_ODUB].setValue(0.f);
 	for (int i = 0; i < 200; i++)
 		loop->process(pargs);
@@ -7478,7 +7640,7 @@ int samplerCheckAll(const char* pluginDir) {
 		delete odubHist;
 	}
 	loop->store.read(0, 200, stored, storedR);
-	fails += samplerFail(std::fabs(stored - 0.5f) < 1e-3f, "undo restores the overdub");
+	fails += samplerFail(std::fabs(stored - 0.25f) < 1e-3f, "undo restores the overdub");
 
 	loop->onReset({});
 	loop->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
@@ -7526,7 +7688,7 @@ int samplerCheckAll(const char* pluginDir) {
 	fails += samplerFail(loop->store.length(0) == 34, "insert splices the new audio into the loop");
 	float inserted = 0.f, insertedR = 0.f;
 	loop->store.read(0, 12, inserted, insertedR);
-	fails += samplerFail(std::fabs(inserted - 1.f) < 1e-3f, "inserted audio sits at the playhead");
+	fails += samplerFail(std::fabs(inserted - 0.5f) < 1e-3f, "inserted audio sits at the playhead");
 
 	loop->onReset({});
 	loop->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
@@ -7740,7 +7902,7 @@ int samplerCheckAll(const char* pluginDir) {
 	{
 		float l = 0.f, r = 0.f;
 		loop->store.read(0, 48002, l, r);
-		fails += samplerFail(loop->store.length(0) > 96000 && std::fabs(l - 1.f) < 0.05f, "insert lands in the middle of a 2 second loop");
+		fails += samplerFail(loop->store.length(0) > 96000 && std::fabs(l - 0.5f) < 0.05f, "insert lands in the middle of a 2 second loop");
 		loop->store.read(0, 10, l, r);
 		fails += samplerFail(std::fabs(l - 0.2f) < 0.05f, "insert leaves the head of the loop");
 	}
@@ -7780,7 +7942,7 @@ int samplerCheckAll(const char* pluginDir) {
 	{
 		float l = 0.f, r = 0.f;
 		reloaded->store.read(0, 4, l, r);
-		fails += samplerFail(restored && std::fabs(l - 0.3f) < 0.05f, "patch save and reload keeps the loop");
+		fails += samplerFail(restored && std::fabs(l - 0.15f) < 0.05f, "patch save and reload keeps the loop");
 	}
 
 	loop->onReset({});
@@ -7886,7 +8048,7 @@ int samplerCheckAll(const char* pluginDir) {
 		dir->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
 		dir->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 16;
 		for (int i = 0; i < 32; i++)
-			dir->store.write(0, i, 0.05f * (float)i, 0.f);
+			dir->store.write(0, i, 0.025f * (float)i, 0.f);
 		dir->params[XFXSamplerModule::PLAY_DIRECTION].setValue(1.f);
 		dir->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
 		float prev = 0.f;
@@ -7904,7 +8066,7 @@ int samplerCheckAll(const char* pluginDir) {
 		dir->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
 		dir->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 16;
 		for (int i = 0; i < 16; i++)
-			dir->store.write(0, i, 0.1f * (float)i, 0.f);
+			dir->store.write(0, i, 0.05f * (float)i, 0.f);
 		dir->params[XFXSamplerModule::PLAY_DIRECTION].setValue(2.f);
 		dir->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
 		float seq[24];
@@ -7932,6 +8094,408 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(dir->pongSign == 1, "leaving ping-pong clears the reverse leg");
 		fails += samplerFail(rising, "forward after ping-pong plays forward with REV off");
 		delete dir;
+	}
+
+	{
+		// Speed changes the playhead rate. Ping-pong has to bounce with it,
+		// including after Speed returns to 1x.
+		XFXSamplerModule* pong = new XFXSamplerModule;
+		pong->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		pong->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		pong->params[XFXSamplerModule::PLAY_DIRECTION].setValue(2.f);
+		pong->params[XFXSamplerModule::PLAY_SPEED].setValue(0.5f);
+		pong->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		pong->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		for (int i = 0; i < 64; i++)
+			pong->store.write(0, i, 0.01f * (float)i, 0.f);
+		pong->store.setLength(0, 64);
+		Module::ProcessArgs slowArgs;
+		slowArgs.sampleRate = 48000.f;
+		slowArgs.sampleTime = 1.f / 48000.f;
+		int flips = 0;
+		int last = pong->pongSign;
+		for (int i = 0; i < 280; i++) {
+			pong->process(slowArgs);
+			if (pong->pongSign != last) {
+				flips++;
+				last = pong->pongSign;
+			}
+		}
+		fails += samplerFail(flips >= 2, "ping-pong still bounces at half speed");
+		fails += samplerFail(std::fabs(pong->loopClock - pong->voices[0].phase) < 3.0, "half speed keeps the bounce clock on the playhead");
+		pong->params[XFXSamplerModule::PLAY_SPEED].setValue(1.f);
+		flips = 0;
+		last = pong->pongSign;
+		for (int i = 0; i < 200; i++) {
+			pong->process(slowArgs);
+			if (pong->pongSign != last) {
+				flips++;
+				last = pong->pongSign;
+			}
+		}
+		fails += samplerFail(flips >= 2, "ping-pong still bounces after speed returns to 1x");
+		fails += samplerFail(std::fabs(pong->loopClock - pong->voices[0].phase) < 3.0, "returning to 1x keeps the bounce clock on the playhead");
+		delete pong;
+	}
+
+	{
+		XFXSamplerModule* rec = new XFXSamplerModule;
+		rec->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		rec->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		rec->params[XFXSamplerModule::LOOP_REC_MODE].setValue(0.f);
+		rec->params[XFXSamplerModule::LOOP_INPUT].setValue(0.8333f);
+		rec->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+		rec->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		rec->params[XFXSamplerModule::FN_REC].setValue(1.f);
+		Module::ProcessArgs recArgs;
+		recArgs.sampleRate = 48000.f;
+		recArgs.sampleTime = 1.f / 48000.f;
+		for (int i = 0; i < 2400; i++) {
+			float s = 5.f * std::sin(2.f * 3.14159265f * 440.f * (float)i / 48000.f);
+			rec->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(s, 0);
+			rec->process(recArgs);
+		}
+		rec->params[XFXSamplerModule::FN_REC].setValue(0.f);
+		for (int i = 0; i < 800; i++)
+			rec->process(recArgs);
+		float stored = 0.f;
+		int n = rec->store.length(0);
+		for (int i = 0; i < n; i++) {
+			float l = 0.f, r = 0.f;
+			rec->store.read(0, i, l, r);
+			if (std::fabs(l) > stored)
+				stored = std::fabs(l);
+		}
+		// 10 V is buffer 1, so a 5 V recording is stored at 0.5 and saved at 0.5.
+		fails += samplerFail(n > 1000 && std::fabs(stored - 0.5f) < 0.02f, "a 5 V recording is stored at the playback scale");
+		rec->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		float playPeak = 0.f;
+		for (int i = 0; i < 1200; i++) {
+			rec->process(recArgs);
+			float v = std::fabs(rec->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+			if (v > playPeak)
+				playPeak = v;
+		}
+		fails += samplerFail(std::fabs(playPeak - 5.f) < 0.15f, "playing the recording back matches the 5 V input");
+		const char* saved = "/tmp/sampler-level.wav";
+		fails += samplerFail(samplerStoreSaveWav(rec->store, 0, 48000, saved), "save the recording");
+		float wav[8];
+		int wavFrames = 0, wavCh = 0, wavRate = 0;
+		std::vector<float> wavAll((size_t)n * 2 + 8);
+		fails += samplerFail(samplerWavReadFile(saved, wavAll.data(), n, &wavFrames, &wavCh, &wavRate), "read the saved recording");
+		float wavPeak = 0.f;
+		for (int i = 0; i < wavFrames * wavCh; i++) {
+			if (std::fabs(wavAll[(size_t)i]) > wavPeak)
+				wavPeak = std::fabs(wavAll[(size_t)i]);
+		}
+		fails += samplerFail(std::fabs(wavPeak - 0.5f) < 0.02f, "the saved wav of a 5 V recording peaks at 0.5");
+		XFXSamplerModule* back = new XFXSamplerModule;
+		back->requestLoad(0, saved, true);
+		if (back->loadThread.joinable())
+			back->loadThread.join();
+		back->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		back->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		back->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		back->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		for (int i = 0; i < 4; i++)
+			back->process(recArgs);
+		float backPeak = 0.f;
+		float backPlay = 0.f;
+		for (int i = 0; i < back->store.length(0); i++) {
+			float l = 0.f, r = 0.f;
+			back->store.read(0, i, l, r);
+			if (std::fabs(l) > backPeak)
+				backPeak = std::fabs(l);
+		}
+		for (int i = 0; i < 1200; i++) {
+			back->process(recArgs);
+			float v = std::fabs(back->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+			if (v > backPlay)
+				backPlay = v;
+		}
+		fails += samplerFail(std::fabs(backPeak - 0.5f) < 0.02f, "reloading the 5 V wav restores the stored peak");
+		fails += samplerFail(std::fabs(backPlay - 5.f) < 0.2f, "reloaded 5 V wav plays back near 5 V");
+		delete back;
+		(void)wav;
+		delete rec;
+	}
+
+	fails += samplerFail(samplerWavSavePath("take") == "take.wav", "a save name without an extension gains .wav");
+	fails += samplerFail(samplerWavSavePath("take.wav") == "take.wav", "a .wav save name stays unchanged");
+	fails += samplerFail(samplerWavSavePath("take.WAV") == "take.WAV", "a .WAV save name stays unchanged");
+	{
+		XFXSamplerModule* named = new XFXSamplerModule;
+		named->requestSave(0, "/tmp/sampler-take");
+		fails += samplerFail(std::string(named->armedSaveChars) == "/tmp/sampler-take.wav", "save appends .wav before writing");
+		delete named;
+	}
+
+	{
+		// A user WAV and the buffer both use 10 V = 1.
+		const char* loudPath = "/tmp/sampler-loud-load.wav";
+		float loud[16];
+		for (int i = 0; i < 8; i++) {
+			loud[i * 2] = (i == 3) ? 0.9f : 0.2f;
+			loud[i * 2 + 1] = loud[i * 2];
+		}
+		fails += samplerFail(samplerWavWriteFile(loud, 8, 2, 48000, loudPath), "write a loud user wav");
+		XFXSamplerModule* loaded = new XFXSamplerModule;
+		loaded->requestLoad(0, loudPath, true);
+		if (loaded->loadThread.joinable())
+			loaded->loadThread.join();
+		Module::ProcessArgs loadArgs;
+		loadArgs.sampleRate = 48000.f;
+		loadArgs.sampleTime = 1.f / 48000.f;
+		for (int i = 0; i < 4; i++)
+			loaded->process(loadArgs);
+		float peak = 0.f;
+		for (int i = 0; i < loaded->store.length(0); i++) {
+			float l = 0.f, r = 0.f;
+			loaded->store.read(0, i, l, r);
+			if (std::fabs(l) > peak)
+				peak = std::fabs(l);
+		}
+		fails += samplerFail(loaded->store.length(0) == 8 && std::fabs(peak - 0.9f) < 1e-4f, "a user load keeps a 0.9 wav peak at 0.9");
+		json_t* patch = loaded->dataToJson();
+		XFXSamplerModule* again = new XFXSamplerModule;
+		again->dataFromJson(patch);
+		json_decref(patch);
+		for (int i = 0; i < 4; i++)
+			again->process(loadArgs);
+		float back = 0.f;
+		for (int i = 0; i < again->store.length(0); i++) {
+			float l = 0.f, r = 0.f;
+			again->store.read(0, i, l, r);
+			if (std::fabs(l) > back)
+				back = std::fabs(l);
+		}
+		fails += samplerFail(again->store.length(0) == 8 && std::fabs(back - 0.9f) < 0.01f, "patch reload keeps a user-loaded peak");
+		fails += samplerFail(samplerWaveLevel(0.9f, 0.9f) > 0.95f, "a full-scale wav peak still draws at full height");
+		delete again;
+		delete loaded;
+		std::remove(loudPath);
+	}
+
+	{
+		XFXSamplerModule* hot = new XFXSamplerModule;
+		hot->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		hot->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		hot->params[XFXSamplerModule::LOOP_REC_MODE].setValue(0.f);
+		hot->params[XFXSamplerModule::LOOP_INPUT].setValue(0.8333f);
+		hot->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+		hot->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		hot->params[XFXSamplerModule::FN_REC].setValue(1.f);
+		Module::ProcessArgs hotArgs;
+		hotArgs.sampleRate = 48000.f;
+		hotArgs.sampleTime = 1.f / 48000.f;
+		for (int i = 0; i < 2400; i++) {
+			float s = 10.f * std::sin(2.f * 3.14159265f * 440.f * (float)i / 48000.f);
+			hot->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(s, 0);
+			hot->process(hotArgs);
+		}
+		hot->params[XFXSamplerModule::FN_REC].setValue(0.f);
+		for (int i = 0; i < 800; i++)
+			hot->process(hotArgs);
+		float stored = 0.f;
+		int n = hot->store.length(0);
+		for (int i = 0; i < n; i++) {
+			float l = 0.f, r = 0.f;
+			hot->store.read(0, i, l, r);
+			if (std::fabs(l) > stored)
+				stored = std::fabs(l);
+		}
+		fails += samplerFail(n > 1000 && std::fabs(stored - 1.f) < 0.03f, "a 10 V recording is stored at full scale");
+		hot->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		float playPeak = 0.f;
+		for (int i = 0; i < 1200; i++) {
+			hot->process(hotArgs);
+			float v = std::fabs(hot->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+			if (v > playPeak)
+				playPeak = v;
+		}
+		fails += samplerFail(playPeak > 9.5f && playPeak < 10.4f, "a 10 V recording plays back near 10 V");
+		const char* hotPath = "/tmp/sampler-10v.wav";
+		std::remove(hotPath);
+		hot->requestSave(0, hotPath);
+		int before = hot->store.savesFinished.load();
+		for (int spin = 0; spin < 400 && hot->store.savesFinished.load() == before; spin++) {
+			hot->process(hotArgs);
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		}
+		int wavFrames = 0, wavCh = 0, wavRate = 0;
+		std::vector<float> wavAll((size_t)(n > 0 ? n : 1) * 2 + 8);
+		bool read = n > 0 && samplerWavReadFile(hotPath, wavAll.data(), n, &wavFrames, &wavCh, &wavRate);
+		float wavPeak = 0.f;
+		if (read) {
+			for (int i = 0; i < wavFrames * wavCh; i++) {
+				if (std::fabs(wavAll[(size_t)i]) > wavPeak)
+					wavPeak = std::fabs(wavAll[(size_t)i]);
+			}
+		}
+		fails += samplerFail(read && std::fabs(wavPeak - 1.f) < 0.03f, "a 10 V recording saves as a wav peak of 1");
+		XFXSamplerModule* round = new XFXSamplerModule;
+		round->requestLoad(0, hotPath, true);
+		if (round->loadThread.joinable())
+			round->loadThread.join();
+		round->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		round->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		round->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		round->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		for (int i = 0; i < 4; i++)
+			round->process(hotArgs);
+		float reloadPeak = 0.f;
+		float playBack = 0.f;
+		for (int i = 0; i < round->store.length(0); i++) {
+			float l = 0.f, r = 0.f;
+			round->store.read(0, i, l, r);
+			if (std::fabs(l) > reloadPeak)
+				reloadPeak = std::fabs(l);
+		}
+		for (int i = 0; i < 1200; i++) {
+			round->process(hotArgs);
+			float v = std::fabs(round->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+			if (v > playBack)
+				playBack = v;
+		}
+		fails += samplerFail(std::fabs(reloadPeak - 1.f) < 0.03f, "reloading the 10 V wav restores full scale");
+		fails += samplerFail(playBack > 9.5f && playBack < 10.4f, "reloaded 10 V wav plays back near 10 V");
+		delete round;
+		delete hot;
+		std::remove(hotPath);
+	}
+
+	{
+		// A Beta 1-10 patch has no bufferFullScaleVolts. Its samples used 5 V = 1.
+		XFXSamplerModule* legacy = new XFXSamplerModule;
+		for (int i = 0; i < 32; i++)
+			legacy->store.write(0, i, 1.f, 1.f);
+		legacy->store.setLength(0, 32);
+		json_t* oldPatch = legacy->dataToJson();
+		json_object_del(oldPatch, "bufferFullScaleVolts");
+		XFXSamplerModule* opened = new XFXSamplerModule;
+		opened->dataFromJson(oldPatch);
+		json_decref(oldPatch);
+		Module::ProcessArgs legacyArgs;
+		legacyArgs.sampleRate = 48000.f;
+		legacyArgs.sampleTime = 1.f / 48000.f;
+		for (int i = 0; i < 4; i++)
+			opened->process(legacyArgs);
+		float kept = 0.f, keptR = 0.f;
+		opened->store.read(0, 8, kept, keptR);
+		opened->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		opened->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		opened->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		opened->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		float heard = 0.f;
+		for (int i = 0; i < 16; i++) {
+			opened->process(legacyArgs);
+			heard = opened->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+		}
+		fails += samplerFail(std::fabs(kept - 0.5f) < 0.01f, "a legacy patch sample is halved into the 10 V buffer");
+		fails += samplerFail(std::fabs(heard - 5.f) < 0.15f, "a legacy patch still plays a full-scale sample at 5 V");
+		delete opened;
+		delete legacy;
+	}
+
+	{
+		// Poly gates can sound a loop while PLAY is off. REC must not clear
+		// that buffer, and 16 granular voices must stay inside the audio budget.
+		XFXSamplerModule* poly = new XFXSamplerModule;
+		poly->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		poly->params[XFXSamplerModule::PLAY_ENGINE].setValue(2.f);
+		poly->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		poly->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
+		poly->params[XFXSamplerModule::GRAIN_SIZE].setValue(0.881f);
+		poly->params[XFXSamplerModule::GRAIN_DENSITY].setValue(0.932f);
+		poly->params[XFXSamplerModule::GRAIN_SPREAD].setValue(0.860f);
+		poly->params[XFXSamplerModule::GRAIN_SPRAY].setValue(0.552f);
+		poly->params[XFXSamplerModule::PLAY_START].setValue(0.285f);
+		for (int i = 0; i < 8000; i++) {
+			float s = 0.2f * std::sin(2.f * 3.14159265f * 180.f * (float)i / 48000.f);
+			poly->store.write(0, i, s, s);
+		}
+		poly->inputs[XFXSamplerModule::GATE_INPUT].channels = 16;
+		poly->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+		poly->inputs[XFXSamplerModule::CV1_INPUT].channels = 1;
+		poly->inputs[XFXSamplerModule::CV2_INPUT].channels = 1;
+		poly->inputs[XFXSamplerModule::SYNC_INPUT].channels = 1;
+		poly->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 16;
+		poly->outputs[XFXSamplerModule::OUT_R_OUTPUT].channels = 16;
+		poly->cvAssign[0].store(XFXSamplerModule::PLAY_SLICE);
+		poly->cvAssign[1].store(XFXSamplerModule::PLAY_SLICES);
+		Module::ProcessArgs polyArgs;
+		polyArgs.sampleRate = 48000.f;
+		polyArgs.sampleTime = 1.f / 48000.f;
+		for (int i = 0; i < 400; i++) {
+			for (int c = 0; c < 16; c++)
+				poly->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(8.f, c);
+			poly->process(polyArgs);
+		}
+		int kept = poly->store.length(0);
+		poly->params[XFXSamplerModule::FN_REC].setValue(1.f);
+		double cpu = 0.0;
+		float prev = 0.f;
+		float maxStep = 0.f;
+		float peak = 0.f;
+		for (int i = 0; i < 12000; i++) {
+			for (int c = 0; c < 16; c++) {
+				int phase = (i + c * 37) % 480;
+				poly->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(phase < 240 ? 8.f : 0.f, c);
+			}
+			poly->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(1.5f, 0);
+			poly->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(2.f * std::sin(2.f * 3.14159265f * 0.4f * (float)i / 48000.f), 0);
+			poly->inputs[XFXSamplerModule::CV2_INPUT].setVoltage(2.f * std::sin(2.f * 3.14159265f * 0.15f * (float)i / 48000.f), 0);
+			poly->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage(((i / 240) % 2) ? 8.f : 0.f, 0);
+			auto t0 = std::chrono::steady_clock::now();
+			poly->process(polyArgs);
+			auto t1 = std::chrono::steady_clock::now();
+			if (i > 500)
+				cpu += std::chrono::duration<double, std::micro>(t1 - t0).count();
+			float y = poly->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+			if (i > 500) {
+				if (std::fabs(y) > peak)
+					peak = std::fabs(y);
+				float step = std::fabs(y - prev);
+				if (step > maxStep)
+					maxStep = step;
+			}
+			prev = y;
+		}
+		double meanUs = cpu / 11499.0;
+		std::printf("poly granular rec mean %.2f us maxStep %.3f peak %.3f len %d other %d\n",
+			meanUs, maxStep, peak, poly->store.length(0), poly->store.length(1));
+		fails += samplerFail(poly->store.length(0) == kept, "poly gate recording leaves the sounding loop intact");
+		fails += samplerFail(poly->store.length(1) > 1000, "poly gate recording writes the other slot");
+		fails += samplerFail(maxStep < 1.2f && peak < 8.f, "poly gate recording does not spike or jump the output");
+		float heldPeak = 0.f;
+		float heldStep = 0.f;
+		float heldPrev = 0.f;
+		for (int i = 0; i < 2000; i++) {
+			for (int c = 0; c < 16; c++)
+				poly->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(8.f, c);
+			poly->process(polyArgs);
+			float y = poly->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+			if (i > 800) {
+				if (std::fabs(y) > heldPeak)
+					heldPeak = std::fabs(y);
+				float step = std::fabs(y - heldPrev);
+				if (step > heldStep)
+					heldStep = step;
+			}
+			heldPrev = y;
+		}
+		for (int i = 0; i < 2000; i++) {
+			poly->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+			poly->process(polyArgs);
+		}
+		float before = poly->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+		poly->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(8.f, 0);
+		poly->process(polyArgs);
+		float rise = std::fabs(poly->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0) - before);
+		fails += samplerFail(heldStep < 0.2f && heldPeak > 0.5f, "held poly gates play the granular loop without jumps");
+		fails += samplerFail(rise < 0.2f, "a poly gate retrigger rises without a one-sample jump");
+		fails += samplerFail(meanUs < 80.0, "16-voice granular recording stays under 80 us per sample");
+		delete poly;
 	}
 
 	{
@@ -7977,7 +8541,7 @@ int samplerCheckAll(const char* pluginDir) {
 		}
 		float kept = 0.f, keptR = 0.f;
 		edit->store.read(0, 200, kept, keptR);
-		fails += samplerFail(edit->store.length(0) < 2000 && std::fabs(kept - 0.5f) < 0.05f, "a recording started 25 ms after insert survives the flatten");
+		fails += samplerFail(edit->store.length(0) < 2000 && std::fabs(kept - 0.25f) < 0.05f, "a recording started 25 ms after insert survives the flatten");
 		delete edit;
 	}
 
@@ -8000,6 +8564,25 @@ int samplerCheckAll(const char* pluginDir) {
 		rate->store.read(0, rate->store.length(0) - 1, endL, endR);
 		fails += samplerFail(samplerFinite(endL) && samplerFinite(endR), "resampled tail stays finite");
 		delete rate;
+	}
+
+	{
+		// A rate change before the first audio sample used to skip resampling
+		// when sampleRateHeld was still unset. Loaded audio then stayed at the
+		// 48 kHz fallback length while the engine ran at the new rate.
+		XFXSamplerModule* early = new XFXSamplerModule;
+		early->sampleRateHeld = 0;
+		int frames = 48000;
+		early->store.setLength(0, frames);
+		early->store.write(0, 0, 0.5f, -0.25f);
+		early->store.write(0, frames - 1, 0.25f, 0.5f);
+		Module::SampleRateChangeEvent earlyEvent;
+		earlyEvent.sampleRate = 96000.f;
+		earlyEvent.sampleTime = 1.f / 96000.f;
+		early->onSampleRateChange(earlyEvent);
+		fails += samplerFail(early->store.length(0) == frames * 2, "a rate change before the first sample still resamples a 48 kHz buffer");
+		fails += samplerFail(early->sampleRateHeld == 96000, "a rate change before the first sample records the new rate");
+		delete early;
 	}
 
 	{
@@ -8674,9 +9257,9 @@ int samplerCheckAll(const char* pluginDir) {
 		for (int i = 0; i < 800; i++) {
 			mark->process(pargs);
 			float v = mark->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
-			if (v > 3.f)
+			if (v > 6.f)
 				heardBefore = true;
-			if (v > 1.2f && v < 3.f)
+			if (v > 2.4f && v < 6.f)
 				heardStart = true;
 		}
 		fails += samplerFail(!heardBefore, "playback does not include audio before the start marker");
@@ -8742,7 +9325,7 @@ int samplerCheckAll(const char* pluginDir) {
 			rec->process(pargs);
 			float s = 0.f, sr = 0.f;
 			rec->store.read(0, 8, s, sr);
-			fails += samplerFail(rec->store.length(0) == 16 && std::fabs(s - 0.5f) < 1e-3f, "redo of record restores the take");
+			fails += samplerFail(rec->store.length(0) == 16 && std::fabs(s - 0.25f) < 1e-3f, "redo of record restores the take");
 			delete recAct;
 		}
 		for (int i = 0; i < 200; i++)
@@ -9143,7 +9726,7 @@ int samplerCheckAll(const char* pluginDir) {
 								engName[eng], sizes[is], dens[id], shapes[ih], spreads[ip], rms, peak, db);
 							char msg[160];
 							std::snprintf(msg, sizeof msg, "%s level within 1.5 dB", engName[eng]);
-							fails += samplerFail(std::fabs(db) <= 1.5f && peak < 3.4f, msg);
+							fails += samplerFail(std::fabs(db) <= 1.5f && peak < 6.8f, msg);
 						}
 					}
 				}
@@ -9261,7 +9844,7 @@ int samplerCheckAll(const char* pluginDir) {
 				if (d > maxStep)
 					maxStep = d;
 			}
-			float amp = 2.5f;
+			float amp = 5.f;
 			float cleanStep = 2.f * amp * std::fabs(std::sin(3.14159265f * expectHz / 48000.f));
 			const int fftN = 8192;
 			std::vector<double> re(fftN), im(fftN);
@@ -9472,7 +10055,7 @@ int samplerCheckAll(const char* pluginDir) {
 			}
 			float meanHz = (cycles > 4 && sumPeriod > 0.0) ? (float)(48000.0 / (sumPeriod / (double)cycles)) : 0.f;
 			float cents = meanHz > 1.f ? (float)(1200.0 * std::log(meanHz / expectHz) / std::log(2.0)) : 999.f;
-			float amp = 0.45f * 5.f;
+			float amp = 0.45f * 10.f;
 			float cleanStep = 2.f * amp * std::fabs(std::sin(3.14159265f * expectHz / 48000.f));
 			if (cleanStep < 1e-4f)
 				cleanStep = 1e-4f;
@@ -9504,7 +10087,7 @@ int samplerCheckAll(const char* pluginDir) {
 			float cents = report("sine", pitches[si], 1.f, y);
 			float ratio = std::pow(2.f, pitches[si] / 12.f);
 			float expectHz = baseHz * ratio;
-			float amp = 0.45f * 5.f;
+			float amp = 0.45f * 10.f;
 			float cleanStep = 2.f * amp * std::fabs(std::sin(3.14159265f * expectHz / 48000.f));
 			float maxStep = 0.f;
 			int spikes = 0;
@@ -10747,7 +11330,7 @@ int samplerCheckAll(const char* pluginDir) {
 			std::snprintf(msg, sizeof msg, "%s loop wrap step stays within 1.1x the sine", seamEng[eng]);
 			fails += samplerFail(normal > 0.f && wrapStep <= 1.12f * normal, msg);
 			std::snprintf(msg, sizeof msg, "%s loop wrap does not exceed the source peak", seamEng[eng]);
-			fails += samplerFail(peak <= 2.5f + 1e-3f, msg);
+			fails += samplerFail(peak <= 5.f + 1e-3f, msg);
 			if (eng < 3) {
 				std::snprintf(msg, sizeof msg, "%s loop period equals the length", seamEng[eng]);
 				fails += samplerFail(period == seamN, msg);
@@ -10788,7 +11371,7 @@ int samplerCheckAll(const char* pluginDir) {
 			char msg[120];
 			std::snprintf(msg, sizeof msg, "%s pre-roll loop period equals the window", seamEng[eng]);
 			fails += samplerFail(period == preLen, msg);
-			fails += samplerFail(peak <= 2.5f + 1e-3f, "pre-roll loop stays within the source peak");
+			fails += samplerFail(peak <= 5.f + 1e-3f, "pre-roll loop stays within the source peak");
 		}
 		for (int i = 0; i < 48050; i++) {
 			float s = 0.5f * std::sin(2.f * 3.14159265f * 220.f * (float)i / 48000.f);
@@ -10883,7 +11466,7 @@ int samplerCheckAll(const char* pluginDir) {
 			fails += samplerFail(period == 48050, "OFF loop period equals the sine-cut length");
 			fails += samplerFail(std::fabs(hz - 220.f) < 0.05f, "OFF loop on the sine cut stays at 220 Hz");
 			fails += samplerFail(dipDb > -1.f, "sine-cut in-loop crossfade dip stays under 1 dB");
-			fails += samplerFail(cutPeak <= 2.5f + 1e-3f, "sine-cut crossfade does not exceed the source peak");
+			fails += samplerFail(cutPeak <= 5.f + 1e-3f, "sine-cut crossfade does not exceed the source peak");
 			fails += samplerFail(cutNormal > 0.f && cutWrap <= 1.12f * cutNormal, "sine-cut wrap step stays within 1.1x");
 		}
 		seam->params[XFXSamplerModule::PLAY_START].setValue(0.f);
@@ -10900,7 +11483,7 @@ int samplerCheckAll(const char* pluginDir) {
 			if (i >= 400) {
 				float s = 0.5f * std::sin(2.f * 3.14159265f * 220.f * (float)i / 48000.f);
 				float y = seam->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
-				shotDiff = std::max(shotDiff, std::fabs(y - s * 5.f));
+				shotDiff = std::max(shotDiff, std::fabs(y - s * 10.f));
 			}
 		}
 		std::printf("one-shot OFF diff %.3e\n", shotDiff);
@@ -11224,7 +11807,7 @@ int samplerCheckAll(const char* pluginDir) {
 			float s = scale * (std::sin(2.f * 3.14159265f * 220.f * t) + 0.8f * std::sin(2.f * 3.14159265f * 277.f * t) + 0.65f * std::sin(2.f * 3.14159265f * 330.f * t));
 			chord->store.write(0, i, s, s);
 		}
-		srcPeak *= scale * 5.f;
+		srcPeak *= scale * 10.f;
 		chord->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
 		float peak = 0.f;
 		for (int i = 0; i < cN * 2; i++) {
@@ -11767,7 +12350,7 @@ int samplerCheckAll(const char* pluginDir) {
 				heard = a;
 				float sl = 0.f, sr = 0.f;
 				plain->store.read(0, 500, sl, sr);
-				expect = sl * 5.f;
+				expect = sl * 10.f;
 			}
 		}
 		fails += samplerFail(same, "unpatched SYNC matches playback with fit armed");
@@ -13189,7 +13772,7 @@ int samplerCheckAll(const char* pluginDir) {
 				maxDiff = std::max(maxDiff, std::max(std::fabs(a - b), std::fabs(ar - br)));
 			}
 			std::snprintf(msg, sizeof msg, "insert %s %s %s stays with the loop", eng, stereo ? "stereo" : "mono", sync ? "sync" : "free");
-			fails += samplerFail(maxDiff < 0.35f, msg);
+			fails += samplerFail(maxDiff < 0.7f, msg);
 			ins->params[XFXSamplerModule::FN_INS].setValue(0.f);
 			ref->process(pargs);
 			ins->process(pargs);
@@ -13201,7 +13784,7 @@ int samplerCheckAll(const char* pluginDir) {
 				maxAbs = std::max(maxAbs, std::max(std::fabs(a), std::fabs(ar)));
 			}
 			std::snprintf(msg, sizeof msg, "insert %s %s %s does not spike", eng, stereo ? "stereo" : "mono", sync ? "sync" : "free");
-			fails += samplerFail(maxAbs < 4.f, msg);
+			fails += samplerFail(maxAbs < 8.f, msg);
 			int at = ins->insertAt;
 			int added = 60;
 			float midL = 0.f, midR = 0.f;
@@ -13209,8 +13792,8 @@ int samplerCheckAll(const char* pluginDir) {
 			if (mid >= 0 && mid < ins->store.length(0))
 				ins->store.read(0, mid, midL, midR);
 			std::snprintf(msg, sizeof msg, "insert %s %s %s stores the new audio", eng, stereo ? "stereo" : "mono", sync ? "sync" : "free");
-			float expectR = stereo ? -0.6f : 0.8f;
-			fails += samplerFail(ins->store.length(0) == n + added && std::fabs(midL - 0.8f) < 0.08f && std::fabs(midR - expectR) < 0.08f, msg);
+			float expectR = stereo ? -0.3f : 0.4f;
+			fails += samplerFail(ins->store.length(0) == n + added && std::fabs(midL - 0.4f) < 0.08f && std::fabs(midR - expectR) < 0.08f, msg);
 			if (sync)
 				fails += samplerFail(ins->fitMul > 0.2 && ins->fitMul < 0.8, "insert sync test is actually tempo-fit");
 			delete ref;
@@ -13454,7 +14037,7 @@ int samplerCheckAll(const char* pluginDir) {
 				prevFixed = hf;
 				if (engine == 0 && i == 199) {
 					float shown = hs * (float)n;
-					float heard = swept->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0) / (0.0002f * 5.f);
+					float heard = swept->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0) / (0.0002f * 10.f);
 					char msg[120];
 					std::snprintf(msg, sizeof msg, "%s start sweep keeps the display on the sounding sample", eng);
 					fails += samplerFail(std::fabs(shown - heard) < 3.f, msg);
@@ -13642,7 +14225,7 @@ int samplerCheckAll(const char* pluginDir) {
 				float head = ph->playheadNorm.load(std::memory_order_acquire);
 				float out = ph->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
 				float shown = head * (float)region;
-				float heard = out / (0.0002f * 5.f);
+				float heard = out / (0.0002f * 10.f);
 				char msg[140];
 				std::snprintf(msg, sizeof msg, "%s phasor %.1f V sets the playhead", eng, volts[s]);
 				fails += samplerFail(std::fabs(head - expect[s]) < 0.02f, msg);
@@ -13667,7 +14250,7 @@ int samplerCheckAll(const char* pluginDir) {
 			std::snprintf(msg, sizeof msg, "%s phasor scrubs with speed 0 and scan 0", eng);
 			fails += samplerFail(std::fabs(still - 0.5f) < 0.02f, msg);
 			std::snprintf(msg, sizeof msg, "%s phasor is audible with speed 0 and scan 0", eng);
-			fails += samplerFail(std::fabs(out / (0.0002f * 5.f) - still * (float)region) < 3.f, msg);
+			fails += samplerFail(std::fabs(out / (0.0002f * 10.f) - still * (float)region) < 3.f, msg);
 			delete ph;
 		}
 	}
@@ -13876,7 +14459,7 @@ int samplerCheckAll(const char* pluginDir) {
 			maxStep = std::max(maxStep, std::fabs(y - prev));
 			prev = y;
 		}
-		fails += samplerFail(maxStep < 0.35f, "the overlapping release does not click");
+		fails += samplerFail(maxStep < 0.7f, "the overlapping release does not click");
 		delete note;
 	}
 	{
@@ -14232,7 +14815,7 @@ int samplerCheckAll(const char* pluginDir) {
 				jump = d;
 			prev = y;
 		}
-		fails += samplerFail(jump < 0.45f, "moving Start during a gated note crossfades without a hard click");
+		fails += samplerFail(jump < 0.9f, "moving Start during a gated note crossfades without a hard click");
 		delete gate;
 	}
 	{
@@ -14940,7 +15523,7 @@ int samplerCheckAll(const char* pluginDir) {
 			keys->process(pargs);
 		fails += samplerFail(keys->voiceSlice[0] == 0 && keys->voiceOrigin[0] < 20, "C4 at 0 V triggers slice 1");
 		fails += samplerFail(std::fabs(keys->voices[0].cachedRatio - 1.f) < 1e-3f, "Slice mode leaves pitch unshifted by V/Oct");
-		fails += samplerFail(keys->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage() > 0.3f && keys->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage() < 0.8f, "slice 1 plays its own audio");
+		fails += samplerFail(keys->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage() > 0.6f && keys->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage() < 1.6f, "slice 1 plays its own audio");
 		keys->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
 		keys->process(pargs);
 		keys->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(2.f / 12.f, 0);
@@ -14948,7 +15531,7 @@ int samplerCheckAll(const char* pluginDir) {
 		for (int i = 0; i < 200; i++)
 			keys->process(pargs);
 		fails += samplerFail(keys->voiceSlice[0] == 2, "two semitones above C4 trigger slice 3");
-		fails += samplerFail(keys->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage() > 1.1f && keys->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage() < 1.8f, "slice 3 plays its own audio");
+		fails += samplerFail(keys->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage() > 2.2f && keys->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage() < 3.6f, "slice 3 plays its own audio");
 		keys->params[XFXSamplerModule::PLAY_PITCH].setValue(12.f);
 		keys->process(pargs);
 		fails += samplerFail(std::fabs(keys->voices[0].cachedRatio - 2.f) < 1e-3f, "PITCH still transposes in Slice mode");
@@ -15071,7 +15654,7 @@ int samplerCheckAll(const char* pluginDir) {
 				click = d;
 			prev = y;
 		}
-		fails += samplerFail(click < 0.35f, "enabling overdub with no input does not click");
+		fails += samplerFail(click < 0.7f, "enabling overdub with no input does not click");
 		edit->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(2.f, 0);
 		for (int i = 0; i < 400; i++)
 			edit->process(pargs);
@@ -15622,7 +16205,7 @@ int samplerCheckAll(const char* pluginDir) {
 				m->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
 				const int n = 8000;
 				for (int i = 0; i < n; i++) {
-					float s = 0.6f * std::sin(2.f * 3.14159265f * 180.f * (float)i / 48000.f);
+					float s = 0.3f * std::sin(2.f * 3.14159265f * 180.f * (float)i / 48000.f);
 					m->store.write(0, i, s, s);
 				}
 				for (int i = 0; i < 400; i++)
@@ -16006,6 +16589,199 @@ int samplerCheckAll(const char* pluginDir) {
 			delete cvBack;
 			delete cv;
 		}
+	}
+	{
+		// A speed drop during the end fade must still reach the region end
+		// and fire EOC, or an EOC-to-gate loop stops.
+		XFXSamplerModule* drop = new XFXSamplerModule;
+		drop->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+		drop->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+		drop->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		drop->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+		drop->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.5f);
+		drop->params[XFXSamplerModule::PLAY_SPEED].setValue(2.f);
+		drop->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		drop->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		drop->outputs[XFXSamplerModule::TRIG_OUTPUT].channels = 1;
+		drop->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+		for (int i = 0; i < 4800; i++)
+			drop->store.write(0, i, 0.4f, 0.4f);
+		drop->store.setLength(0, 4800);
+		drop->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		drop->process(pargs);
+		drop->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		bool eoc = false;
+		for (int i = 0; i < 8000; i++) {
+			if (i == 2000)
+				drop->params[XFXSamplerModule::PLAY_SPEED].setValue(0.5f);
+			drop->process(pargs);
+			if (drop->outputs[XFXSamplerModule::TRIG_OUTPUT].getVoltage(0) > 5.f)
+				eoc = true;
+		}
+		fails += samplerFail(eoc, "EOC fires when speed drops before a one-shot ends");
+		fails += samplerFail(drop->voices[0].envStage == 0, "a one-shot still stops after a speed drop");
+		delete drop;
+	}
+	{
+		// Below 1x the reader holds on the last frame. EOC must still fire
+		// when the played count is kept behind that held playhead.
+		XFXSamplerModule* held = new XFXSamplerModule;
+		held->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+		held->params[XFXSamplerModule::PLAY_ENGINE].setValue(0.f);
+		held->params[XFXSamplerModule::PLAY_SPEED].setValue(0.89f);
+		held->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+		held->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+		held->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		held->outputs[XFXSamplerModule::TRIG_OUTPUT].channels = 1;
+		held->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+		for (int i = 0; i < 2400; i++)
+			held->store.write(0, i, 0.3f, 0.3f);
+		held->store.setLength(0, 2400);
+		held->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		held->process(pargs);
+		held->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		bool eoc = false;
+		for (int i = 0; i < 8000; i++) {
+			held->process(pargs);
+			if (held->voices[0].readValid && held->voices[0].readPos >= 2400.0 - 1e-4) {
+				// Keep the played count short of the usual end threshold.
+				held->voices[0].played = 2000.0;
+			}
+			if (held->outputs[XFXSamplerModule::TRIG_OUTPUT].getVoltage(0) > 5.f)
+				eoc = true;
+			if (eoc)
+				break;
+		}
+		fails += samplerFail(eoc, "EOC fires if the playhead holds on the last frame");
+		delete held;
+	}
+	{
+		// A grid of sub-unity speeds must each finish a one-shot with EOC.
+		int missed = 0;
+		for (int s = 0; s < 12; s++) {
+			float speed = 0.50f + 0.04f * (float)s;
+			XFXSamplerModule* grid = new XFXSamplerModule;
+			grid->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+			grid->params[XFXSamplerModule::PLAY_ENGINE].setValue(0.f);
+			grid->params[XFXSamplerModule::PLAY_SPEED].setValue(speed);
+			grid->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+			grid->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+			grid->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+			grid->outputs[XFXSamplerModule::TRIG_OUTPUT].channels = 1;
+			grid->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+			grid->inputs[XFXSamplerModule::VOCT_INPUT].channels = 1;
+			grid->inputs[XFXSamplerModule::VOCT_INPUT].setVoltage(-2.f / 12.f, 0);
+			int frames = 1800 + s * 17;
+			for (int i = 0; i < frames; i++)
+				grid->store.write(0, i, 0.25f, 0.25f);
+			grid->store.setLength(0, frames);
+			grid->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+			grid->process(pargs);
+			grid->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+			bool eoc = false;
+			int limit = (int)((float)frames / (speed * 0.8f)) + 4800;
+			for (int i = 0; i < limit; i++) {
+				grid->process(pargs);
+				if (grid->outputs[XFXSamplerModule::TRIG_OUTPUT].getVoltage(0) > 5.f) {
+					eoc = true;
+					break;
+				}
+			}
+			if (!eoc)
+				missed++;
+			delete grid;
+		}
+		fails += samplerFail(missed == 0, "one-shot EOC fires across a grid of speeds below 1x");
+	}
+	{
+		// Fit length is a loop beat count. It needs Loop mode and SYNC.
+		// One-shot, including EOC patched back to the gate, plays once per gate.
+		XFXSamplerModule* once = new XFXSamplerModule;
+		once->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+		once->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+		once->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		once->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+		once->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+		once->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		once->fitLength.store(4);
+		once->outputs[XFXSamplerModule::TRIG_OUTPUT].channels = 1;
+		once->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+		for (int i = 0; i < 2400; i++)
+			once->store.write(0, i, 0.4f, 0.4f);
+		once->store.setLength(0, 2400);
+		once->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		once->process(pargs);
+		once->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		int eocs = 0;
+		bool eocHigh = false;
+		for (int i = 0; i < 8000; i++) {
+			once->process(pargs);
+			bool high = once->outputs[XFXSamplerModule::TRIG_OUTPUT].getVoltage(0) > 5.f;
+			if (high && !eocHigh)
+				eocs++;
+			eocHigh = high;
+		}
+		fails += samplerFail(eocs == 1, "fit length does not repeat a one-shot");
+		fails += samplerFail(once->voices[0].envStage == 0, "a one-shot with fit length stops at the end");
+		delete once;
+
+		XFXSamplerModule* fit = new XFXSamplerModule;
+		fit->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		fit->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+		fit->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		fit->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		fit->fitLength.store(4);
+		fit->outputs[XFXSamplerModule::TRIG_OUTPUT].channels = 1;
+		fit->inputs[XFXSamplerModule::SYNC_INPUT].channels = 1;
+		for (int i = 0; i < 4800; i++)
+			fit->store.write(0, i, 0.4f, 0.4f);
+		fit->store.setLength(0, 4800);
+		int wraps = 0;
+		bool wrapHigh = false;
+		for (int i = 0; i < 48000; i++) {
+			fit->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage((i % 12000) < 48 ? 10.f : 0.f, 0);
+			fit->process(pargs);
+			bool high = fit->outputs[XFXSamplerModule::TRIG_OUTPUT].getVoltage(0) > 5.f;
+			if (high && !wrapHigh)
+				wraps++;
+			wrapHigh = high;
+		}
+		// 4 beats at 12000 samples per beat is 48000 samples, one wrap per second.
+		fails += samplerFail(wraps >= 1 && wraps <= 3, "fit length sets the loop period when SYNC is patched");
+		delete fit;
+	}
+	{
+		XFXSamplerModule* rev = new XFXSamplerModule;
+		rev->params[XFXSamplerModule::PLAY_MODE].setValue(0.f);
+		rev->params[XFXSamplerModule::PLAY_ENGINE].setValue(1.f);
+		rev->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		rev->params[XFXSamplerModule::SAMPLE_ATTACK].setValue(0.f);
+		rev->params[XFXSamplerModule::SAMPLE_RELEASE].setValue(0.f);
+		rev->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		rev->cvAssign[0] = XFXSamplerModule::PLAY_SPEED;
+		rev->params[XFXSamplerModule::CV_ATTEN1].setValue(1.f);
+		rev->inputs[XFXSamplerModule::CV1_INPUT].channels = 1;
+		rev->inputs[XFXSamplerModule::GATE_INPUT].channels = 1;
+		rev->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		for (int i = 0; i < 4800; i++)
+			rev->store.write(0, i, 0.4f, 0.4f);
+		rev->store.setLength(0, 4800);
+		rev->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(10.f, 0);
+		rev->process(pargs);
+		rev->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+		for (int i = 0; i < 200; i++)
+			rev->process(pargs);
+		rev->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(-4.f, 0);
+		double before = rev->voices[0].analysis;
+		float peak = 0.f;
+		for (int i = 0; i < 200; i++) {
+			rev->process(pargs);
+			peak = std::max(peak, std::fabs(rev->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0)));
+		}
+		fails += samplerFail(rev->effectiveSpeed() < -0.5f, "negative speed CV reverses");
+		fails += samplerFail(rev->voices[0].analysis < before - 10.0, "negative speed CV moves the playhead backward");
+		fails += samplerFail(peak > 0.05f, "negative speed CV keeps playing");
+		delete rev;
 	}
 	releaseSamplerWidget(live);
 	delete preview;

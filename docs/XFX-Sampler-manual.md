@@ -1,6 +1,6 @@
 # XFX Sampler User Manual
 
-XFX Sampler is a 24 HP sampler in the Blamsoft XFX plugin for VCV Rack 2. This manual describes version 2.0.7. The module slug is Sampler.
+XFX Sampler is a 24 HP sampler in the Blamsoft XFX plugin for VCV Rack 2. This manual describes version 2.0.7-beta12. The module slug is Sampler.
 
 A downloadable copy of this manual is [XFX-Sampler-manual.pdf](XFX-Sampler-manual.pdf).
 
@@ -395,7 +395,7 @@ Initialize clears both slots, returns to the PLAY tab and One-shot, selects slot
 | Polyphony | Up to 16 voices |
 | Grains | Up to 16 per voice in GRANULAR |
 | Key zones | Up to 16 |
-| Audio level | ±5 V is full scale. Outputs are limited to ±11 V. |
+| Audio level | ±10 V is full scale. Outputs are limited to ±11 V. |
 | Sample rate | The module runs at Rack’s engine sample rate. |
 | WAV files | Load PCM, float, and Broadcast Wave. Save 32-bit float stereo. |
 | Undo memory | Up to 256 MB per module |

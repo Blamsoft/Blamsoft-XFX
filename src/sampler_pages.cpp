@@ -747,7 +747,7 @@ void SamplerStore::serviceHandoff() {
 	}
 }
 
-void SamplerStore::publishSave(int buffer, int sampleRate, const char* path) {
+void SamplerStore::publishSave(int buffer, int sampleRate, const char* path, int fileScale) {
 	if (buffer < 0 || buffer > 1 || !path || saveInbox.load())
 		return;
 	SamplerSnapshot* snap = 0;
@@ -766,6 +766,7 @@ void SamplerStore::publishSave(int buffer, int sampleRate, const char* path) {
 	snap->map = insertMap[buffer];
 	snap->frames = buf[buffer].frames;
 	snap->sampleRate = sampleRate > 0 ? sampleRate : 48000;
+	snap->fileScale = fileScale ? 1 : 0;
 	std::snprintf(snap->path, sizeof(snap->path), "%s", path);
 	unsigned seen = gen[buffer].load();
 	saveInbox.store(snap);
