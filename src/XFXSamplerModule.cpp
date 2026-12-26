@@ -8142,6 +8142,114 @@ int samplerCheckAll(const char* pluginDir) {
 	}
 
 	{
+		// A user load doubles the file into the 5 V buffer. Patch JSON stores a
+		// peak, and the patch WAV is float, so a value above 1 must survive reload.
+		const char* loudPath = "/tmp/sampler-loud-load.wav";
+		float loud[16];
+		for (int i = 0; i < 8; i++) {
+			loud[i * 2] = (i == 3) ? 0.9f : 0.2f;
+			loud[i * 2 + 1] = loud[i * 2];
+		}
+		fails += samplerFail(samplerWavWriteFile(loud, 8, 2, 48000, loudPath), "write a loud user wav");
+		XFXSamplerModule* loaded = new XFXSamplerModule;
+		loaded->requestLoad(0, loudPath, true);
+		if (loaded->loadThread.joinable())
+			loaded->loadThread.join();
+		Module::ProcessArgs loadArgs;
+		loadArgs.sampleRate = 48000.f;
+		loadArgs.sampleTime = 1.f / 48000.f;
+		for (int i = 0; i < 4; i++)
+			loaded->process(loadArgs);
+		float peak = 0.f;
+		for (int i = 0; i < loaded->store.length(0); i++) {
+			float l = 0.f, r = 0.f;
+			loaded->store.read(0, i, l, r);
+			if (std::fabs(l) > peak)
+				peak = std::fabs(l);
+		}
+		fails += samplerFail(loaded->store.length(0) == 8 && std::fabs(peak - 1.8f) < 1e-4f, "a user load keeps a 0.9 wav peak at 1.8");
+		json_t* patch = loaded->dataToJson();
+		XFXSamplerModule* again = new XFXSamplerModule;
+		again->dataFromJson(patch);
+		json_decref(patch);
+		for (int i = 0; i < 4; i++)
+			again->process(loadArgs);
+		float back = 0.f;
+		for (int i = 0; i < again->store.length(0); i++) {
+			float l = 0.f, r = 0.f;
+			again->store.read(0, i, l, r);
+			if (std::fabs(l) > back)
+				back = std::fabs(l);
+		}
+		fails += samplerFail(again->store.length(0) == 8 && std::fabs(back - 1.8f) < 0.01f, "patch reload keeps a user-loaded peak above 1");
+		fails += samplerFail(samplerWaveLevel(1.8f, 1.8f) > 0.95f, "a doubled wav peak still draws at full height");
+		delete again;
+		delete loaded;
+		std::remove(loudPath);
+	}
+
+	{
+		XFXSamplerModule* hot = new XFXSamplerModule;
+		hot->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		hot->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		hot->params[XFXSamplerModule::LOOP_REC_MODE].setValue(0.f);
+		hot->params[XFXSamplerModule::LOOP_INPUT].setValue(0.8333f);
+		hot->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+		hot->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 1;
+		hot->params[XFXSamplerModule::FN_REC].setValue(1.f);
+		Module::ProcessArgs hotArgs;
+		hotArgs.sampleRate = 48000.f;
+		hotArgs.sampleTime = 1.f / 48000.f;
+		for (int i = 0; i < 2400; i++) {
+			float s = 10.f * std::sin(2.f * 3.14159265f * 440.f * (float)i / 48000.f);
+			hot->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(s, 0);
+			hot->process(hotArgs);
+		}
+		hot->params[XFXSamplerModule::FN_REC].setValue(0.f);
+		for (int i = 0; i < 800; i++)
+			hot->process(hotArgs);
+		float stored = 0.f;
+		int n = hot->store.length(0);
+		for (int i = 0; i < n; i++) {
+			float l = 0.f, r = 0.f;
+			hot->store.read(0, i, l, r);
+			if (std::fabs(l) > stored)
+				stored = std::fabs(l);
+		}
+		fails += samplerFail(n > 1000 && std::fabs(stored - 2.f) < 0.03f, "a 10 V recording is stored above 1");
+		hot->params[XFXSamplerModule::FN_PLAY].setValue(1.f);
+		float playPeak = 0.f;
+		for (int i = 0; i < 1200; i++) {
+			hot->process(hotArgs);
+			float v = std::fabs(hot->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0));
+			if (v > playPeak)
+				playPeak = v;
+		}
+		fails += samplerFail(playPeak > 9.5f && playPeak < 10.4f, "a 10 V recording plays back near 10 V");
+		const char* hotPath = "/tmp/sampler-10v.wav";
+		std::remove(hotPath);
+		hot->requestSave(0, hotPath);
+		int before = hot->store.savesFinished.load();
+		for (int spin = 0; spin < 400 && hot->store.savesFinished.load() == before; spin++) {
+			hot->process(hotArgs);
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		}
+		int wavFrames = 0, wavCh = 0, wavRate = 0;
+		std::vector<float> wavAll((size_t)(n > 0 ? n : 1) * 2 + 8);
+		bool read = n > 0 && samplerWavReadFile(hotPath, wavAll.data(), n, &wavFrames, &wavCh, &wavRate);
+		float wavPeak = 0.f;
+		if (read) {
+			for (int i = 0; i < wavFrames * wavCh; i++) {
+				if (std::fabs(wavAll[(size_t)i]) > wavPeak)
+					wavPeak = std::fabs(wavAll[(size_t)i]);
+			}
+		}
+		fails += samplerFail(read && std::fabs(wavPeak - 1.f) < 0.03f, "a 10 V recording saves as a wav peak of 1");
+		delete hot;
+		std::remove(hotPath);
+	}
+
+	{
 		XFXSamplerModule* edit = new XFXSamplerModule;
 		edit->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
 		edit->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
