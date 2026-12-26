@@ -3800,6 +3800,26 @@ struct XFXSamplerModule : Module {
 			recGain = 0.f;
 			recFadeOut = 0;
 			bool playingLoop = playOn && store.length(store.active) >= 2;
+			// Polyphonic gates sound a loop even when PLAY is off. Recording
+			// then has to use the other slot, or the take clears the buffer
+			// the voices are reading.
+			if (!playingLoop && playMode == kModeLoop && store.length(store.active) >= 2) {
+				for (int c = 0; c < kSamplerVoices; c++) {
+					if (voices[c].envStage != 0) {
+						playingLoop = true;
+						break;
+					}
+				}
+				if (!playingLoop && multiGate) {
+					int gateCh = inputs[GATE_INPUT].channels;
+					for (int c = 0; c < gateCh; c++) {
+						if (inputs[GATE_INPUT].getVoltage(c) >= 1.f) {
+							playingLoop = true;
+							break;
+						}
+					}
+				}
+			}
 			// Same-slot mode records into the buffer that is playing. The
 			// default, and auto-swap, record onto the other slot.
 			bool background = playingLoop && bgRecord != 2;
@@ -4756,6 +4776,9 @@ struct XFXSamplerModule : Module {
 			declickN = 1;
 		if (polyRelN < declickN)
 			polyRelN = declickN;
+		int polyAtkN = atkN;
+		if (polyAtkN < declickN)
+			polyAtkN = declickN;
 		bool polyLoop = playMode == kModeLoop && multiGate;
 		float velAmt = params[SAMPLE_VEL].getValue();
 		if (velAmt < 0.f)
@@ -4906,9 +4929,9 @@ struct XFXSamplerModule : Module {
 					if (voices[c].envStage == 0) {
 						voices[c].seek = 1;
 						voices[c].played = 0.0;
+						voices[c].env = 0.f;
+						voices[c].envStage = 1;
 					}
-					voices[c].env = 1.f;
-					voices[c].envStage = 2;
 				}
 				if (polyLoop && falling && voices[c].envStage != 0) {
 					if (voices[c].env < 0.001f)
@@ -5426,6 +5449,15 @@ struct XFXSamplerModule : Module {
 					voices[c].tailLeft--;
 				}
 			}
+			if (polyLoop && voices[c].envStage == 1 && win >= 2) {
+				voices[c].env += 1.f / (float)polyAtkN;
+				if (voices[c].env >= 1.f) {
+					voices[c].env = 1.f;
+					voices[c].envStage = 2;
+				}
+				sampleL *= voices[c].env;
+				sampleR *= voices[c].env;
+			}
 			if (polyLoop && voices[c].envStage == 3 && win >= 2) {
 				voices[c].env -= 1.f / (float)polyRelN;
 				if (voices[c].env <= 0.f) {
@@ -5439,6 +5471,18 @@ struct XFXSamplerModule : Module {
 				}
 				sampleL *= voices[c].env;
 				sampleR *= voices[c].env;
+			}
+			if (polyLoop && voices[c].tailLeft > 0) {
+				int n = voices[c].tailN > 1 ? voices[c].tailN : 1;
+				float u = 1.f - (float)voices[c].tailLeft / (float)n;
+				if (u < 0.f)
+					u = 0.f;
+				if (u > 1.f)
+					u = 1.f;
+				float w = u * u * (3.f - 2.f * u);
+				sampleL = voices[c].tailL * (1.f - w) + sampleL * w;
+				sampleR = voices[c].tailR * (1.f - w) + sampleR * w;
+				voices[c].tailLeft--;
 			}
 			// A shrinking loop can change the wrap slip while the playhead is
 			// inside the fade. The read then jumps. Crossfade that jump from
@@ -7448,7 +7492,11 @@ int samplerCheckAll(const char* pluginDir) {
 		float a = polyHeld->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
 		float b = polyHeld->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(1);
 		std::printf("loop gate already high poly %.3f %.3f\n", a, b);
-		fails += samplerFail(std::fabs(a) > 1.f && std::fabs(b) > 1.f, "each held poly gate starts its voice within one sample");
+		for (int i = 0; i < 800; i++)
+			polyHeld->process(args);
+		a = polyHeld->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+		b = polyHeld->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(1);
+		fails += samplerFail(std::fabs(a) > 1.f && std::fabs(b) > 1.f, "each held poly gate reaches its voice after the declick");
 		delete polyHeld;
 	}
 
@@ -8347,6 +8395,107 @@ int samplerCheckAll(const char* pluginDir) {
 		fails += samplerFail(std::fabs(heard - 5.f) < 0.15f, "a legacy patch still plays a full-scale sample at 5 V");
 		delete opened;
 		delete legacy;
+	}
+
+	{
+		// Poly gates can sound a loop while PLAY is off. REC must not clear
+		// that buffer, and 16 granular voices must stay inside the audio budget.
+		XFXSamplerModule* poly = new XFXSamplerModule;
+		poly->params[XFXSamplerModule::PLAY_MODE].setValue(2.f);
+		poly->params[XFXSamplerModule::PLAY_ENGINE].setValue(2.f);
+		poly->params[XFXSamplerModule::LOOP_MIX].setValue(1.f);
+		poly->params[XFXSamplerModule::FN_PLAY].setValue(0.f);
+		poly->params[XFXSamplerModule::GRAIN_SIZE].setValue(0.881f);
+		poly->params[XFXSamplerModule::GRAIN_DENSITY].setValue(0.932f);
+		poly->params[XFXSamplerModule::GRAIN_SPREAD].setValue(0.860f);
+		poly->params[XFXSamplerModule::GRAIN_SPRAY].setValue(0.552f);
+		poly->params[XFXSamplerModule::PLAY_START].setValue(0.285f);
+		for (int i = 0; i < 8000; i++) {
+			float s = 0.2f * std::sin(2.f * 3.14159265f * 180.f * (float)i / 48000.f);
+			poly->store.write(0, i, s, s);
+		}
+		poly->inputs[XFXSamplerModule::GATE_INPUT].channels = 16;
+		poly->inputs[XFXSamplerModule::IN_L_INPUT].channels = 1;
+		poly->inputs[XFXSamplerModule::CV1_INPUT].channels = 1;
+		poly->inputs[XFXSamplerModule::CV2_INPUT].channels = 1;
+		poly->inputs[XFXSamplerModule::SYNC_INPUT].channels = 1;
+		poly->outputs[XFXSamplerModule::OUT_L_OUTPUT].channels = 16;
+		poly->outputs[XFXSamplerModule::OUT_R_OUTPUT].channels = 16;
+		poly->cvAssign[0].store(XFXSamplerModule::PLAY_SLICE);
+		poly->cvAssign[1].store(XFXSamplerModule::PLAY_SLICES);
+		Module::ProcessArgs polyArgs;
+		polyArgs.sampleRate = 48000.f;
+		polyArgs.sampleTime = 1.f / 48000.f;
+		for (int i = 0; i < 400; i++) {
+			for (int c = 0; c < 16; c++)
+				poly->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(8.f, c);
+			poly->process(polyArgs);
+		}
+		int kept = poly->store.length(0);
+		poly->params[XFXSamplerModule::FN_REC].setValue(1.f);
+		double cpu = 0.0;
+		float prev = 0.f;
+		float maxStep = 0.f;
+		float peak = 0.f;
+		for (int i = 0; i < 12000; i++) {
+			for (int c = 0; c < 16; c++) {
+				int phase = (i + c * 37) % 480;
+				poly->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(phase < 240 ? 8.f : 0.f, c);
+			}
+			poly->inputs[XFXSamplerModule::IN_L_INPUT].setVoltage(1.5f, 0);
+			poly->inputs[XFXSamplerModule::CV1_INPUT].setVoltage(2.f * std::sin(2.f * 3.14159265f * 0.4f * (float)i / 48000.f), 0);
+			poly->inputs[XFXSamplerModule::CV2_INPUT].setVoltage(2.f * std::sin(2.f * 3.14159265f * 0.15f * (float)i / 48000.f), 0);
+			poly->inputs[XFXSamplerModule::SYNC_INPUT].setVoltage(((i / 240) % 2) ? 8.f : 0.f, 0);
+			auto t0 = std::chrono::steady_clock::now();
+			poly->process(polyArgs);
+			auto t1 = std::chrono::steady_clock::now();
+			if (i > 500)
+				cpu += std::chrono::duration<double, std::micro>(t1 - t0).count();
+			float y = poly->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+			if (i > 500) {
+				if (std::fabs(y) > peak)
+					peak = std::fabs(y);
+				float step = std::fabs(y - prev);
+				if (step > maxStep)
+					maxStep = step;
+			}
+			prev = y;
+		}
+		double meanUs = cpu / 11499.0;
+		std::printf("poly granular rec mean %.2f us maxStep %.3f peak %.3f len %d other %d\n",
+			meanUs, maxStep, peak, poly->store.length(0), poly->store.length(1));
+		fails += samplerFail(poly->store.length(0) == kept, "poly gate recording leaves the sounding loop intact");
+		fails += samplerFail(poly->store.length(1) > 1000, "poly gate recording writes the other slot");
+		fails += samplerFail(maxStep < 1.2f && peak < 8.f, "poly gate recording does not spike or jump the output");
+		float heldPeak = 0.f;
+		float heldStep = 0.f;
+		float heldPrev = 0.f;
+		for (int i = 0; i < 2000; i++) {
+			for (int c = 0; c < 16; c++)
+				poly->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(8.f, c);
+			poly->process(polyArgs);
+			float y = poly->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+			if (i > 800) {
+				if (std::fabs(y) > heldPeak)
+					heldPeak = std::fabs(y);
+				float step = std::fabs(y - heldPrev);
+				if (step > heldStep)
+					heldStep = step;
+			}
+			heldPrev = y;
+		}
+		for (int i = 0; i < 2000; i++) {
+			poly->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(0.f, 0);
+			poly->process(polyArgs);
+		}
+		float before = poly->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0);
+		poly->inputs[XFXSamplerModule::GATE_INPUT].setVoltage(8.f, 0);
+		poly->process(polyArgs);
+		float rise = std::fabs(poly->outputs[XFXSamplerModule::OUT_L_OUTPUT].getVoltage(0) - before);
+		fails += samplerFail(heldStep < 0.2f && heldPeak > 0.5f, "held poly gates play the granular loop without jumps");
+		fails += samplerFail(rise < 0.2f, "a poly gate retrigger rises without a one-sample jump");
+		fails += samplerFail(meanUs < 80.0, "16-voice granular recording stays under 80 us per sample");
+		delete poly;
 	}
 
 	{
