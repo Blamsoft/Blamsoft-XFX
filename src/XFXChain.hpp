@@ -6,3 +6,5 @@ using namespace rack;
 extern Plugin* pluginInstance;
 extern Model* modelXFXChain;
 extern Model* modelXFXSampler;
+extern Model* modelXFXLooper;
+extern Model* modelXFXGranular;
