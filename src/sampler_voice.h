@@ -103,6 +103,11 @@ struct SamplerVoice {
 	int ringAbs[8192];
 	int ringSlotGen[8192];
 	int ringReady;
+	// Decoupled RESAMPLE grains. Each grain is (srcStart, rate, length, window).
+	// rate is the pitch ratio and is never taken from a cursor delta.
+	double rsStart[kSamplerGrains];
+	int rsAge[kSamplerGrains];
+	int rsLen;
 	uint32_t rng;
 	int grainTimer;
 	double grainScanPos;
@@ -228,6 +233,11 @@ struct SamplerVoice {
 		ringFilled = 0;
 		ringGen++;
 		ringReady = 0;
+		rsLen = 0;
+		for (int i = 0; i < kSamplerGrains; i++) {
+			rsStart[i] = 0.0;
+			rsAge[i] = 0;
+		}
 		loopSeam = 0;
 		loopFadeN = 0;
 		loopLaw = 0;
