@@ -1,6 +1,6 @@
 # Blamsoft XFX: XFX Chain
 
-Blamsoft XFX is Blamsoft's free, open-source plugin that will hold future free modules. XFX Chain 2.0.7 is a 21 HP tabbed multi-effect for VCV Rack 2. Seven effects — compressor, EQ, chorus, phaser, distortion, delay, and reverb — share one panel. The tab row shows one effect's knobs at a time. The CHAIN display bypasses an effect on click and reorders the chain on drag. The ENABLE switch bypasses the whole chain. Sidechain, clock sync, and three assignable CV inputs stay on the panel.
+Blamsoft XFX is Blamsoft's free, open-source plugin that will hold future free modules. XFX Chain 2.0.7-beta12 is a 21 HP tabbed multi-effect for VCV Rack 2. Seven effects — compressor, EQ, chorus, phaser, distortion, delay, and reverb — share one panel. The tab row shows one effect's knobs at a time. The CHAIN display bypasses an effect on click and reorders the chain on drag. The ENABLE switch bypasses the whole chain. Sidechain, clock sync, and three assignable CV inputs stay on the panel.
 
 Product page: https://blamsoft.com/vcv-rack/xfx-chain/
 
@@ -14,7 +14,7 @@ Poly cables on IN L, IN R, SIDE, and the CV inputs are summed to one channel; th
 
 ## XFX Sampler, XFX Looper, and XFX Granular
 
-This branch is version 2.0.7. The former all-in-one sampler is now three 24 HP modules. They share the recorder, WAV, and 16-voice engine. There are no panel tabs.
+This branch is version 2.0.7. The former all-in-one sampler is now three 24 HP modules. They share the recorder, WAV, and 16-voice engine. There are no panel tabs. Audio is ±10 V full scale.
 
 - **XFX Sampler** (`Sampler`) plays slices, one-shots, gated notes, and loops from V/OCT and GATE.
 - **XFX Looper** (`Looper`) records, overdubs, swaps, and syncs two loop slots.

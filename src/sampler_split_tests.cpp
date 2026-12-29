@@ -439,7 +439,7 @@ int samplerCheckAll(const char* pluginDir) {
 			keys->process(pargs);
 		splitFail(keys->voiceSlice[0] == 0 && keys->voiceOrigin[0] < 20, "C4 at 0 V triggers slice 1");
 		splitFail(std::fabs(keys->voices[0].cachedRatio - 1.f) < 1e-3f, "Slice mode leaves pitch unshifted by V/Oct");
-		splitFail(keys->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage() > 0.3f && keys->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage() < 0.8f, "slice 1 plays its own audio");
+		splitFail(keys->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage() > 0.6f && keys->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage() < 1.6f, "slice 1 plays its own audio");
 		keys->inputs[XFXSampleCore::GATE_INPUT].setVoltage(0.f, 0);
 		keys->process(pargs);
 		keys->inputs[XFXSampleCore::VOCT_INPUT].setVoltage(2.f / 12.f, 0);
@@ -447,7 +447,7 @@ int samplerCheckAll(const char* pluginDir) {
 		for (int i = 0; i < 200; i++)
 			keys->process(pargs);
 		splitFail(keys->voiceSlice[0] == 2, "two semitones above C4 trigger slice 3");
-		splitFail(keys->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage() > 1.1f && keys->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage() < 1.8f, "slice 3 plays its own audio");
+		splitFail(keys->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage() > 2.2f && keys->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage() < 3.6f, "slice 3 plays its own audio");
 		keys->params[XFXSampleCore::PLAY_PITCH].setValue(12.f);
 		keys->process(pargs);
 		splitFail(std::fabs(keys->voices[0].cachedRatio - 2.f) < 1e-3f, "PITCH still transposes in Slice mode");
@@ -570,7 +570,7 @@ int samplerCheckAll(const char* pluginDir) {
 				click = d;
 			prev = y;
 		}
-		splitFail(click < 0.35f, "enabling overdub with no input does not click");
+		splitFail(click < 0.70f, "enabling overdub with no input does not click");
 		edit->inputs[XFXSampleCore::IN_L_INPUT].setVoltage(2.f, 0);
 		for (int i = 0; i < 400; i++)
 			edit->process(pargs);
@@ -1125,7 +1125,7 @@ int samplerCheckAll(const char* pluginDir) {
 				const int n = 8000;
 				m->store.setLength(0, n);
 				for (int i = 0; i < n; i++) {
-					float s = 0.6f * std::sin(2.f * 3.14159265f * 180.f * (float)i / 48000.f);
+					float s = 0.3f * std::sin(2.f * 3.14159265f * 180.f * (float)i / 48000.f);
 					m->store.write(0, i, s, s);
 				}
 				for (int i = 0; i < 400; i++)
@@ -1737,6 +1737,64 @@ int samplerCheckAll(const char* pluginDir) {
 		};
 		lateRise(0.25f, "a late gate rise starts a partial region at Start");
 		lateRise(1.f, "a late gate rise starts a full region at Start");
+	}
+
+	{
+		Module::ProcessArgs pargs;
+		pargs.sampleRate = 48000.f;
+		pargs.sampleTime = 1.f / 48000.f;
+		splitFail(samplerWavSavePath("take") == "take.wav", "a save name without an extension gains .wav");
+		splitFail(samplerWavSavePath("take.wav") == "take.wav", "a .wav save name stays unchanged");
+		splitFail(samplerWavSavePath("take.WAV") == "take.WAV", "a .WAV save name stays unchanged");
+		XFXSampleCore* rec = new XFXSampleCore;
+		rec->params[XFXSampleCore::LOOP_INPUT].setValue(0.8333f);
+		rec->params[XFXSampleCore::LOOP_MIX].setValue(1.f);
+		rec->params[XFXSampleCore::FN_REC].setValue(1.f);
+		rec->inputs[XFXSampleCore::IN_L_INPUT].channels = 1;
+		rec->inputs[XFXSampleCore::IN_R_INPUT].channels = 1;
+		rec->outputs[XFXSampleCore::OUT_L_OUTPUT].channels = 1;
+		for (int i = 0; i < 2400; i++) {
+			rec->inputs[XFXSampleCore::IN_L_INPUT].setVoltage(5.f, 0);
+			rec->inputs[XFXSampleCore::IN_R_INPUT].setVoltage(5.f, 0);
+			rec->process(pargs);
+		}
+		rec->params[XFXSampleCore::FN_REC].setValue(0.f);
+		for (int i = 0; i < 800; i++)
+			rec->process(pargs);
+		float stored = 0.f, storedR = 0.f;
+		int n = rec->store.length(0);
+		if (n > 100)
+			rec->store.read(0, n / 2, stored, storedR);
+		splitFail(n > 1000 && std::fabs(stored - 0.5f) < 0.05f, "a 5 V recording is stored at half scale");
+		rec->params[XFXSampleCore::PLAY_MODE].setValue(0.f);
+		rec->params[XFXSampleCore::SAMPLE_ATTACK].setValue(0.f);
+		rec->params[XFXSampleCore::SAMPLE_RELEASE].setValue(0.f);
+		rec->inputs[XFXSampleCore::GATE_INPUT].channels = 1;
+		rec->inputs[XFXSampleCore::GATE_INPUT].setVoltage(10.f, 0);
+		float playPeak = 0.f;
+		for (int i = 0; i < 400; i++) {
+			rec->process(pargs);
+			float y = std::fabs(rec->outputs[XFXSampleCore::OUT_L_OUTPUT].getVoltage(0));
+			if (y > playPeak)
+				playPeak = y;
+		}
+		splitFail(playPeak > 4.5f && playPeak < 5.5f, "playing the recording back matches the 5 V input");
+		json_t* saved = rec->dataToJson();
+		json_object_del(saved, "bufferFullScaleVolts");
+		XFXSampleCore* legacy = new XFXSampleCore;
+		legacy->dataFromJson(saved);
+		json_decref(saved);
+		for (int i = 0; i < 8; i++)
+			legacy->process(pargs);
+		// Patch audio may live in the JSON blob or in the fallback WAV. Either
+		// path has to halve a Beta 1-10 buffer that stored 5 V as 1.
+		float legacySample = 0.f, legacyR = 0.f;
+		int legacyN = legacy->store.length(0);
+		if (legacyN > 100)
+			legacy->store.read(0, legacyN / 2, legacySample, legacyR);
+		splitFail(legacyN > 100 && std::fabs(legacySample - 0.25f) < 0.05f, "a patch without the 10 V marker loads at half the stored level");
+		delete legacy;
+		delete rec;
 	}
 
 	if (!gSplitFails)

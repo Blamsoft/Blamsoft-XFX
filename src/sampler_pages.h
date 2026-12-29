@@ -68,8 +68,10 @@ struct SamplerSnapshot {
 	SamplerInsert map;
 	int frames;
 	int sampleRate;
+	// User WAV exports use the 10 V file scale. Patch storage keeps the buffer scale.
+	int fileScale;
 	char path[512];
-	SamplerSnapshot() : origin(0), frames(0), sampleRate(48000) { path[0] = 0; }
+	SamplerSnapshot() : origin(0), frames(0), sampleRate(48000), fileScale(0) { path[0] = 0; }
 };
 
 struct SamplerStore {
@@ -142,7 +144,7 @@ struct SamplerStore {
 	void installTake(SamplerTake* take);
 	void installFlatten(SamplerTake* take);
 	void serviceHandoff();
-	void publishSave(int buffer, int sampleRate, const char* path);
+	void publishSave(int buffer, int sampleRate, const char* path, int fileScale = 0);
 	void bump(int buffer);
 	void queueDiscard(SamplerTake* take);
 	// Retain the live table so a later write copies the page instead of

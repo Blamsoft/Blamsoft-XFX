@@ -13,6 +13,24 @@ void enableFlushToZero();
 bool samplerFinite(float x);
 std::shared_ptr<window::Svg> loadResSvg(const std::string& filename);
 
+// Windows save dialogs keep the name the user typed. Add .wav unless the
+// path already ends with that extension, in any capitalization.
+static std::string samplerWavSavePath(const std::string& path) {
+	if (path.size() >= 4) {
+		char a = path[path.size() - 4];
+		char b = path[path.size() - 3];
+		char c = path[path.size() - 2];
+		char d = path[path.size() - 1];
+		if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+		if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+		if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+		if (d >= 'A' && d <= 'Z') d = (char)(d - 'A' + 'a');
+		if (a == '.' && b == 'w' && c == 'a' && d == 'v')
+			return path;
+	}
+	return path + ".wav";
+}
+
 static const int kModeOneShot = 0;
 static const int kModeOneShotGate = 1;
 static const int kModeLoop = 2;
@@ -235,6 +253,9 @@ struct XFXSampleCore : Module {
 	std::mutex ioMu;
 	char armedSaveChars[512];
 	int armedSaveBuffer;
+	int armedSaveFileScale;
+	// Beta 1-10 patches stored 5 V as 1. Missing bufferFullScaleVolts means that scale.
+	int legacyBufferScale;
 	int odubOn;
 	int odubHold;
 	int multOn;
@@ -292,6 +313,8 @@ struct XFXSampleCore : Module {
 	// One normalized playhead per voice. Written on the audio thread, read
 	// by the display. -1 means that voice is silent.
 	std::atomic<float> playheadCh[kSamplerVoices];
+	// Samples the one-shot reader has sat on the last frame without EOC.
+	int endHold[kSamplerVoices];
 	int swapLeft;
 	int swapTotal;
 	int swapBuffer;
@@ -571,6 +594,8 @@ struct XFXSampleCore : Module {
 		insHist = -1;
 		statusCode.store(0);
 		armedSaveBuffer = 0;
+		armedSaveFileScale = 0;
+		legacyBufferScale = 0;
 		armedSaveChars[0] = 0;
 		interp = 0;
 		config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, 0);
@@ -892,6 +917,7 @@ struct XFXSampleCore : Module {
 			seamPhase[c] = 0.0;
 			glideRate[c] = 1.f;
 			glidePitch[c] = 1.f;
+			endHold[c] = 0;
 		}
 		lastEngine = -1;
 		lastPlayMode = -1;
@@ -1290,6 +1316,7 @@ struct XFXSampleCore : Module {
 		applyPathClears();
 		json_t* root = json_object();
 		json_object_set_new(root, "version", json_integer(2));
+		json_object_set_new(root, "bufferFullScaleVolts", json_integer(10));
 		json_object_set_new(root, "tab", json_integer(tab));
 		json_object_set_new(root, "voctMode", json_integer(voctSliceMode));
 		json_object_set_new(root, "sliceRoot", json_integer(sliceRoot));
@@ -1915,7 +1942,8 @@ struct XFXSampleCore : Module {
 			energy /= (float)(end - at);
 			float flux = energy - prev;
 			prev = energy;
-			if (flux > 0.02f && at - last >= gap) {
+			// 5 V now stores at 0.5, so the flux gate is half the old sample value.
+			if (flux > 0.01f && at - last >= gap) {
 				if (candN < 512) {
 					candFrame[candN] = at;
 					candStr[candN] = flux;
@@ -2081,6 +2109,8 @@ struct XFXSampleCore : Module {
 	}
 
 	void dataFromJson(json_t* root) override {
+		json_t* fullScale = json_object_get(root, "bufferFullScaleVolts");
+		legacyBufferScale = (fullScale && json_integer_value(fullScale) >= 10) ? 0 : 1;
 		json_t* t = json_object_get(root, "tab");
 		if (t)
 			tab = (int)json_integer_value(t);
@@ -2163,6 +2193,12 @@ struct XFXSampleCore : Module {
 				std::vector<float> right;
 				bool queued = false;
 				if (samplerBufferFromJson(one, left, right) && !left.empty()) {
+					if (legacyBufferScale) {
+						for (size_t i = 0; i < left.size(); i++)
+							left[i] *= 0.5f;
+						for (size_t i = 0; i < right.size(); i++)
+							right[i] *= 0.5f;
+					}
 					SamplerTake* take = samplerTakeFromFrames(b, left, right);
 					if (take) {
 						quietLoadBits.fetch_or(1 << b);
@@ -3277,7 +3313,7 @@ struct XFXSampleCore : Module {
 			userLoadBits.fetch_and(~(1 << buffer));
 			quietLoadBits.fetch_or(1 << buffer);
 		}
-		loadThread = std::thread([this, buffer, path]() {
+		loadThread = std::thread([this, buffer, path, user]() {
 			std::vector<float> left;
 			std::vector<float> right;
 			int rate = sampleRateHeld > 0 ? sampleRateHeld : 48000;
@@ -3289,6 +3325,14 @@ struct XFXSampleCore : Module {
 			int cap = recordCap((float)rate);
 			bool queued = false;
 			if (samplerDecodeWav(path.c_str(), rate, cap, left, right)) {
+				// User WAVs and the buffer both use 10 V = 1. A Beta 1-10 patch WAV
+				// stored 5 V as 1, so that fallback is halved into the new buffer.
+				if (!user && legacyBufferScale) {
+					for (size_t i = 0; i < left.size(); i++)
+						left[i] *= 0.5f;
+					for (size_t i = 0; i < right.size(); i++)
+						right[i] *= 0.5f;
+				}
 				SamplerTake* take = samplerTakeFromFrames(buffer, left, right);
 				if (take) {
 					SamplerTake* expected = 0;
@@ -3313,10 +3357,12 @@ struct XFXSampleCore : Module {
 	}
 
 	void requestSave(int buffer, const std::string& path) {
+		std::string fixed = samplerWavSavePath(path);
 		{
 			std::lock_guard<std::mutex> lock(ioMu);
 			armedSaveBuffer = buffer;
-			std::snprintf(armedSaveChars, sizeof(armedSaveChars), "%s", path.c_str());
+			armedSaveFileScale = 1;
+			std::snprintf(armedSaveChars, sizeof(armedSaveChars), "%s", fixed.c_str());
 		}
 		saveArmed.store(1);
 		ensureSaveThread();
@@ -3351,6 +3397,7 @@ struct XFXSampleCore : Module {
 				std::lock_guard<std::mutex> lock(ioMu);
 				std::snprintf(armedSaveChars, sizeof(armedSaveChars), "%s", path);
 				armedSaveBuffer = b;
+				armedSaveFileScale = 0;
 			}
 			saveArmed.store(1);
 			int before = store.savesFinished.load();
@@ -3392,7 +3439,10 @@ struct XFXSampleCore : Module {
 
 	void onSampleRateChange(const SampleRateChangeEvent& e) override {
 		int next = (int)(e.sampleRate + 0.5f);
-		if (next > 0 && sampleRateHeld > 0 && next != sampleRateHeld) {
+		// A rate change can arrive before the first audio sample. Buffers loaded
+		// in that window used the 48 kHz fallback, so resample from that rate.
+		int held = sampleRateHeld > 0 ? sampleRateHeld : 48000;
+		if (next > 0 && next != held) {
 			for (int b = 0; b < 2; b++) {
 				int n = store.length(b);
 				if (n < 2)
@@ -3401,7 +3451,7 @@ struct XFXSampleCore : Module {
 				std::vector<float> right((size_t)n);
 				for (int i = 0; i < n; i++)
 					store.read(b, i, left[(size_t)i], right[(size_t)i]);
-				samplerResampleVectors(left, right, sampleRateHeld, next);
+				samplerResampleVectors(left, right, held, next);
 				int cap = recordCap((float)next);
 				if ((int)left.size() > cap) {
 					left.resize((size_t)cap);
@@ -3465,14 +3515,16 @@ struct XFXSampleCore : Module {
 		if (saveArmed.load()) {
 			char path[512];
 			int buffer = 0;
+			int fileScale = 0;
 			{
 				std::lock_guard<std::mutex> lock(ioMu);
 				std::memcpy(path, armedSaveChars, sizeof(path));
 				buffer = armedSaveBuffer;
+				fileScale = armedSaveFileScale;
 			}
 			path[sizeof(path) - 1] = 0;
 			if (path[0])
-				store.publishSave(buffer, sampleRateHeld > 0 ? sampleRateHeld : 48000, path);
+				store.publishSave(buffer, sampleRateHeld > 0 ? sampleRateHeld : 48000, path, fileScale);
 			if (!store.saveInbox.load())
 				saveArmed.store(0);
 		}
@@ -3508,8 +3560,9 @@ struct XFXSampleCore : Module {
 			inGain = std::pow(10.f, inDb / 20.f);
 			inGainValid = 1;
 		}
-		L *= 0.2f * inGain;
-		R *= 0.2f * inGain;
+		// 10 V is full scale, matching Rack audio, VCV Recorder, and the VST3 host.
+		L *= 0.1f * inGain;
+		R *= 0.1f * inGain;
 
 		float sync = inputs[SYNC_INPUT].isConnected() ? inputs[SYNC_INPUT].getVoltage() : 0.f;
 		if (!samplerFinite(sync))
@@ -3606,6 +3659,26 @@ struct XFXSampleCore : Module {
 			recGain = 0.f;
 			recFadeOut = 0;
 			bool playingLoop = playOn && store.length(store.active) >= 2;
+			// Polyphonic gates sound a loop even when PLAY is off. Recording
+			// then has to use the other slot, or the take clears the buffer
+			// the voices are reading.
+			if (!playingLoop && playMode == kModeLoop && store.length(store.active) >= 2) {
+				for (int c = 0; c < kSamplerVoices; c++) {
+					if (voices[c].envStage != 0) {
+						playingLoop = true;
+						break;
+					}
+				}
+				if (!playingLoop && multiGate) {
+					int gateCh = inputs[GATE_INPUT].channels;
+					for (int c = 0; c < gateCh; c++) {
+						if (inputs[GATE_INPUT].getVoltage(c) >= 1.f) {
+							playingLoop = true;
+							break;
+						}
+					}
+				}
+			}
 			// Same-slot mode records into the buffer that is playing. The
 			// default, and auto-swap, record onto the other slot.
 			bool background = playingLoop && bgRecord != 2;
@@ -4117,7 +4190,29 @@ struct XFXSampleCore : Module {
 		if (playStarted && motionSign < 0 && win >= 2)
 			loopClock = (double)win;
 		if (playMode == kModeLoop && play && len >= 2 && !mult) {
-			double clockStep = (double)motionSign;
+			// The bounce clock has to travel with the playhead. A 1x step
+			// left ping-pong turning around while the reader was still
+			// mid-loop, and returning Speed to 1x did not put them back together.
+			double clockStep = (double)speed;
+			int clockEngine = (int)(params[PLAY_ENGINE].getValue() + 0.5f);
+			if (clockEngine == 0) {
+				float pitchKnob = params[PLAY_PITCH].getValue() + cvOffset(PLAY_PITCH, 48.f);
+				float volts = 0.f;
+				if (inputs[VOCT_INPUT].isConnected())
+					volts = channelVoltage(inputs[VOCT_INPUT], 0);
+				if (!samplerFinite(volts))
+					volts = 0.f;
+				float pitchVolts = sliceKeyMode() ? 0.f : volts;
+				int root = (int)(params[PLAY_ROOT].getValue() + 0.5f);
+				if (root < 0)
+					root = 0;
+				if (root > 127)
+					root = 127;
+				int note = root;
+				if (inputs[VOCT_INPUT].isConnected())
+					note = samplerNote(pitchVolts);
+				clockStep *= (double)std::pow(2.f, ((float)(note - root) + pitchKnob) / 12.f);
+			}
 			if (fitActive)
 				clockStep *= fitMul;
 			loopClock += clockStep;
@@ -4429,7 +4524,8 @@ struct XFXSampleCore : Module {
 				markOnsetsDirty(store.active);
 			}
 			else if (!region && len >= 2) {
-				float thr = std::pow(10.f, cropThresholdDb / 20.f);
+				// Keep crop at the same voltage now that 5 V stores at 0.5.
+				float thr = 0.5f * std::pow(10.f, cropThresholdDb / 20.f);
 				int first = -1;
 				int last = -1;
 				for (int i = 0; i < len; i++) {
@@ -4538,6 +4634,9 @@ struct XFXSampleCore : Module {
 			declickN = 1;
 		if (polyRelN < declickN)
 			polyRelN = declickN;
+		int polyAtkN = atkN;
+		if (polyAtkN < declickN)
+			polyAtkN = declickN;
 		bool polyLoop = playMode == kModeLoop && multiGate;
 		float velAmt = params[SAMPLE_VEL].getValue();
 		if (velAmt < 0.f)
@@ -4688,9 +4787,9 @@ struct XFXSampleCore : Module {
 					if (voices[c].envStage == 0) {
 						voices[c].seek = 1;
 						voices[c].played = 0.0;
+						voices[c].env = 0.f;
+						voices[c].envStage = 1;
 					}
-					voices[c].env = 1.f;
-					voices[c].envStage = 2;
 				}
 				if (polyLoop && falling && voices[c].envStage != 0) {
 					if (voices[c].env < 0.001f)
@@ -4891,6 +4990,7 @@ struct XFXSampleCore : Module {
 					voices[c].tailR = voices[c].lastR;
 				}
 				samplerVoiceSeek(voices[c], voiceWinNow, motionSign < 0, (c / 2) * 128);
+				endHold[c] = 0;
 			}
 			// The clock phase keeps counting while the voice is idle. A gate
 			// rise or PLAY starts at Start. The fit rate, not that phase,
@@ -5023,7 +5123,7 @@ struct XFXSampleCore : Module {
 				float jumpR = std::fabs(sampleR - voices[c].lastR);
 				if (jumpR > jump)
 					jump = jumpR;
-				if (jump > 0.15f) {
+				if (jump > 0.075f) {
 					int fade = fadeFrames;
 					if (fade < 16)
 						fade = 16;
@@ -5064,12 +5164,34 @@ struct XFXSampleCore : Module {
 				}
 				if (step < 1e-4f)
 					step = 1e-4f;
+				double playedBefore = voices[c].played;
 				voices[c].played += (double)step;
 				bool loopHeld = playMode == kModeLoopGate && gate && !gateStopsAtEnd;
 				// Release can finish on the last sample before `played` lands on `win`.
+				// The reader clamp holds a one-shot at endWin - 1e-4. Use that same
+				// limit here, and treat a played count that does not advance as the end.
 				bool reachedEnd = voices[c].played >= (double)endWin - (double)step;
 				if (loopHeld)
 					reachedEnd = voices[c].played >= (double)endWin;
+				if (!loopHeld && voices[c].readValid && voices[c].readPos >= (double)endWin - 1e-4)
+					reachedEnd = true;
+				if (!loopHeld && !(voices[c].played > playedBefore))
+					reachedEnd = true;
+				if (!loopHeld && (playMode == kModeOneShot || playMode == kModeOneShotGate)) {
+					// The tape reader holds on the last frame until played catches up.
+					// If that hold lasts longer than twice the end fade, fire EOC anyway.
+					bool held = voices[c].readValid && voices[c].readPos >= (double)endWin - 1e-4;
+					if (held && voices[c].endTrig <= 0) {
+						endHold[c]++;
+						int fade = relN;
+						if (fade < 1)
+							fade = 1;
+						if (endHold[c] > fade * 2)
+							reachedEnd = true;
+					}
+					else
+						endHold[c] = 0;
+				}
 				if (reachedEnd) {
 					if (voices[c].endTrig <= 0) {
 						voices[c].endTrig = (int)(0.005f * args.sampleRate);
@@ -5144,13 +5266,29 @@ struct XFXSampleCore : Module {
 					voices[c].releaseStep = voices[c].env / (float)voices[c].releaseLeft;
 				}
 				if (voices[c].envStage == 3) {
-					if (voices[c].endRelease && voices[c].releaseLeft > 0) {
-						voices[c].env -= voices[c].releaseStep;
-						voices[c].releaseLeft--;
+					if (voices[c].endRelease) {
+						// The end fade follows the playhead. A speed drop during
+						// that fade used to finish the envelope before the region
+						// ended, and the voice stopped with no EOC pulse.
+						double remain = ((double)endWin - voices[c].played) / (double)step;
+						if (remain < 1.0)
+							remain = 1.0;
+						if (!reachedEnd) {
+							voices[c].releaseLeft = (int)(remain + 0.5);
+							if (voices[c].releaseLeft < 1)
+								voices[c].releaseLeft = 1;
+							voices[c].releaseStep = voices[c].env / (float)voices[c].releaseLeft;
+							voices[c].env -= voices[c].releaseStep;
+							if (voices[c].env < 0.f)
+								voices[c].env = 0.f;
+						}
+						else {
+							voices[c].env = 0.f;
+						}
 					}
 					else
 						voices[c].env -= 1.f / (float)relN;
-					if (voices[c].env <= 0.f) {
+					if (voices[c].env <= 0.f && (!voices[c].endRelease || reachedEnd)) {
 						voices[c].env = 0.f;
 						voices[c].envStage = 0;
 						voices[c].endRelease = 0;
@@ -5178,6 +5316,15 @@ struct XFXSampleCore : Module {
 					voices[c].tailLeft--;
 				}
 			}
+			if (polyLoop && voices[c].envStage == 1 && win >= 2) {
+				voices[c].env += 1.f / (float)polyAtkN;
+				if (voices[c].env >= 1.f) {
+					voices[c].env = 1.f;
+					voices[c].envStage = 2;
+				}
+				sampleL *= voices[c].env;
+				sampleR *= voices[c].env;
+			}
 			if (polyLoop && voices[c].envStage == 3 && win >= 2) {
 				voices[c].env -= 1.f / (float)polyRelN;
 				if (voices[c].env <= 0.f) {
@@ -5192,6 +5339,18 @@ struct XFXSampleCore : Module {
 				sampleL *= voices[c].env;
 				sampleR *= voices[c].env;
 			}
+			if (polyLoop && voices[c].tailLeft > 0) {
+				int n = voices[c].tailN > 1 ? voices[c].tailN : 1;
+				float u = 1.f - (float)voices[c].tailLeft / (float)n;
+				if (u < 0.f)
+					u = 0.f;
+				if (u > 1.f)
+					u = 1.f;
+				float w = u * u * (3.f - 2.f * u);
+				sampleL = voices[c].tailL * (1.f - w) + sampleL * w;
+				sampleR = voices[c].tailR * (1.f - w) + sampleR * w;
+				voices[c].tailLeft--;
+			}
 			// A shrinking loop can change the wrap slip while the playhead is
 			// inside the fade. The read then jumps. Crossfade that jump from
 			// the sample that was just sounding.
@@ -5200,7 +5359,7 @@ struct XFXSampleCore : Module {
 				float jumpR = std::fabs(sampleR - voices[c].lastR);
 				if (jumpR > jump)
 					jump = jumpR;
-				if (jump > 0.15f) {
+				if (jump > 0.075f) {
 					int fade = fadeFrames;
 					if (fade < 16)
 						fade = 16;
@@ -5231,8 +5390,8 @@ struct XFXSampleCore : Module {
 				sampleL = 0.f;
 			if (!samplerFinite(sampleR))
 				sampleR = 0.f;
-			outL[c] = sampleL * 5.f;
-			outR[c] = sampleR * 5.f;
+			outL[c] = sampleL * 10.f;
+			outR[c] = sampleR * 10.f;
 			if (outL[c] > 11.f) outL[c] = 11.f;
 			if (outL[c] < -11.f) outL[c] = -11.f;
 			if (outR[c] > 11.f) outR[c] = 11.f;
@@ -5366,8 +5525,8 @@ struct XFXSampleCore : Module {
 					float l0, r0, l1, r1;
 					store.read(other, i0, l0, r0);
 					store.read(other, i1, l1, r1);
-					float ol = (l0 + (l1 - l0) * frac) * 5.f * otherLevel * std::sqrt(mix);
-					float orr = (r0 + (r1 - r0) * frac) * 5.f * otherLevel * std::sqrt(mix);
+					float ol = (l0 + (l1 - l0) * frac) * 10.f * otherLevel * std::sqrt(mix);
+					float orr = (r0 + (r1 - r0) * frac) * 10.f * otherLevel * std::sqrt(mix);
 					sumL += ol;
 					sumR += orr;
 					outL[0] += ol;

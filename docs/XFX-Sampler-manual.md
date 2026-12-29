@@ -69,7 +69,7 @@ The patch stores each buffer in the module JSON, so deleting the module and undo
 
 Rack's Edit > Undo and Redo restore a user edit: the end of a recording or overdub, a file load, a crop, a swap, multiply, divide, insert, a clear, or Initialize. A module keeps up to 256 MB of undo audio. When a newer edit would pass that, the oldest steps lose their audio and are renamed "(not undoable)".
 
-One patched audio input is copied to both channels. Polyphonic cables on IN L and IN R are summed into one stereo take. Audio is +/-5 V full scale. Outputs are limited to +/-11 V.
+One patched audio input is copied to both channels. Polyphonic cables on IN L and IN R are summed into one stereo take. Audio is +/-10 V full scale. Outputs are limited to +/-11 V. A save name without an extension gains `.wav`.
 
 ## XFX Sampler
 
@@ -394,7 +394,7 @@ Besides the standard Rack options, Granular contains Sum outputs to mono, Direct
 | Maximum sample length | 120 seconds per slot |
 | Polyphony | Up to 16 voices on Sampler and Granular |
 | Grains | Up to 16 per voice on Granular |
-| Audio level | +/-5 V is full scale. Outputs are limited to +/-11 V. |
+| Audio level | +/-10 V is full scale. Outputs are limited to +/-11 V. |
 | Sample rate | Each module runs at Rack's engine sample rate. |
 | WAV files | Load PCM, float, and Broadcast Wave. Save 32-bit float stereo. |
 | Undo memory | Up to 256 MB per module |
