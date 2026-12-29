@@ -17,6 +17,8 @@ env:
 jobs:
   mac:
     name: mac
+    # The floating-point proof branch builds its own mac-arm64 job.
+    if: github.ref != 'refs/heads/cursor/eoc-fp-proof-ba1f'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

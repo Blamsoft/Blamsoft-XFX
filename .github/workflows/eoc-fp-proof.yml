@@ -1,0 +1,90 @@
+# Arm64 proof of the one-shot end arithmetic, plus the diag2c plugin build.
+
+name: EOC fp proof
+
+on:
+  push:
+    branches:
+      - cursor/eoc-fp-proof-ba1f
+  workflow_dispatch:
+
+env:
+  RACK_SDK_VERSION: "2.6.4"
+
+jobs:
+  mac:
+    name: fp proof and diag2c mac-arm64
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Save proof sources
+        run: |
+          cp tests/eoc_fp_million.cpp "$RUNNER_TEMP/eoc_fp_million.cpp"
+          cp tests/eoc_mac_sweep.cpp "$RUNNER_TEMP/eoc_mac_sweep.cpp"
+
+      - name: Download Rack SDK mac-arm64
+        run: |
+          curl -fL -o rack-sdk.zip "https://vcvrack.com/downloads/Rack-SDK-${RACK_SDK_VERSION}-mac-arm64.zip"
+          unzip -q rack-sdk.zip
+          test -f Rack-SDK/libRack.dylib
+
+      - name: Download loop 05
+        run: |
+          set -eu
+          curl -fL -o /tmp/advent.zip "https://www.dl.dropboxusercontent.com/s/fi/zz762dg6zxmtqexjvgcoa/Antidote-Audio-Advent-2018-Mega-Pack.zip?rlkey=3u7dmgs0qndnb2jzcasb9edge&dl=1"
+          unzip -q -o /tmp/advent.zip "Antidote Audio - Advent 2018 Mega Pack/Drums - Foley Drum Loops/Antidote Advent - Foley Loop 124BPM 05.wav" -d /tmp/advent
+
+      - name: Prove the end arithmetic on arm64
+        run: |
+          set -eu
+          uname -m
+          clang++ --version
+          for contract in on fast; do
+            clang++ -std=c++11 -O3 -funsafe-math-optimizations -march=armv8-a+fp+simd -ffp-contract=$contract \
+              "$RUNNER_TEMP/eoc_fp_million.cpp" -o /tmp/eoc_fp_million
+            echo "BRUTE contract $contract"
+            /tmp/eoc_fp_million
+          done
+
+      - name: Sweep loop 05 with plugin flags
+        run: |
+          set -eu
+          wav="/tmp/advent/Antidote Audio - Advent 2018 Mega Pack/Drums - Foley Drum Loops/Antidote Advent - Foley Loop 124BPM 05.wav"
+          for commit in ebb965e f53def3; do
+            git checkout --force "$commit"
+            cp "$RUNNER_TEMP/eoc_mac_sweep.cpp" tests/eoc_mac_sweep.cpp
+            for contract in on fast; do
+              clang++ -std=c++11 -O3 -funsafe-math-optimizations -fno-omit-frame-pointer \
+                -march=armv8-a+fp+simd -stdlib=libc++ -mmacosx-version-min=10.9 \
+                -ffp-contract=$contract -fno-strict-aliasing \
+                -I src -I Rack-SDK/include -I Rack-SDK/dep/include \
+                tests/eoc_mac_sweep.cpp src/sampler_voice.cpp src/sampler_pages.cpp src/sampler_wav.cpp \
+                -L Rack-SDK -lRack -Wl,-rpath,"$PWD/Rack-SDK" -o /tmp/eoc_mac_sweep
+              echo "SWEEP $commit contract $contract"
+              DYLD_LIBRARY_PATH="$PWD/Rack-SDK" /tmp/eoc_mac_sweep "$wav"
+            done
+          done
+
+      - name: Build diag2c
+        run: |
+          set -eu
+          git checkout --force e316aad
+          sed -i '' 's/"version": "2.0.7-beta9"/"version": "2.0.7-beta9-diag2c"/' plugin.json
+          grep -q '2.0.7-beta9-diag2c' plugin.json
+          git diff --stat e316aad -- plugin.json src/XFXSamplerModule.cpp
+          rm -rf build plugin.dylib dist
+          make -j"$(sysctl -n hw.ncpu)" dist RACK_DIR="$PWD/Rack-SDK"
+          lipo -info dist/Blamsoft-XFX/plugin.dylib | grep -q arm64
+          ls -l dist/*-mac-arm64.vcvplugin
+          shasum -a 256 dist/*-mac-arm64.vcvplugin
+          mkdir -p "$RUNNER_TEMP/pkgs"
+          cp dist/*-mac-arm64.vcvplugin "$RUNNER_TEMP/pkgs/"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Blamsoft-XFX-2.0.7-beta9-diag2c-mac-arm64
+          path: ${{ runner.temp }}/pkgs/*diag2c*.vcvplugin
+          if-no-files-found: error
