@@ -1,6 +1,6 @@
 # XFX Sampler User Manual
 
-XFX Sampler is a 24 HP sampler in the Blamsoft XFX plugin for VCV Rack 2. This manual describes version 2.0.7-beta12. The module slug is Sampler.
+XFX Sampler is a 24 HP sampler in the Blamsoft XFX plugin for VCV Rack 2. This manual describes version 2.0.7 (release). The module slug is Sampler.
 
 A downloadable copy of this manual is [XFX-Sampler-manual.pdf](XFX-Sampler-manual.pdf).
 
@@ -195,7 +195,7 @@ REV flips the current direction. Reverse and Direction reverse together play for
 
 Only one slot plays at a time. The active tab is highlighted, and the waveform caption shows A or B.
 
-- Recording while a loop plays: background recording into the other slot happens when PLAY is on and the active slot already has audio, unless Background recording is set to Same slot. The default waits for a manual SWAP. Opposite slot (auto-swap on stop) arms SWAP when recording stops.
+- Recording while a loop plays: background recording into the other slot happens when the active slot already has audio and either PLAY is on or polyphonic GATE voices are sounding in Loop mode, unless Background recording is set to Same slot. The default waits for a manual SWAP. Opposite slot (auto-swap on stop) arms SWAP when recording stops.
 - Switching: press SWAP, or click the other slot tab, to arm the switch. At the next wrap, the slots crossfade with an equal-power curve set by FADE, and the new slot starts from its beginning. Reverse playback wraps at the start of the region, and that wrap also completes the swap.
 - Immediate switch: while SWAP is lit, click the tab of the slot you want. The slots switch with a 15 ms crossfade, and SWAP turns off.
 - Cancel: while SWAP is lit, click the tab of the slot that is already playing.
@@ -209,8 +209,9 @@ Swaps are added to Rack’s undo history.
 
 REC starts and stops recording from the LCD cell or the REC input. Each rising edge on REC toggles recording. It does not record only while the trigger is high.
 
-- Active slot empty, or playback stopped: REC records into the active slot.
+- Active slot empty, or no voices sounding and playback stopped: REC records into the active slot.
 - Loop playing: with the default background mode, REC records into the other slot while the active slot keeps playing. The screen shows A READY or B READY until SWAP.
+- Polyphonic Loop with PLAY off: when polyphonic GATE voices are sounding and the active slot already has audio, REC records into the other slot by default, even though PLAY is off. The sounding loop in the active slot stays intact. If Background recording is set to Same slot, REC records into the active slot.
 - New take clears the target slot and records from the start.
 - Punch-in writes into the loop you are hearing at the current position, with a short fade, and keeps the slot length.
 - Dynamic waits until the input rises above THRESHOLD, writes a 20 ms pre-roll, and stops after the Dynamic silence release. That release is 50, 100, 200, or 400 ms. The default is 400 ms.
@@ -228,6 +229,8 @@ ODUB arms at the next loop boundary and fades in. Turning ODUB off fades the ove
 In Dynamic record mode, overdub writes only while the input is above the threshold. Turning ODUB off during that silence still finishes the fade, so REC and ODUB go dark. A later input does not restart playback and does not write audio after overdub is off.
 
 ### Multiply, Append, Divide, and Insert
+
+![Waveform of the sample](images/xfx-sampler/waveform.png)
 
 - Multiply repeats the current buffer in place at 2x, 3x, or 4x, up to the 120-second limit, with a short crossfade at each join. The chosen factor is stored in the patch. A CV target of Multiply uses that stored factor. Divide 1/2X, Divide 1/3X, Divide 1/4X, Multiply 2X, Multiply 3X, and Multiply 4X are fixed-factor targets and do not depend on the stored factor.
 - Append stays on until you choose it again. Each pass appends another copy of the loop, mixed with the input according to FEEDBACK, until the 120-second limit. Audio already added stays when Append is turned off.
@@ -326,6 +329,8 @@ Phasor, Velocity, Divide, Multiply, and the fixed factors read the cable directl
 
 ## Key Zones
 
+![V/OCT, GATE, and VEL inputs](images/xfx-sampler/control-inputs.png)
+
 Key zones are edited under Key zones and stored in the patch. With no zones, every voice plays the current region or slice. That is the default.
 
 - Add zone adds a zone, up to 16. A new zone covers keys 0 to 127 and velocities 0 to 10 V, with root C4 and pitch tracking on.
@@ -363,7 +368,15 @@ When outputs are summed to mono, EOC is one channel.
 
 LOAD, drag and drop, and the right-click load items accept PCM integer WAV, 32-bit float WAV, and Broadcast Wave files. A mono file is copied to both channels, and extra channels keep the first two. If the file rate differs from the host, the buffer is resampled with an 8-point windowed sinc before the 120-second cap. The same resampler runs when the host sample rate changes, so pitch stays put.
 
+Loading and saving WAV files use ±10 V = 0 dBFS, matching Rack’s audio interface and VCV Recorder. A full-scale value of ±1.0 in a WAV file corresponds to ±10 V.
+
+Patches saved with earlier versions load with their original levels. If an earlier version stored the patch audio at ±5 V full scale, XFX Sampler converts it automatically, so the audio plays at the same volume as before.
+
+To save a slot, right-click the module and choose Save A as WAV or Save B as WAV. On Windows, XFX Sampler automatically appends `.wav` to the filename unless the filename already ends in `.wav` (in any case, such as `.wav`, `.WAV`, or `.Wav`).
+
 ## Right-Click Context Menu
+
+![XFX Sampler panel](images/xfx-sampler/header.png)
 
 Besides the standard Rack options, the module menu contains:
 
@@ -387,6 +400,8 @@ Initialize clears both slots, returns to the PLAY tab and One-shot, selects slot
 
 ## Signal Flow and Technical Specifications
 
+![Audio inputs and outputs](images/xfx-sampler/audio-io.png)
+
 | Specification | Value |
 | --- | --- |
 | Width | 24 HP |
@@ -395,9 +410,9 @@ Initialize clears both slots, returns to the PLAY tab and One-shot, selects slot
 | Polyphony | Up to 16 voices |
 | Grains | Up to 16 per voice in GRANULAR |
 | Key zones | Up to 16 |
-| Audio level | ±10 V is full scale. Outputs are limited to ±11 V. |
+| Audio level | ±10 V is full scale (0 dBFS). Outputs are limited to ±11 V. |
 | Sample rate | The module runs at Rack’s engine sample rate. |
-| WAV files | Load PCM, float, and Broadcast Wave. Save 32-bit float stereo. |
+| WAV files | Load PCM, float, and Broadcast Wave. Save 32-bit float stereo. Loading and saving use ±10 V as full scale (0 dBFS). |
 | Undo memory | Up to 256 MB per module |
 
 The input passes through INPUT gain before recording, overdubbing, insert, and LISTEN. The engine reads the active slot, then BLUR, then the note envelope, velocity, and MIX. The listened input is added to the first output channel, or to the summed pair when Sum outputs to mono is on.
@@ -405,6 +420,8 @@ The input passes through INPUT gain before recording, overdubbing, insert, and L
 Audio is stored in pages of 16384 stereo frames. The page table addresses 120 seconds at the host rate, and it stops at 11,520,000 frames, which is 120 seconds at 96 kHz. A worker thread keeps spare pages ready. If the spare pool is empty, recording stops and the module reports NO MEMORY.
 
 ## Tips
+
+![REC, PLAY, ODUB, LOAD, CROP, REV, and SWAP on the LCD strip](images/xfx-sampler/lcd-strip.png)
 
 - Record a new take into the other slot while a loop plays, then use SWAP to bring it in at the next loop wrap.
 - For sound-on-sound overdubbing, keep FEEDBACK at 100%. Lower FEEDBACK to let earlier layers fade on each pass.
